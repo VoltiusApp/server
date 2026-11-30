@@ -36,6 +36,8 @@ pub struct SessionState {
     /// Users granted access individually (issue #66). Authoritative for WS
     /// authorization; lost on restart along with the session itself.
     pub invitees: std::collections::HashSet<Uuid>,
+    /// Removed by the host: refused admission until the host invites them again.
+    pub removed: std::collections::HashSet<Uuid>,
     pub host_user_id: Uuid,
     pub host_public_key: String,
     pub visibility: String,
@@ -127,6 +129,7 @@ impl TerminalManager {
                 vault_ids: vec![],
                 allowed_roles: vec![],
                 invitees: std::collections::HashSet::new(),
+                removed: std::collections::HashSet::new(),
                 host_user_id: host,
                 host_public_key: String::new(),
                 visibility: "direct".to_string(),
