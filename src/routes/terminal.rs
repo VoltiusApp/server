@@ -270,6 +270,7 @@ pub(crate) async fn grant_invitee(
 
     if let Some(state) = manager.sessions.lock().await.get_mut(&session_id) {
         state.invitees.insert(user_id);
+        state.removed.remove(&user_id);
     }
 
     // Only push on a genuinely new grant — the ON CONFLICT above means a repeat
@@ -727,6 +728,7 @@ pub async fn create_session(
                 vault_ids: body.vault_ids.clone(),
                 allowed_roles: body.allowed_roles.clone(),
                 invitees: std::collections::HashSet::new(),
+                removed: std::collections::HashSet::new(),
                 host_user_id: auth.0,
                 host_public_key,
                 visibility: visibility.clone(),
@@ -1017,7 +1019,7 @@ pub async fn list_active_sessions(
     let sessions_lock = manager.sessions.lock().await;
     let result = rows
         .into_iter()
-        .filter(|row| sessions_lock.contains_key(&row.id))
+        .filter(|row| sessions_lock.get(&row.id).is_some_and(|s| !s.removed.contains(&auth.0)))
         .map(|row| {
             let (mut participant_count, mut participants, host_public_key) = sessions_lock
                 .get(&row.id)
@@ -1526,6 +1528,7 @@ pub(crate) async fn stamp_acceptance(pool: &PgPool, session_id: Uuid, user_id: U
 
 struct Admission {
     authorized: bool,
+    removed: bool,
     host_user_id: Uuid,
     vault_owner_id: Option<Uuid>,
 }
@@ -1538,7 +1541,7 @@ async fn check_admission(
     user_id: Uuid,
     invite_token: Option<&str>,
 ) -> Option<Admission> {
-    let (vault_ids, visibility, allowed_roles, host_user_id, vault_owner_id, invitees) = {
+    let (vault_ids, visibility, allowed_roles, host_user_id, vault_owner_id, invitees, removed) = {
         let sessions = manager.sessions.lock().await;
         let s = sessions.get(&session_id)?;
         (
@@ -1548,9 +1551,10 @@ async fn check_admission(
             s.host_user_id,
             s.vault_owner_id,
             s.invitees.clone(),
+            s.removed.contains(&user_id),
         )
     };
-    let authorized = is_authorized_participant(
+    let authorized = !removed && is_authorized_participant(
         pool,
         session_id,
         user_id,
@@ -1562,10 +1566,11 @@ async fn check_admission(
         &invitees,
     )
     .await;
-    Some(Admission { authorized, host_user_id, vault_owner_id })
+    Some(Admission { authorized, removed, host_user_id, vault_owner_id })
 }
 
 const ACCESS_REVOKED_FRAME: &str = r#"{"type":"session_ended","reason":"access_revoked"}"#;
+const REMOVED_FRAME: &str = r#"{"type":"session_ended","reason":"removed"}"#;
 const SERVER_RESTART_FRAME: &str = r#"{"type":"session_ended","reason":"server_restart"}"#;
 
 async fn end_socket<S: futures_util::Sink<Message> + Unpin>(sender: &mut S, frame: &str, close_code: Option<u16>) {
@@ -1589,7 +1594,7 @@ async fn handle_socket(
 ) {
     // Subscribed before admission so a revoke racing this join still triggers a recheck.
     let access_rx = manager.sessions.lock().await.get(&session_id).map(|s| s.access_changed.subscribe());
-    let (Some(mut access_rx), Some(Admission { authorized, host_user_id, vault_owner_id })) = (
+    let (Some(mut access_rx), Some(Admission { authorized, host_user_id, vault_owner_id, .. })) = (
         access_rx,
         check_admission(&pool, &manager, session_id, user_id, invite_token.as_deref()).await,
     ) else {
@@ -1601,6 +1606,7 @@ async fn handle_socket(
         warn!(session_id = %session_id, user_id = %user_id, "WS: unauthorized user rejected");
         return;
     }
+    let mut removal_rx = access_rx.clone();
 
     stamp_acceptance(&pool, session_id, user_id).await;
 
@@ -1631,6 +1637,9 @@ async fn handle_socket(
             None => return,
         };
 
+        if state.removed.contains(&user_id) {
+            return;
+        }
         state.participants.insert(user_id, Participant::new(user_id, handle.clone()));
         state.direct.insert(user_id, direct_tx);
 
@@ -1699,6 +1708,7 @@ async fn handle_socket(
             tokio::pin!(signed_out);
             loop {
                 tokio::select! {
+                    biased;
                     () = &mut stopping => {
                         end_socket(&mut ws_sender, SERVER_RESTART_FRAME, Some(axum::extract::ws::close_code::RESTART)).await;
                         break;
@@ -1711,9 +1721,9 @@ async fn handle_socket(
                     Ok(()) = access_rx.changed() => {
                         let admission =
                             check_admission(&pool, &manager, session_id, user_id, invite_token.as_deref()).await;
-                        if matches!(admission, Some(Admission { authorized: false, .. })) {
-                            info!(session_id = %session_id, user_id = %user_id, "WS participant lost access");
-                            end_socket(&mut ws_sender, ACCESS_REVOKED_FRAME, None).await;
+                        if let Some(Admission { authorized: false, removed, .. }) = admission {
+                            info!(session_id = %session_id, user_id = %user_id, removed, "WS participant lost access");
+                            end_socket(&mut ws_sender, if removed { REMOVED_FRAME } else { ACCESS_REVOKED_FRAME }, None).await;
                             break;
                         }
                     }
@@ -1742,6 +1752,14 @@ async fn handle_socket(
         let msg = tokio::select! {
             msg = ws_receiver.next() => msg,
             _ = &mut send_task => break,
+            Ok(()) = removal_rx.changed() => {
+                if manager.sessions.lock().await.get(&session_id).is_some_and(|s| s.removed.contains(&user_id)) {
+                    // Lets the send half tell them why before the socket drops.
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut send_task).await;
+                    break;
+                }
+                continue;
+            }
         };
         let Some(Ok(msg)) = msg else { break };
         let text = match msg {
@@ -1767,7 +1785,7 @@ async fn handle_socket(
                 let mut sessions = manager.sessions.lock().await;
                 let Some(state) = sessions.get_mut(&session_id) else { continue };
                 let allowed_sender = if is_output { state.host_user_id } else { state.control_holder };
-                if user_id != allowed_sender {
+                if user_id != allowed_sender || state.removed.contains(&user_id) {
                     continue;
                 }
 
@@ -1793,15 +1811,9 @@ async fn handle_socket(
             "request_control" => {
                 let mut sessions = manager.sessions.lock().await;
                 if let Some(state) = sessions.get_mut(&session_id) {
-                    if state.control_holder != user_id {
+                    if state.control_holder != user_id && !state.removed.contains(&user_id) {
                         state.pending_control_request = Some(user_id);
-                        let update = serde_json::json!({
-                            "type": "control_update",
-                            "holder": state.control_holder,
-                            "requester": user_id,
-                        })
-                        .to_string();
-                        let _ = state.tx.send(update);
+                        state.broadcast_control();
                     }
                 }
             }
@@ -1810,20 +1822,10 @@ async fn handle_socket(
                 let mut sessions = manager.sessions.lock().await;
                 if let Some(state) = sessions.get_mut(&session_id) {
                     if state.host_user_id == user_id {
-                        if let Some(target) = parsed
-                            .get("target_user_id")
-                            .and_then(|v| v.as_str())
-                            .and_then(|s| Uuid::parse_str(s).ok())
-                        {
+                        if let Some(target) = target_user(&parsed).filter(|t| state.participants.contains_key(t)) {
                             state.control_holder = target;
                             state.pending_control_request = None;
-                            let update = serde_json::json!({
-                                "type": "control_update",
-                                "holder": target,
-                                "requester": serde_json::Value::Null,
-                            })
-                            .to_string();
-                            let _ = state.tx.send(update);
+                            state.broadcast_control();
                         }
                     }
                 }
@@ -1835,13 +1837,25 @@ async fn handle_socket(
                     if state.host_user_id == user_id {
                         state.control_holder = state.host_user_id;
                         state.pending_control_request = None;
-                        let update = serde_json::json!({
-                            "type": "control_update",
-                            "holder": state.host_user_id,
-                            "requester": serde_json::Value::Null,
-                        })
-                        .to_string();
-                        let _ = state.tx.send(update);
+                        state.broadcast_control();
+                    }
+                }
+            }
+
+            "release_control" => {
+                let mut sessions = manager.sessions.lock().await;
+                if let Some(state) = sessions.get_mut(&session_id) {
+                    if state.control_holder == user_id && state.host_user_id != user_id {
+                        state.control_holder = state.host_user_id;
+                        state.broadcast_control();
+                    }
+                }
+            }
+
+            "remove_participant" => {
+                if let Some(target) = target_user(&parsed) {
+                    if let Err(e) = remove_participant(&pool, &manager, session_id, user_id, target).await {
+                        error!(error = %e, session_id = %session_id, "Failed to withdraw a removed participant's grant");
                     }
                 }
             }
@@ -1876,6 +1890,32 @@ async fn request_key_for_link_guest(
     }
 }
 
+fn target_user(frame: &serde_json::Value) -> Option<Uuid> {
+    frame.get("target_user_id")?.as_str()?.parse().ok()
+}
+
+/// Host only, never the host themself. The socket drops at once; the grant goes
+/// after, so a failed DELETE still leaves them out of this session.
+pub(crate) async fn remove_participant(
+    pool: &PgPool,
+    manager: &TerminalManager,
+    session_id: Uuid,
+    caller: Uuid,
+    target: Uuid,
+) -> Result<(), sqlx::Error> {
+    {
+        let mut sessions = manager.sessions.lock().await;
+        let Some(state) = sessions.get_mut(&session_id) else { return Ok(()) };
+        if state.host_user_id != caller || target == caller {
+            return Ok(());
+        }
+        state.removed.insert(target);
+        state.release_control_of(target);
+        state.recheck_access();
+    }
+    revoke_one_grant(pool, manager, session_id, target).await
+}
+
 async fn cleanup_participant(
     manager: &TerminalManager,
     session_id: Uuid,
@@ -1891,16 +1931,7 @@ async fn cleanup_participant(
             if !host {
                 state.participants.remove(&user_id);
                 state.direct.remove(&user_id);
-                if state.control_holder == user_id {
-                    state.control_holder = state.host_user_id;
-                    let update = serde_json::json!({
-                        "type": "control_update",
-                        "holder": state.host_user_id,
-                        "requester": serde_json::Value::Null,
-                    })
-                    .to_string();
-                    let _ = state.tx.send(update);
-                }
+                state.release_control_of(user_id);
             }
             host
         } else {
@@ -4280,6 +4311,7 @@ mod live_revoke_tests {
         host: Uuid,
         mate: Uuid,
         session_id: Uuid,
+        addr: std::net::SocketAddr,
         host_ws: Client,
         mate_ws: Client,
     }
@@ -4305,7 +4337,7 @@ mod live_revoke_tests {
         let (addr, _) = serve(pool.clone(), manager.clone()).await;
         let host_ws = connect(addr, session_id, host).await;
         let mate_ws = connect(addr, session_id, mate).await;
-        VaultSession { manager, team, host, mate, session_id, host_ws, mate_ws }
+        VaultSession { manager, team, host, mate, session_id, addr, host_ws, mate_ws }
     }
 
     #[tokio::test]
@@ -4571,5 +4603,141 @@ mod live_revoke_tests {
 
         let seen = frames_through(&mut guest_ws, "key_ready").await.expect("the guest is told the key is ready");
         assert!(seen.iter().all(|f| f["type"] != "key_request"), "only the host sees key requests");
+    }
+
+    async fn remove(host_ws: &mut Client, target: Uuid) {
+        send_json(host_ws, serde_json::json!({"type": "remove_participant", "target_user_id": target})).await;
+    }
+
+    async fn assert_removed(ws: &mut Client) {
+        let ended = next_of_type(ws, "session_ended").await.expect("the removed participant is told why");
+        assert_eq!(ended["reason"], "removed");
+    }
+
+    async fn lists_session(pool: &PgPool, manager: &TerminalManager, user: Uuid, session_id: Uuid) -> bool {
+        let Json(rows) = list_active_sessions(State(pool.clone()), Extension(crate::auth::AuthUser(user)), Extension(manager.clone()))
+            .await
+            .unwrap();
+        rows.iter().any(|r| r.id == session_id)
+    }
+
+    #[tokio::test]
+    async fn a_removed_vault_member_is_dropped_and_kept_out() {
+        let pool = test_pool_or_skip!();
+        let mut s = vault_session_with_joined_mate(&pool).await;
+        sqlx::query("INSERT INTO terminal_session_vaults (session_id, team_id) VALUES ($1, $2)")
+            .bind(s.session_id)
+            .bind(s.team)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let viewer = crate::test_support::seed_role(&pool, s.team, "viewer", crate::permissions::PERM_VIEW_TERMINAL_SESSIONS).await;
+        crate::test_support::assign_role(&pool, s.team, s.mate, viewer).await;
+        assert!(lists_session(&pool, &s.manager, s.mate, s.session_id).await);
+
+        remove(&mut s.host_ws, s.mate).await;
+
+        assert_removed(&mut s.mate_ws).await;
+        let left = next_of_type(&mut s.host_ws, "participant_left").await.unwrap();
+        assert_eq!(left["user_id"], s.mate.to_string());
+        assert!(try_connect(s.addr, s.session_id, s.mate).await.is_none(), "team membership must not readmit them");
+        assert!(!lists_session(&pool, &s.manager, s.mate, s.session_id).await);
+    }
+
+    #[tokio::test]
+    async fn only_the_host_removes_and_never_themself() {
+        let pool = test_pool_or_skip!();
+        let (_, _, host, _, mut host_ws, mut mate_ws) = joined_mate(&pool).await;
+
+        remove(&mut mate_ws, host).await;
+        remove(&mut host_ws, host).await;
+
+        assert_still_relayed(&mut host_ws, &mut mate_ws).await;
+    }
+
+    #[tokio::test]
+    async fn inviting_a_removed_person_again_lets_them_back_in() {
+        let pool = test_pool_or_skip!();
+        let host = seed_user(&pool).await;
+        let mate = seed_user(&pool).await;
+        let team = seed_team(&pool, host).await;
+        let (manager, session_id, addr, _) = direct_session_inviting(&pool, &[team], host, mate).await;
+        let mut host_ws = connect(addr, session_id, host).await;
+        let mut mate_ws = connect(addr, session_id, mate).await;
+
+        remove(&mut host_ws, mate).await;
+        assert_removed(&mut mate_ws).await;
+        assert!(try_connect(addr, session_id, mate).await.is_none());
+
+        let knocks = crate::test_support::default_knock_limiter();
+        grant_invitee(&pool, &SyncNotifier::new(), &manager, &knocks, session_id, host, mate, "wrapped")
+            .await
+            .unwrap();
+        assert!(try_connect(addr, session_id, mate).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn removing_the_requester_withdraws_their_control_request() {
+        let pool = test_pool_or_skip!();
+        let (_, _, _, mate, mut host_ws, mut mate_ws) = joined_mate(&pool).await;
+        send_json(&mut mate_ws, serde_json::json!({"type": "request_control"})).await;
+        assert_eq!(next_of_type(&mut host_ws, "control_update").await.unwrap()["requester"], mate.to_string());
+
+        remove(&mut host_ws, mate).await;
+
+        let update = next_of_type(&mut host_ws, "control_update").await.unwrap();
+        assert!(update["requester"].is_null(), "{update:?}");
+    }
+
+    #[tokio::test]
+    async fn the_holder_hands_control_back_to_the_host() {
+        let pool = test_pool_or_skip!();
+        let (_, _, host, mate, mut host_ws, mut mate_ws) = joined_mate(&pool).await;
+        grant(&mut host_ws, &mut mate_ws, mate).await;
+        assert_eq!(next_of_type(&mut host_ws, "control_update").await.unwrap()["holder"], mate.to_string());
+
+        send_json(&mut mate_ws, serde_json::json!({"type": "release_control"})).await;
+
+        let update = next_of_type(&mut host_ws, "control_update").await.unwrap();
+        assert_eq!(update["holder"], host.to_string());
+        assert_input_dropped(&mut host_ws, &mut mate_ws).await;
+    }
+
+    #[tokio::test]
+    async fn releasing_control_you_do_not_hold_changes_nothing() {
+        let pool = test_pool_or_skip!();
+        let (_, _, _, mate, mut host_ws, mut mate_ws) = joined_mate(&pool).await;
+
+        send_json(&mut mate_ws, serde_json::json!({"type": "release_control"})).await;
+        send_json(&mut mate_ws, serde_json::json!({"type": "request_control"})).await;
+
+        let update = next_of_type(&mut host_ws, "control_update").await.unwrap();
+        assert_eq!(update["requester"], mate.to_string(), "the release produced no update of its own");
+    }
+
+    #[tokio::test]
+    async fn removing_the_holder_takes_control_back_at_once() {
+        let pool = test_pool_or_skip!();
+        let (_, _, host, mate, mut host_ws, mut mate_ws) = joined_mate(&pool).await;
+        grant(&mut host_ws, &mut mate_ws, mate).await;
+        assert_eq!(next_of_type(&mut host_ws, "control_update").await.unwrap()["holder"], mate.to_string());
+
+        remove(&mut host_ws, mate).await;
+
+        let update = next_of_type(&mut host_ws, "control_update").await.unwrap();
+        assert_eq!(update["holder"], host.to_string(), "control must not wait for the removed socket to close");
+    }
+
+    #[tokio::test]
+    async fn control_is_never_granted_to_someone_absent() {
+        let pool = test_pool_or_skip!();
+        let (_, _, host, mate, mut host_ws, mut mate_ws) = joined_mate(&pool).await;
+
+        send_json(&mut host_ws, serde_json::json!({"type": "grant_control", "target_user_id": Uuid::new_v4()})).await;
+        send_json(&mut mate_ws, serde_json::json!({"type": "request_control"})).await;
+
+        let update = next_of_type(&mut host_ws, "control_update").await.unwrap();
+        assert_eq!(update["holder"], host.to_string());
+        assert_eq!(update["requester"], mate.to_string());
     }
 }

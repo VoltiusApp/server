@@ -36,6 +36,8 @@ pub struct SessionState {
     /// Users granted access individually (issue #66). Authoritative for WS
     /// authorization; lost on restart along with the session itself.
     pub invitees: std::collections::HashSet<Uuid>,
+    /// Removed by the host: refused admission until the host invites them again.
+    pub removed: std::collections::HashSet<Uuid>,
     pub host_user_id: Uuid,
     pub host_public_key: String,
     pub visibility: String,
@@ -58,6 +60,28 @@ pub struct SessionState {
 impl SessionState {
     pub fn recheck_access(&self) {
         self.access_changed.send_replace(());
+    }
+
+    pub fn broadcast_control(&self) {
+        let update = serde_json::json!({
+            "type": "control_update",
+            "holder": self.control_holder,
+            "requester": self.pending_control_request,
+        });
+        let _ = self.tx.send(update.to_string());
+    }
+
+    /// Hands control back to the host if `user` holds it, and drops their pending request.
+    pub fn release_control_of(&mut self, user: Uuid) {
+        let held = self.control_holder == user;
+        let requested = self.pending_control_request == Some(user);
+        if held {
+            self.control_holder = self.host_user_id;
+        }
+        if held || requested {
+            self.pending_control_request = None;
+            self.broadcast_control();
+        }
     }
 
     pub fn send_to(&self, user_id: Uuid, frame: String) {
@@ -127,6 +151,7 @@ impl TerminalManager {
                 vault_ids: vec![],
                 allowed_roles: vec![],
                 invitees: std::collections::HashSet::new(),
+                removed: std::collections::HashSet::new(),
                 host_user_id: host,
                 host_public_key: String::new(),
                 visibility: "direct".to_string(),
