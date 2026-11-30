@@ -4649,6 +4649,14 @@ mod live_revoke_tests {
     async fn a_removed_vault_member_is_dropped_and_kept_out() {
         let pool = test_pool_or_skip!();
         let mut s = vault_session_with_joined_mate(&pool).await;
+        sqlx::query("INSERT INTO terminal_session_vaults (session_id, team_id) VALUES ($1, $2)")
+            .bind(s.session_id)
+            .bind(s.team)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let viewer = crate::test_support::seed_role(&pool, s.team, "viewer", crate::permissions::PERM_VIEW_TERMINAL_SESSIONS).await;
+        crate::test_support::assign_role(&pool, s.team, s.mate, viewer).await;
         assert!(lists_session(&pool, &s.manager, s.mate, s.session_id).await);
 
         remove(&mut s.host_ws, s.mate).await;
