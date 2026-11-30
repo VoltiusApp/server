@@ -1847,6 +1847,22 @@ async fn handle_socket(
                 }
             }
 
+            "release_control" => {
+                let mut sessions = manager.sessions.lock().await;
+                if let Some(state) = sessions.get_mut(&session_id) {
+                    if state.control_holder == user_id && state.host_user_id != user_id {
+                        state.control_holder = state.host_user_id;
+                        let update = serde_json::json!({
+                            "type": "control_update",
+                            "holder": state.host_user_id,
+                            "requester": state.pending_control_request,
+                        })
+                        .to_string();
+                        let _ = state.tx.send(update);
+                    }
+                }
+            }
+
             "remove_participant" => {
                 if let Some(target) = target_user(&parsed) {
                     if let Err(e) = remove_participant(&pool, &manager, session_id, user_id, target).await {
@@ -4687,5 +4703,31 @@ mod live_revoke_tests {
 
         let update = next_of_type(&mut host_ws, "control_update").await.unwrap();
         assert!(update["requester"].is_null(), "{update:?}");
+    }
+
+    #[tokio::test]
+    async fn the_holder_hands_control_back_to_the_host() {
+        let pool = test_pool_or_skip!();
+        let (_, _, host, mate, mut host_ws, mut mate_ws) = joined_mate(&pool).await;
+        grant(&mut host_ws, &mut mate_ws, mate).await;
+        assert_eq!(next_of_type(&mut host_ws, "control_update").await.unwrap()["holder"], mate.to_string());
+
+        send_json(&mut mate_ws, serde_json::json!({"type": "release_control"})).await;
+
+        let update = next_of_type(&mut host_ws, "control_update").await.unwrap();
+        assert_eq!(update["holder"], host.to_string());
+        assert_input_dropped(&mut host_ws, &mut mate_ws).await;
+    }
+
+    #[tokio::test]
+    async fn releasing_control_you_do_not_hold_changes_nothing() {
+        let pool = test_pool_or_skip!();
+        let (_, _, _, mate, mut host_ws, mut mate_ws) = joined_mate(&pool).await;
+
+        send_json(&mut mate_ws, serde_json::json!({"type": "release_control"})).await;
+        send_json(&mut mate_ws, serde_json::json!({"type": "request_control"})).await;
+
+        let update = next_of_type(&mut host_ws, "control_update").await.unwrap();
+        assert_eq!(update["requester"], mate.to_string(), "the release produced no update of its own");
     }
 }
