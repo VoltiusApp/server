@@ -1606,6 +1606,7 @@ async fn handle_socket(
         warn!(session_id = %session_id, user_id = %user_id, "WS: unauthorized user rejected");
         return;
     }
+    let mut removal_rx = access_rx.clone();
 
     stamp_acceptance(&pool, session_id, user_id).await;
 
@@ -1636,6 +1637,9 @@ async fn handle_socket(
             None => return,
         };
 
+        if state.removed.contains(&user_id) {
+            return;
+        }
         state.participants.insert(user_id, Participant::new(user_id, handle.clone()));
         state.direct.insert(user_id, direct_tx);
 
@@ -1704,6 +1708,7 @@ async fn handle_socket(
             tokio::pin!(signed_out);
             loop {
                 tokio::select! {
+                    biased;
                     () = &mut stopping => {
                         end_socket(&mut ws_sender, SERVER_RESTART_FRAME, Some(axum::extract::ws::close_code::RESTART)).await;
                         break;
@@ -1747,6 +1752,14 @@ async fn handle_socket(
         let msg = tokio::select! {
             msg = ws_receiver.next() => msg,
             _ = &mut send_task => break,
+            Ok(()) = removal_rx.changed() => {
+                if manager.sessions.lock().await.get(&session_id).is_some_and(|s| s.removed.contains(&user_id)) {
+                    // Lets the send half tell them why before the socket drops.
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut send_task).await;
+                    break;
+                }
+                continue;
+            }
         };
         let Some(Ok(msg)) = msg else { break };
         let text = match msg {
@@ -1772,7 +1785,7 @@ async fn handle_socket(
                 let mut sessions = manager.sessions.lock().await;
                 let Some(state) = sessions.get_mut(&session_id) else { continue };
                 let allowed_sender = if is_output { state.host_user_id } else { state.control_holder };
-                if user_id != allowed_sender {
+                if user_id != allowed_sender || state.removed.contains(&user_id) {
                     continue;
                 }
 
@@ -1798,15 +1811,9 @@ async fn handle_socket(
             "request_control" => {
                 let mut sessions = manager.sessions.lock().await;
                 if let Some(state) = sessions.get_mut(&session_id) {
-                    if state.control_holder != user_id {
+                    if state.control_holder != user_id && !state.removed.contains(&user_id) {
                         state.pending_control_request = Some(user_id);
-                        let update = serde_json::json!({
-                            "type": "control_update",
-                            "holder": state.control_holder,
-                            "requester": user_id,
-                        })
-                        .to_string();
-                        let _ = state.tx.send(update);
+                        state.broadcast_control();
                     }
                 }
             }
@@ -1815,16 +1822,10 @@ async fn handle_socket(
                 let mut sessions = manager.sessions.lock().await;
                 if let Some(state) = sessions.get_mut(&session_id) {
                     if state.host_user_id == user_id {
-                        if let Some(target) = target_user(&parsed) {
+                        if let Some(target) = target_user(&parsed).filter(|t| state.participants.contains_key(t)) {
                             state.control_holder = target;
                             state.pending_control_request = None;
-                            let update = serde_json::json!({
-                                "type": "control_update",
-                                "holder": target,
-                                "requester": serde_json::Value::Null,
-                            })
-                            .to_string();
-                            let _ = state.tx.send(update);
+                            state.broadcast_control();
                         }
                     }
                 }
@@ -1836,13 +1837,7 @@ async fn handle_socket(
                     if state.host_user_id == user_id {
                         state.control_holder = state.host_user_id;
                         state.pending_control_request = None;
-                        let update = serde_json::json!({
-                            "type": "control_update",
-                            "holder": state.host_user_id,
-                            "requester": serde_json::Value::Null,
-                        })
-                        .to_string();
-                        let _ = state.tx.send(update);
+                        state.broadcast_control();
                     }
                 }
             }
@@ -1852,13 +1847,7 @@ async fn handle_socket(
                 if let Some(state) = sessions.get_mut(&session_id) {
                     if state.control_holder == user_id && state.host_user_id != user_id {
                         state.control_holder = state.host_user_id;
-                        let update = serde_json::json!({
-                            "type": "control_update",
-                            "holder": state.host_user_id,
-                            "requester": state.pending_control_request,
-                        })
-                        .to_string();
-                        let _ = state.tx.send(update);
+                        state.broadcast_control();
                     }
                 }
             }
@@ -1921,6 +1910,7 @@ pub(crate) async fn remove_participant(
             return Ok(());
         }
         state.removed.insert(target);
+        state.release_control_of(target);
         state.recheck_access();
     }
     revoke_one_grant(pool, manager, session_id, target).await
@@ -1941,21 +1931,7 @@ async fn cleanup_participant(
             if !host {
                 state.participants.remove(&user_id);
                 state.direct.remove(&user_id);
-                let held = state.control_holder == user_id;
-                let requested = state.pending_control_request == Some(user_id);
-                if held || requested {
-                    if held {
-                        state.control_holder = state.host_user_id;
-                    }
-                    state.pending_control_request = None;
-                    let update = serde_json::json!({
-                        "type": "control_update",
-                        "holder": state.control_holder,
-                        "requester": serde_json::Value::Null,
-                    })
-                    .to_string();
-                    let _ = state.tx.send(update);
-                }
+                state.release_control_of(user_id);
             }
             host
         } else {
@@ -4737,5 +4713,31 @@ mod live_revoke_tests {
 
         let update = next_of_type(&mut host_ws, "control_update").await.unwrap();
         assert_eq!(update["requester"], mate.to_string(), "the release produced no update of its own");
+    }
+
+    #[tokio::test]
+    async fn removing_the_holder_takes_control_back_at_once() {
+        let pool = test_pool_or_skip!();
+        let (_, _, host, mate, mut host_ws, mut mate_ws) = joined_mate(&pool).await;
+        grant(&mut host_ws, &mut mate_ws, mate).await;
+        assert_eq!(next_of_type(&mut host_ws, "control_update").await.unwrap()["holder"], mate.to_string());
+
+        remove(&mut host_ws, mate).await;
+
+        let update = next_of_type(&mut host_ws, "control_update").await.unwrap();
+        assert_eq!(update["holder"], host.to_string(), "control must not wait for the removed socket to close");
+    }
+
+    #[tokio::test]
+    async fn control_is_never_granted_to_someone_absent() {
+        let pool = test_pool_or_skip!();
+        let (_, _, host, mate, mut host_ws, mut mate_ws) = joined_mate(&pool).await;
+
+        send_json(&mut host_ws, serde_json::json!({"type": "grant_control", "target_user_id": Uuid::new_v4()})).await;
+        send_json(&mut mate_ws, serde_json::json!({"type": "request_control"})).await;
+
+        let update = next_of_type(&mut host_ws, "control_update").await.unwrap();
+        assert_eq!(update["holder"], host.to_string());
+        assert_eq!(update["requester"], mate.to_string());
     }
 }
