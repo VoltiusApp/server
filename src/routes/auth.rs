@@ -947,7 +947,7 @@ pub async fn verify_email(
     }
 }
 
-async fn issue_verification_token(conn: &mut sqlx::PgConnection, user_id: Uuid) -> Result<String, StatusCode> {
+pub(crate) async fn issue_verification_token(conn: &mut sqlx::PgConnection, user_id: Uuid) -> Result<String, StatusCode> {
     let token: String = sqlx::query_scalar(
         "INSERT INTO email_verification_tokens (user_id) VALUES ($1) RETURNING token",
     )
