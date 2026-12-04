@@ -105,7 +105,8 @@ async fn open_session(pool: &PgPool, user_id: Uuid, device: &Device) -> Result<U
 }
 
 /// Bumps the token version, ending every login session but the caller's.
-async fn reset_sessions(pool: &PgPool, user_id: Uuid, current: CurrentSession) -> Result<(), StatusCode> {
+/// The admin API uses it with no caller session to end all of them.
+pub(crate) async fn reset_sessions(pool: &PgPool, user_id: Uuid, current: CurrentSession) -> Result<(), StatusCode> {
     let mut tx = pool.begin().await.map_err(session_db_failure(user_id))?;
     sqlx::query("UPDATE users SET token_version = token_version + 1 WHERE id = $1")
         .bind(user_id)
