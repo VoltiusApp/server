@@ -20,7 +20,7 @@ use crate::PresenceMap;
 
 // ─── Audit helper ─────────────────────────────────────────────────────────────
 
-async fn write_audit(
+pub(crate) async fn write_audit(
     pool: &PgPool,
     admin_email: &str,
     target_id: Option<Uuid>,
