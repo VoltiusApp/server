@@ -884,6 +884,15 @@ async fn main() {
             get(routes::admin::list_user_churn),
         )
         .route("/v1/admin/audit-log", get(routes::admin::list_audit_log))
+        .route("/v1/admin/users/:id/sessions", get(routes::admin::list_user_sessions))
+        .route(
+            "/v1/admin/users/:id/sessions/end-all",
+            post(routes::admin::end_all_user_sessions),
+        )
+        .route(
+            "/v1/admin/users/:id/sessions/:session_id",
+            delete(routes::admin::end_user_session),
+        )
         .route("/v1/admin/churn", get(routes::admin::list_churn))
         .route("/v1/admin/presence", get(routes::admin::get_presence))
         .layer(middleware::from_fn(terminal_manager::recheck_sessions_after_access_write))
