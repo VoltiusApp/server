@@ -170,6 +170,39 @@ pub async fn subscription_for_payment(obj: &Value) -> Result<Option<String>, Str
         .map(str::to_string))
 }
 
+pub async fn list_page(path: &str, query: &[(&str, String)]) -> Result<Value, StripeError> {
+    let qs = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(query.iter().map(|(k, v)| (*k, v.as_str())))
+        .finish();
+    request(reqwest::Method::GET, &format!("{path}?{qs}"), None).await
+}
+
+pub async fn list_all(
+    path: &str,
+    query: &[(&str, String)],
+    max_pages: usize,
+) -> Result<Vec<Value>, StripeError> {
+    let mut all: Vec<Value> = Vec::new();
+    let mut q = query.to_vec();
+    q.push(("limit", "100".into()));
+    for page in 1..=max_pages {
+        let v = list_page(path, &q).await?;
+        let data = v["data"].as_array().cloned().unwrap_or_default();
+        let last = data.last().and_then(|d| d["id"].as_str()).map(str::to_string);
+        all.extend(data);
+        let (true, Some(last)) = (v["has_more"].as_bool().unwrap_or(false), last) else {
+            return Ok(all);
+        };
+        if page == max_pages {
+            tracing::warn!(path, cap = max_pages, "Stripe list truncated at page cap");
+            break;
+        }
+        q.retain(|(k, _)| *k != "starting_after");
+        q.push(("starting_after", last));
+    }
+    Ok(all)
+}
+
 pub async fn update_quantity(
     sub_id: &str,
     quantity: u32,
@@ -490,6 +523,24 @@ pub(crate) mod tests {
         );
         assert_eq!(c[0].1["stripe-version"], API_VERSION);
         assert_eq!(c.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn list_all_paginates_with_starting_after_and_caps() {
+        let _g = EnvLockGuard(env_lock());
+        let (base, cap) = mock_routes(vec![(
+            "/v1/things".into(),
+            r#"{"has_more":true,"data":[{"id":"x1"},{"id":"x2"}]}"#.into(),
+        )])
+        .await;
+        setup(&base);
+        let all = list_all("/v1/things", &[("status", "all".into())], 3).await;
+        teardown();
+        assert_eq!(all.unwrap().len(), 6);
+        let c = cap.lock().unwrap();
+        assert_eq!(c.len(), 3);
+        assert_eq!(c[0].0, "GET /v1/things?status=all&limit=100");
+        assert_eq!(c[1].0, "GET /v1/things?status=all&limit=100&starting_after=x2");
     }
 
     #[test]

@@ -13,7 +13,7 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::auth::AdminEmail;
-use crate::lemonsqueezy::{LsCache, LsSummaryResponse};
+use crate::billing::metrics::{BillingCache, BillingSummaryResponse};
 use crate::sync_notifier::SyncNotifier;
 use crate::user_purge::RELEASED_EMAIL;
 use crate::PresenceMap;
@@ -42,23 +42,27 @@ async fn write_audit(
     }
 }
 
-// ─── Lemon Squeezy live summary ───────────────────────────────────────────────
+// ─── Billing live summary ─────────────────────────────────────────────────────
 
 #[derive(Deserialize)]
-pub struct LsSummaryQuery {
-    /// If true, force a fresh fetch from LS before returning.
+pub struct BillingSummaryQuery {
+    /// If true, force a fresh fetch from Stripe before returning.
     refresh: Option<bool>,
 }
 
-pub async fn get_lemonsqueezy_summary(
-    Extension(cache): Extension<LsCache>,
-    Query(q): Query<LsSummaryQuery>,
-) -> Json<LsSummaryResponse> {
+pub async fn get_billing_summary(
+    State(pool): State<PgPool>,
+    Extension(cache): Extension<BillingCache>,
+    Query(q): Query<BillingSummaryQuery>,
+) -> Json<BillingSummaryResponse> {
     if q.refresh.unwrap_or(false) {
-        let _ = cache.refresh().await;
+        let _ = cache.refresh(&pool).await;
     }
     Json(cache.summary().await)
 }
+
+const STRIPE_DASHBOARD_URL_SQL: &str = "CASE WHEN billing_provider = 'stripe' AND billing_customer_id IS NOT NULL \
+     THEN 'https://dashboard.stripe.com/customers/' || billing_customer_id END";
 
 // ─── Overview (home page) ─────────────────────────────────────────────────────
 
@@ -141,7 +145,7 @@ pub struct RecentChurnRow {
 }
 
 // Monthly price per paying unit. teams/business are per-seat; pro is per-user.
-// Only accounts with a LemonSqueezy subscription count as paying: card-free
+// Only accounts with a billing subscription count as paying: card-free
 // trials and hand-granted (comped) accounts add nothing to MRR.
 const PRICE_PRO: i64 = 7;
 const PRICE_TEAMS_PER_SEAT: i64 = 15;
@@ -618,6 +622,8 @@ pub struct UserDetail {
     discount_pct: Option<i16>,
     billing_customer_id: Option<String>,
     billing_subscription_id: Option<String>,
+    billing_provider: Option<String>,
+    stripe_dashboard_url: Option<String>,
     admin_override: bool,
     created_at: DateTime<Utc>,
     seat_count: Option<i32>,
@@ -644,12 +650,14 @@ pub async fn get_user(
         SELECT id, email, handle, account_id, subscription_tier, trial_ends_at, trial_used,
                is_banned, is_admin, ban_reason, banned_at, admin_notes, discount_pct,
                billing_customer_id, billing_subscription_id, admin_override, created_at, seat_count,
+               billing_provider, {} AS stripe_dashboard_url,
                last_seen_on, deleted_at, deletion_reason, deleted_by,
                email_verified, email_verified_at, email_undeliverable_at,
                pro_trial_available, teams_trial_available,
                {} AS two_factor_enabled
         FROM users WHERE id = $1
         "#,
+        STRIPE_DASHBOARD_URL_SQL,
         crate::two_factor::ENABLED_SQL
     ))
     .bind(user_id)
@@ -1504,14 +1512,29 @@ pub async fn get_presence(
 // ─── CSV export ───────────────────────────────────────────────────────────────
 
 pub async fn export_users_csv(State(pool): State<PgPool>) -> Result<Response<Body>, StatusCode> {
-    let rows = sqlx::query_as::<_, (Uuid, String, String, String, Option<DateTime<Utc>>, bool, bool, DateTime<Utc>, Option<String>)>(
+    type CsvRow = (
+        Uuid,
+        String,
+        String,
+        String,
+        Option<DateTime<Utc>>,
+        bool,
+        bool,
+        DateTime<Utc>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let rows = sqlx::query_as::<_, CsvRow>(&format!(
         r#"
         SELECT u.id, u.email, u.handle, u.subscription_tier, u.trial_ends_at, u.trial_used, u.is_banned,
-               u.created_at, u.billing_customer_id
+               u.created_at, u.billing_customer_id, u.billing_provider, u.billing_subscription_id,
+               {STRIPE_DASHBOARD_URL_SQL}
         FROM users u
         ORDER BY u.created_at DESC
-        "#,
-    )
+        "#
+    ))
     .fetch_all(&pool)
     .await
     .map_err(|e| {
@@ -1520,11 +1543,11 @@ pub async fn export_users_csv(State(pool): State<PgPool>) -> Result<Response<Bod
     })?;
 
     let mut csv = String::from(
-        "id,email,handle,tier,trial_ends_at,trial_used,is_banned,created_at,billing_customer_id\n",
+        "id,email,handle,tier,trial_ends_at,trial_used,is_banned,created_at,billing_customer_id,billing_provider,billing_subscription_id,stripe_dashboard_url\n",
     );
     for row in rows {
         csv.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{},{},{},{},{}\n",
             row.0,
             row.1,
             row.2,
@@ -1534,6 +1557,9 @@ pub async fn export_users_csv(State(pool): State<PgPool>) -> Result<Response<Bod
             row.6,
             row.7.to_rfc3339(),
             row.8.unwrap_or_default(),
+            row.9.unwrap_or_default(),
+            row.10.unwrap_or_default(),
+            row.11.unwrap_or_default(),
         ));
     }
 
@@ -2679,6 +2705,50 @@ mod admin_handler_tests {
             .await
             .expect("current_date");
         assert_eq!(body["last_seen_on"].as_str(), Some(today.to_string().as_str()));
+    }
+
+    #[tokio::test]
+    async fn user_detail_exposes_billing_provider() {
+        let pool = test_pool_or_skip!();
+        let stripe_user = seed_user(&pool).await;
+        let ls_user = seed_user(&pool).await;
+        sqlx::query(
+            "UPDATE users SET billing_provider = CASE WHEN id = $1 THEN 'stripe' ELSE 'lemonsqueezy' END,
+                 billing_customer_id = 'cus_' || left(id::text, 8),
+                 billing_subscription_id = 'sub_' || left(id::text, 8)
+             WHERE id IN ($1, $2)",
+        )
+        .bind(stripe_user)
+        .bind(ls_user)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let short = |id: Uuid| id.to_string()[..8].to_string();
+
+        let body = serde_json::to_value(get_user(State(pool.clone()), Path(stripe_user)).await.unwrap().0).unwrap();
+        assert_eq!(body["billing_provider"], "stripe");
+        assert_eq!(body["billing_subscription_id"], format!("sub_{}", short(stripe_user)));
+        assert_eq!(
+            body["stripe_dashboard_url"],
+            format!("https://dashboard.stripe.com/customers/cus_{}", short(stripe_user))
+        );
+
+        let body = serde_json::to_value(get_user(State(pool.clone()), Path(ls_user)).await.unwrap().0).unwrap();
+        assert_eq!(body["billing_provider"], "lemonsqueezy");
+        assert!(body["stripe_dashboard_url"].is_null());
+
+        let resp = export_users_csv(State(pool.clone())).await.unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let csv = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(csv.starts_with(
+            "id,email,handle,tier,trial_ends_at,trial_used,is_banned,created_at,billing_customer_id,billing_provider,billing_subscription_id,stripe_dashboard_url\n"
+        ));
+        let line = |id: Uuid| csv.lines().find(|l| l.starts_with(&id.to_string())).unwrap().to_string();
+        assert!(line(stripe_user).ends_with(&format!(
+            ",cus_{s},stripe,sub_{s},https://dashboard.stripe.com/customers/cus_{s}",
+            s = short(stripe_user)
+        )));
+        assert!(line(ls_user).ends_with(&format!(",cus_{s},lemonsqueezy,sub_{s},", s = short(ls_user))));
     }
 
     use crate::features::Features;

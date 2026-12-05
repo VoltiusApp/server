@@ -8,8 +8,6 @@ mod entitlement;
 mod features;
 mod handles;
 mod last_seen;
-#[allow(dead_code)] // LS webhook helpers left until the metrics module moves to Stripe
-mod lemonsqueezy;
 mod login_sessions;
 mod models;
 mod object_authz;
@@ -327,9 +325,9 @@ async fn main() {
     let enrollment_redeem_limiter = EnrollmentRedeemRateLimiter(hourly(20, "enrollment_redeem"));
     let resend_verification_limiter = ResendVerificationRateLimiter(hourly(5, "resend_verification"));
 
-    // Lemon Squeezy live metrics cache (background refresh every 5 min).
-    let ls_cache = lemonsqueezy::LsCache::default();
-    lemonsqueezy::spawn_refresher(ls_cache.clone());
+    // Billing live metrics cache (background refresh every 5 min).
+    let billing_cache = billing::metrics::BillingCache::default();
+    billing::metrics::spawn_refresher(billing_cache.clone(), pool.clone());
     tracing::info!(
         trusted_proxies = rate_limit::trusted_proxy_count(),
         auth_per_minute,
@@ -848,8 +846,12 @@ async fn main() {
     let admin_routes = Router::new()
         .route("/v1/admin/overview", get(routes::admin::get_overview))
         .route(
+            "/v1/admin/billing/summary",
+            get(routes::admin::get_billing_summary),
+        )
+        .route(
             "/v1/admin/lemonsqueezy/summary",
-            get(routes::admin::get_lemonsqueezy_summary),
+            get(routes::admin::get_billing_summary),
         )
         .route(
             "/v1/admin/users/export",
@@ -896,7 +898,7 @@ async fn main() {
         .layer(Extension(terminal_manager.clone()))
         .layer(Extension(notifier.clone()))
         .layer(Extension(presence_map.clone()))
-        .layer(Extension(ls_cache.clone()));
+        .layer(Extension(billing_cache.clone()));
 
     let metrics_route = Router::new()
         .route("/metrics", get(routes::metrics::get_metrics))
