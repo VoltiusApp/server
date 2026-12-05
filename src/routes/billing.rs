@@ -158,10 +158,10 @@ async fn persist_subscription_state(
     sqlx::query(
         "UPDATE users SET
             subscription_tier = $1,
-            ls_customer_id = COALESCE($2, ls_customer_id),
-            ls_subscription_id = $3,
-            ls_subscription_status = $4,
-            ls_variant_id = $5,
+            billing_customer_id = COALESCE($2, billing_customer_id),
+            billing_subscription_id = $3,
+            billing_subscription_status = $4,
+            billing_price_id = $5,
             subscription_cancelled = $6,
             subscription_renews_at = $7,
             subscription_ends_at = $8,
@@ -250,7 +250,7 @@ pub(crate) async fn cancel_ls_subscription(subscription_id: &str) -> Result<(), 
 
 async fn fetch_current_subscription_id(pool: &PgPool, user_id: Uuid) -> Result<String, StatusCode> {
     let row = sqlx::query_as::<_, (Option<String>,)>(
-        "SELECT ls_subscription_id FROM users WHERE id = $1",
+        "SELECT billing_subscription_id FROM users WHERE id = $1",
     )
     .bind(user_id)
     .fetch_one(pool)
@@ -540,8 +540,8 @@ pub async fn get_subscription(
             Option<chrono::DateTime<chrono::Utc>>,
         ),
     >(
-        "SELECT subscription_tier, trial_ends_at, seat_count, ls_subscription_id,
-                ls_subscription_status, subscription_cancelled, subscription_renews_at,
+        "SELECT subscription_tier, trial_ends_at, seat_count, billing_subscription_id,
+                billing_subscription_status, subscription_cancelled, subscription_renews_at,
                 subscription_ends_at
          FROM users WHERE id = $1",
     )

@@ -31,7 +31,7 @@ pub fn effective_tier(
 }
 
 pub const OWNER_PLAN_COLUMNS: &str =
-    "u.subscription_tier, u.trial_ends_at, u.admin_override, u.ls_subscription_id";
+    "u.subscription_tier, u.trial_ends_at, u.admin_override, u.billing_subscription_id";
 
 pub type TierRow = (String, Option<DateTime<Utc>>, bool, Option<String>);
 
@@ -95,7 +95,7 @@ pub async fn seat_plan_for_user(pool: &PgPool, user_id: Uuid) -> Option<SeatPlan
         return None;
     }
     let rows = sqlx::query_as::<_, SeatRow>(&format!(
-        "SELECT t.id, t.name, {OWNER_PLAN_COLUMNS}, u.ls_subscription_status \
+        "SELECT t.id, t.name, {OWNER_PLAN_COLUMNS}, u.billing_subscription_status \
          FROM team_members tm \
          JOIN teams t ON t.id = tm.team_id \
          JOIN users u ON u.id = t.owner_id \
@@ -123,7 +123,7 @@ pub async fn seat_plan_for_user(pool: &PgPool, user_id: Uuid) -> Option<SeatPlan
             tier: tier.to_string(),
             team_id,
             team_name,
-            trial: ls_status.as_deref() == Some("on_trial")
+            trial: ls_status.as_deref() == Some("trialing")
                 || (trial_ends_at.is_some() && ls_id.is_none() && !admin_override),
         });
     }
@@ -194,7 +194,7 @@ mod tests {
     }
 
     use crate::test_support::{
-        add_member, seed_team, seed_user, set_user_ls_status, set_user_tier, set_user_trial,
+        add_member, seed_team, seed_user, set_user_billing_status, set_user_tier, set_user_trial,
         BillingMode,
     };
 
@@ -226,6 +226,27 @@ mod tests {
         assert!(seat_upgrade("teams", Some(seat("teams"))).is_none());
         assert!(seat_upgrade("business", Some(seat("teams"))).is_none());
         assert!(seat_upgrade("free", None).is_none());
+    }
+
+    #[tokio::test]
+    async fn migration_077_keeps_lemonsqueezy_subscriber() {
+        let pool = crate::test_pool_or_skip!();
+        let user = seed_user(&pool).await;
+        sqlx::query(
+            "UPDATE users SET billing_subscription_id = '2726018', billing_customer_id = '10554516',
+                billing_price_id = '1558912', billing_subscription_status = 'active',
+                billing_provider = 'lemonsqueezy', subscription_tier = 'pro' WHERE id = $1",
+        )
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(effective_tier_for_user(&pool, user).await, "pro");
+        let bad = sqlx::query("UPDATE users SET billing_provider = 'paddle' WHERE id = $1")
+            .bind(user)
+            .execute(&pool)
+            .await;
+        assert!(bad.is_err());
     }
 
     #[tokio::test]
@@ -290,7 +311,7 @@ mod tests {
 
         let member2 = seed_user(&pool).await;
         let owner2 = owner_with(&pool, "teams").await;
-        set_user_ls_status(&pool, owner2, "on_trial").await;
+        set_user_billing_status(&pool, owner2, "trialing").await;
         team_of(&pool, owner2, &[member2]).await;
         assert!(seat_plan_for_user(&pool, member2).await.unwrap().trial);
     }

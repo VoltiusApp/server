@@ -116,10 +116,10 @@ where
 
     // Locks the row so a concurrent subscription webhook or second delete waits.
     let renewing_subscription: Option<String> = sqlx::query_scalar::<_, Option<String>>(
-        "SELECT CASE WHEN ls_subscription_id IS NOT NULL
+        "SELECT CASE WHEN billing_subscription_id IS NOT NULL
                        AND NOT subscription_cancelled
-                       AND COALESCE(ls_subscription_status, '') NOT IN ('cancelled', 'expired')
-                     THEN ls_subscription_id END
+                       AND COALESCE(billing_subscription_status, '') NOT IN ('cancelled', 'expired')
+                     THEN billing_subscription_id END
            FROM users WHERE id = $1 FOR UPDATE",
     )
     .bind(user_id)
@@ -325,7 +325,7 @@ mod tests {
     async fn set_subscription(pool: &PgPool, user: Uuid, status: &str, cancelled: bool) -> String {
         let sub = format!("sub-{}", Uuid::new_v4());
         sqlx::query(
-            "UPDATE users SET ls_subscription_id = $2, ls_subscription_status = $3,
+            "UPDATE users SET billing_subscription_id = $2, billing_subscription_status = $3,
                     subscription_cancelled = $4 WHERE id = $1",
         )
         .bind(user)
@@ -395,7 +395,7 @@ mod tests {
         assert!(team_exists(&pool, lonely).await, "rolled back, not half-deleted");
         assert!(team_exists(&pool, shared).await);
         let still: Option<String> =
-            sqlx::query_scalar("SELECT ls_subscription_id FROM users WHERE id = $1")
+            sqlx::query_scalar("SELECT billing_subscription_id FROM users WHERE id = $1")
                 .bind(me)
                 .fetch_one(&pool)
                 .await
@@ -557,7 +557,7 @@ mod tests {
     async fn a_failed_cancellation_keeps_the_account() {
         let pool = test_pool_or_skip!();
         let me = seed_user(&pool).await;
-        set_subscription(&pool, me, "on_trial", false).await;
+        set_subscription(&pool, me, "trialing", false).await;
         let team = seed_team_with_roles(&pool, me).await;
 
         let err = delete_account_inner(&pool, me, |_| async { Err(StatusCode::BAD_GATEWAY) })

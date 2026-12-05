@@ -187,18 +187,18 @@ async fn billing_counts(pool: &PgPool, only: Option<Vec<Uuid>>) -> Result<Billin
             COUNT(*) FILTER (WHERE deleted_at IS NULL) AS total,
             COUNT(*) FILTER (WHERE deleted_at IS NULL AND subscription_tier = 'free') AS free,
             COUNT(*) FILTER (WHERE deleted_at IS NULL AND subscription_tier = 'pro') AS pro,
-            COUNT(*) FILTER (WHERE deleted_at IS NULL AND subscription_tier = 'pro' AND ls_subscription_id IS NULL AND trial_ends_at IS NOT NULL) AS pro_trial,
-            COUNT(*) FILTER (WHERE deleted_at IS NULL AND subscription_tier = 'pro' AND ls_subscription_id IS NOT NULL) AS paid_pro,
-            COUNT(*) FILTER (WHERE deleted_at IS NULL AND subscription_tier = 'teams' AND (ls_subscription_id IS NOT NULL OR trial_ends_at IS NULL)) AS teams,
-            COUNT(*) FILTER (WHERE deleted_at IS NULL AND subscription_tier = 'teams' AND ls_subscription_id IS NULL AND trial_ends_at IS NOT NULL) AS teams_trial,
-            COUNT(*) FILTER (WHERE deleted_at IS NULL AND subscription_tier = 'teams' AND ls_subscription_id IS NOT NULL) AS paid_teams,
-            COUNT(*) FILTER (WHERE deleted_at IS NULL AND subscription_tier = 'business' AND (ls_subscription_id IS NOT NULL OR trial_ends_at IS NULL)) AS business,
-            COUNT(*) FILTER (WHERE deleted_at IS NULL AND subscription_tier = 'business' AND ls_subscription_id IS NOT NULL) AS paid_business,
+            COUNT(*) FILTER (WHERE deleted_at IS NULL AND subscription_tier = 'pro' AND billing_subscription_id IS NULL AND trial_ends_at IS NOT NULL) AS pro_trial,
+            COUNT(*) FILTER (WHERE deleted_at IS NULL AND subscription_tier = 'pro' AND billing_subscription_id IS NOT NULL) AS paid_pro,
+            COUNT(*) FILTER (WHERE deleted_at IS NULL AND subscription_tier = 'teams' AND (billing_subscription_id IS NOT NULL OR trial_ends_at IS NULL)) AS teams,
+            COUNT(*) FILTER (WHERE deleted_at IS NULL AND subscription_tier = 'teams' AND billing_subscription_id IS NULL AND trial_ends_at IS NOT NULL) AS teams_trial,
+            COUNT(*) FILTER (WHERE deleted_at IS NULL AND subscription_tier = 'teams' AND billing_subscription_id IS NOT NULL) AS paid_teams,
+            COUNT(*) FILTER (WHERE deleted_at IS NULL AND subscription_tier = 'business' AND (billing_subscription_id IS NOT NULL OR trial_ends_at IS NULL)) AS business,
+            COUNT(*) FILTER (WHERE deleted_at IS NULL AND subscription_tier = 'business' AND billing_subscription_id IS NOT NULL) AS paid_business,
             COUNT(*) FILTER (WHERE deleted_at IS NULL AND trial_ends_at IS NOT NULL AND trial_ends_at > now()) AS trials_active,
             COUNT(*) FILTER (WHERE deleted_at IS NULL AND trial_ends_at IS NOT NULL AND trial_ends_at > now() AND trial_ends_at < now() + interval '7 days') AS trials_expiring_7d,
             COUNT(*) FILTER (WHERE deleted_at IS NOT NULL) AS deleted_pending,
-            COALESCE(SUM(COALESCE(seat_count, 3)) FILTER (WHERE subscription_tier = 'teams' AND deleted_at IS NULL AND ls_subscription_id IS NOT NULL), 0)::bigint AS teams_seats,
-            COALESCE(SUM(COALESCE(seat_count, 3)) FILTER (WHERE subscription_tier = 'business' AND deleted_at IS NULL AND ls_subscription_id IS NOT NULL), 0)::bigint AS business_seats
+            COALESCE(SUM(COALESCE(seat_count, 3)) FILTER (WHERE subscription_tier = 'teams' AND deleted_at IS NULL AND billing_subscription_id IS NOT NULL), 0)::bigint AS teams_seats,
+            COALESCE(SUM(COALESCE(seat_count, 3)) FILTER (WHERE subscription_tier = 'business' AND deleted_at IS NULL AND billing_subscription_id IS NOT NULL), 0)::bigint AS business_seats
         FROM users
         WHERE $1::uuid[] IS NULL OR id = ANY($1)
         "#,
@@ -376,7 +376,7 @@ pub async fn get_overview(State(pool): State<PgPool>) -> Result<Json<OverviewRes
     let (trials_activated_30d, trial_to_paid_30d) = sqlx::query_as::<_, (i64, i64)>(
         r#"
         SELECT COUNT(DISTINCT pe.user_id),
-               COUNT(DISTINCT pe.user_id) FILTER (WHERE u.ls_subscription_id IS NOT NULL)
+               COUNT(DISTINCT pe.user_id) FILTER (WHERE u.billing_subscription_id IS NOT NULL)
         FROM promo_events pe
         JOIN users u ON u.id = pe.user_id
         WHERE pe.event = 'activated' AND pe.created_at > now() - interval '30 days'
@@ -457,7 +457,7 @@ pub struct UserListRow {
     is_banned: bool,
     is_admin: bool,
     created_at: DateTime<Utc>,
-    ls_customer_id: Option<String>,
+    billing_customer_id: Option<String>,
     total_blob_bytes: Option<i64>,
     device_count: Option<i64>,
     last_churn_at: Option<DateTime<Utc>>,
@@ -538,7 +538,7 @@ pub async fn list_users(
             u.is_banned,
             u.is_admin,
             u.created_at,
-            u.ls_customer_id,
+            u.billing_customer_id,
             COALESCE(sb.total_blob_bytes, 0)::bigint AS total_blob_bytes,
             COALESCE(sb.device_count, 0)::bigint AS device_count,
             ce.last_churn_at,
@@ -616,8 +616,8 @@ pub struct UserDetail {
     banned_at: Option<DateTime<Utc>>,
     admin_notes: Option<String>,
     discount_pct: Option<i16>,
-    ls_customer_id: Option<String>,
-    ls_subscription_id: Option<String>,
+    billing_customer_id: Option<String>,
+    billing_subscription_id: Option<String>,
     admin_override: bool,
     created_at: DateTime<Utc>,
     seat_count: Option<i32>,
@@ -643,7 +643,7 @@ pub async fn get_user(
         r#"
         SELECT id, email, handle, account_id, subscription_tier, trial_ends_at, trial_used,
                is_banned, is_admin, ban_reason, banned_at, admin_notes, discount_pct,
-               ls_customer_id, ls_subscription_id, admin_override, created_at, seat_count,
+               billing_customer_id, billing_subscription_id, admin_override, created_at, seat_count,
                last_seen_on, deleted_at, deletion_reason, deleted_by,
                email_verified, email_verified_at, email_undeliverable_at,
                pro_trial_available, teams_trial_available,
@@ -1507,7 +1507,7 @@ pub async fn export_users_csv(State(pool): State<PgPool>) -> Result<Response<Bod
     let rows = sqlx::query_as::<_, (Uuid, String, String, String, Option<DateTime<Utc>>, bool, bool, DateTime<Utc>, Option<String>)>(
         r#"
         SELECT u.id, u.email, u.handle, u.subscription_tier, u.trial_ends_at, u.trial_used, u.is_banned,
-               u.created_at, u.ls_customer_id
+               u.created_at, u.billing_customer_id
         FROM users u
         ORDER BY u.created_at DESC
         "#,
@@ -1520,7 +1520,7 @@ pub async fn export_users_csv(State(pool): State<PgPool>) -> Result<Response<Bod
     })?;
 
     let mut csv = String::from(
-        "id,email,handle,tier,trial_ends_at,trial_used,is_banned,created_at,ls_customer_id\n",
+        "id,email,handle,tier,trial_ends_at,trial_used,is_banned,created_at,billing_customer_id\n",
     );
     for row in rows {
         csv.push_str(&format!(
@@ -2826,7 +2826,7 @@ mod admin_handler_tests {
                 sqlx::query(
                     "UPDATE users SET subscription_tier = $1, seat_count = $2, \
                      trial_ends_at = CASE WHEN $3::bigint IS NULL THEN NULL ELSE now() + ($3 * interval '1 day') END, \
-                     ls_subscription_id = CASE WHEN $4 THEN 'sub_' || id::text END WHERE id = $5",
+                     billing_subscription_id = CASE WHEN $4 THEN 'sub_' || id::text END WHERE id = $5",
                 )
                 .bind(tier)
                 .bind(seats)
@@ -2865,7 +2865,7 @@ mod admin_handler_tests {
                 sqlx::query(
                     "UPDATE users SET subscription_tier = $1, seat_count = $2, \
                      trial_ends_at = CASE WHEN $3::bigint IS NULL THEN NULL ELSE now() + ($3 * interval '1 day') END, \
-                     ls_subscription_id = CASE WHEN $4 THEN 'sub_' || id::text END WHERE id = $5",
+                     billing_subscription_id = CASE WHEN $4 THEN 'sub_' || id::text END WHERE id = $5",
                 )
                 .bind(tier)
                 .bind(seats)
@@ -2932,12 +2932,12 @@ mod admin_handler_tests {
         // Outside the 30-day window: must be ignored everywhere.
         ev(u3, "pro_redeem", "activated", "40 days").await;
         ev(u3, "teams_promo", "shown", "40 days").await;
-        sqlx::query("UPDATE users SET ls_subscription_id = 'sub_t6' WHERE id = $1")
+        sqlx::query("UPDATE users SET billing_subscription_id = 'sub_t6' WHERE id = $1")
             .bind(u1)
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query("UPDATE users SET ls_subscription_id = 'sub_t6' WHERE id = $1")
+        sqlx::query("UPDATE users SET billing_subscription_id = 'sub_t6' WHERE id = $1")
             .bind(u3)
             .execute(&pool)
             .await

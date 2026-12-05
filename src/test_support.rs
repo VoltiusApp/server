@@ -426,8 +426,8 @@ pub async fn set_user_trial(pool: &PgPool, user: Uuid, days: i64) {
         .expect("set user trial");
 }
 
-pub async fn set_user_ls_status(pool: &PgPool, user: Uuid, status: &str) {
-    sqlx::query("UPDATE users SET ls_subscription_status = $1 WHERE id = $2")
+pub async fn set_user_billing_status(pool: &PgPool, user: Uuid, status: &str) {
+    sqlx::query("UPDATE users SET billing_subscription_status = $1 WHERE id = $2")
         .bind(status)
         .bind(user)
         .execute(pool)

@@ -198,7 +198,7 @@ pub(crate) async fn require_auth_key(pool: &PgPool, user_id: Uuid, auth_key: &st
 
 async fn fetch_tier(pool: &PgPool, user_id: Uuid) -> Result<TierInfo, StatusCode> {
     let row = sqlx::query_as::<_, (String, Option<DateTime<Utc>>, bool, bool, bool, bool, bool, Option<String>, Option<DateTime<Utc>>, i32)>(
-        "SELECT subscription_tier, trial_ends_at, trial_used, is_admin, is_banned, email_verified, admin_override, ls_subscription_id, deleted_at, token_version FROM users WHERE id = $1",
+        "SELECT subscription_tier, trial_ends_at, trial_used, is_admin, is_banned, email_verified, admin_override, billing_subscription_id, deleted_at, token_version FROM users WHERE id = $1",
     )
     .bind(user_id)
     .fetch_one(pool)
@@ -208,7 +208,7 @@ async fn fetch_tier(pool: &PgPool, user_id: Uuid) -> Result<TierInfo, StatusCode
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
-    let (stored_tier, trial_ends_at, trial_used, is_admin, is_banned, email_verified, admin_override, ls_subscription_id, deleted_at, token_version) =
+    let (stored_tier, trial_ends_at, trial_used, is_admin, is_banned, email_verified, admin_override, billing_subscription_id, deleted_at, token_version) =
         row;
 
     // Soft-deleted accounts are locked: no session may be issued or renewed from one.
@@ -221,7 +221,7 @@ async fn fetch_tier(pool: &PgPool, user_id: Uuid) -> Result<TierInfo, StatusCode
     let effective = crate::entitlement::effective_tier(
         &stored_tier,
         trial_ends_at,
-        ls_subscription_id.is_some(),
+        billing_subscription_id.is_some(),
         admin_override,
         Utc::now(),
     );
@@ -1888,7 +1888,7 @@ mod handler_tests {
         let uid = seed_user_with_credentials(&pool, account_id, "auth-key-secret").await;
         set_user_tier(&pool, uid, "pro").await;
         set_user_trial(&pool, uid, -30).await; // stale trial timestamp
-        sqlx::query("UPDATE users SET ls_subscription_id = 'sub_paid' WHERE id = $1")
+        sqlx::query("UPDATE users SET billing_subscription_id = 'sub_paid' WHERE id = $1")
             .bind(uid)
             .execute(&pool)
             .await

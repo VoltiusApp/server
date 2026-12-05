@@ -63,7 +63,9 @@ fn parse_webhook_subscription(payload: &serde_json::Value) -> Option<WebhookSubs
         customer_id,
         variant_id,
         tier,
-        status: attrs["status"].as_str().map(ToOwned::to_owned),
+        status: attrs["status"]
+            .as_str()
+            .map(|s| if s == "on_trial" { "trialing" } else { s }.to_owned()),
         cancelled: attrs["cancelled"].as_bool().unwrap_or(false),
         renews_at: parse_ls_datetime(attrs["renews_at"].as_str()),
         ends_at: parse_ls_datetime(attrs["ends_at"].as_str()),
@@ -80,7 +82,7 @@ fn configured_tier_for_subscription(
         None => {
             warn!(
                 event = %event_name,
-                ls_subscription_id = %subscription.subscription_id,
+                billing_subscription_id = %subscription.subscription_id,
                 variant_id = ?subscription.variant_id,
                 "LemonSqueezy webhook variant is not configured; skipping tier update"
             );
@@ -143,7 +145,7 @@ async fn handle_subscription_created(
 ) -> StatusCode {
     let attrs = &payload["data"]["attributes"];
     let customer_email = attrs["user_email"].as_str().unwrap_or("");
-    let ls_customer_id = payload["data"]["relationships"]["customer"]["data"]["id"]
+    let billing_customer_id = payload["data"]["relationships"]["customer"]["data"]["id"]
         .as_str()
         .unwrap_or("");
     let subscription = match parse_webhook_subscription(payload) {
@@ -167,11 +169,12 @@ async fn handle_subscription_created(
         sqlx::query(
             "UPDATE users SET
                 subscription_tier = $1,
-                ls_customer_id = $2,
-                ls_subscription_id = $3,
+                billing_customer_id = $2,
+                billing_subscription_id = $3,
                 seat_count = COALESCE($4, seat_count),
-                ls_subscription_status = $5,
-                ls_variant_id = $6,
+                billing_subscription_status = $5,
+                billing_price_id = $6,
+                billing_provider = 'lemonsqueezy',
                 subscription_cancelled = $7,
                 subscription_renews_at = $8,
                 subscription_ends_at = $9,
@@ -186,7 +189,7 @@ async fn handle_subscription_created(
             subscription
                 .customer_id
                 .as_deref()
-                .unwrap_or(ls_customer_id),
+                .unwrap_or(billing_customer_id),
         )
         .bind(&subscription.subscription_id)
         .bind(subscription.seat_count)
@@ -203,11 +206,12 @@ async fn handle_subscription_created(
         sqlx::query(
             "UPDATE users SET
                 subscription_tier = $1,
-                ls_customer_id = $2,
-                ls_subscription_id = $3,
+                billing_customer_id = $2,
+                billing_subscription_id = $3,
                 seat_count = COALESCE($4, seat_count),
-                ls_subscription_status = $5,
-                ls_variant_id = $6,
+                billing_subscription_status = $5,
+                billing_price_id = $6,
+                billing_provider = 'lemonsqueezy',
                 subscription_cancelled = $7,
                 subscription_renews_at = $8,
                 subscription_ends_at = $9,
@@ -222,7 +226,7 @@ async fn handle_subscription_created(
             subscription
                 .customer_id
                 .as_deref()
-                .unwrap_or(ls_customer_id),
+                .unwrap_or(billing_customer_id),
         )
         .bind(&subscription.subscription_id)
         .bind(subscription.seat_count)
@@ -275,11 +279,11 @@ async fn handle_subscription_updated(
             return StatusCode::BAD_REQUEST;
         }
     };
-    let ls_subscription_id = subscription.subscription_id.as_str();
+    let billing_subscription_id = subscription.subscription_id.as_str();
     let tier = tier_for_subscription_update(&subscription);
     if subscription.tier.is_none() {
         warn!(
-            ls_subscription_id = %ls_subscription_id,
+            billing_subscription_id = %billing_subscription_id,
             variant_id = ?subscription.variant_id,
             "subscription_updated variant is not configured; downgrading matching subscription to free"
         );
@@ -289,12 +293,12 @@ async fn handle_subscription_updated(
         "UPDATE users SET
             subscription_tier = $1,
             seat_count = COALESCE($2, seat_count),
-            ls_subscription_status = $3,
-            ls_variant_id = $4,
+            billing_subscription_status = $3,
+            billing_price_id = $4,
             subscription_cancelled = $5,
             subscription_renews_at = $6,
             subscription_ends_at = $7
-         WHERE ls_subscription_id = $8 AND admin_override = FALSE
+         WHERE billing_subscription_id = $8 AND admin_override = FALSE
          RETURNING id",
     )
     .bind(tier)
@@ -304,18 +308,18 @@ async fn handle_subscription_updated(
     .bind(subscription.cancelled)
     .bind(subscription.renews_at)
     .bind(subscription.ends_at)
-    .bind(ls_subscription_id)
+    .bind(billing_subscription_id)
     .fetch_optional(pool)
     .await;
 
     match result {
         Ok(Some((uid,))) => {
-            info!(ls_subscription_id = %ls_subscription_id, tier = %tier, "Subscription updated");
+            info!(billing_subscription_id = %billing_subscription_id, tier = %tier, "Subscription updated");
             notifier.notify(uid, "token_invalidated".to_string());
             StatusCode::OK
         }
         Ok(None) => {
-            info!(ls_subscription_id = %ls_subscription_id, "subscription_updated: no matching user");
+            info!(billing_subscription_id = %billing_subscription_id, "subscription_updated: no matching user");
             StatusCode::OK
         }
         Err(e) => {
@@ -340,12 +344,12 @@ async fn handle_subscription_cancelled(
 
     let result = sqlx::query_as::<_, (uuid::Uuid,)>(
         "UPDATE users SET
-            ls_subscription_status = $1,
-            ls_variant_id = $2,
+            billing_subscription_status = $1,
+            billing_price_id = $2,
             subscription_cancelled = TRUE,
             subscription_renews_at = $3,
             subscription_ends_at = $4
-         WHERE ls_subscription_id = $5 AND admin_override = FALSE
+         WHERE billing_subscription_id = $5 AND admin_override = FALSE
          RETURNING id",
     )
     .bind(&subscription.status)
@@ -358,12 +362,12 @@ async fn handle_subscription_cancelled(
 
     match result {
         Ok(Some((uid,))) => {
-            info!(ls_subscription_id = %subscription.subscription_id, "Subscription cancelled at period end");
+            info!(billing_subscription_id = %subscription.subscription_id, "Subscription cancelled at period end");
             notifier.notify(uid, "token_invalidated".to_string());
             StatusCode::OK
         }
         Ok(None) => {
-            info!(ls_subscription_id = %subscription.subscription_id, "subscription_cancelled: no matching user");
+            info!(billing_subscription_id = %subscription.subscription_id, "subscription_cancelled: no matching user");
             StatusCode::OK
         }
         Err(e) => {
@@ -378,30 +382,30 @@ async fn handle_subscription_expired(
     notifier: &SyncNotifier,
     payload: &serde_json::Value,
 ) -> StatusCode {
-    let ls_subscription_id = payload["data"]["id"].as_str().unwrap_or("");
+    let billing_subscription_id = payload["data"]["id"].as_str().unwrap_or("");
 
     let old_tier_row = sqlx::query_as::<_, (uuid::Uuid, String)>(
-        "SELECT id, subscription_tier FROM users WHERE ls_subscription_id = $1",
+        "SELECT id, subscription_tier FROM users WHERE billing_subscription_id = $1",
     )
-    .bind(ls_subscription_id)
+    .bind(billing_subscription_id)
     .fetch_optional(pool)
     .await;
 
     let result = sqlx::query(
         "UPDATE users SET
             subscription_tier = 'free',
-            ls_subscription_id = NULL,
-            ls_subscription_status = NULL,
-            ls_variant_id = NULL,
+            billing_subscription_id = NULL,
+            billing_subscription_status = NULL,
+            billing_price_id = NULL,
             subscription_cancelled = FALSE,
             subscription_renews_at = NULL,
             subscription_ends_at = COALESCE(subscription_ends_at, NOW()),
             trial_used = TRUE,
             last_plan_ended_at = now(),
             last_plan_ended_kind = 'subscription'
-         WHERE ls_subscription_id = $1 AND admin_override = FALSE",
+         WHERE billing_subscription_id = $1 AND admin_override = FALSE",
     )
-    .bind(ls_subscription_id)
+    .bind(billing_subscription_id)
     .execute(pool)
     .await;
 
@@ -417,11 +421,11 @@ async fn handle_subscription_expired(
                 .await;
                 notifier.notify(user_id, "token_invalidated".to_string());
             }
-            info!(ls_subscription_id = %ls_subscription_id, "Subscription expired — downgraded to free");
+            info!(billing_subscription_id = %billing_subscription_id, "Subscription expired — downgraded to free");
             StatusCode::OK
         }
         Ok(_) => {
-            info!(ls_subscription_id = %ls_subscription_id, "subscription_expired: no matching user");
+            info!(billing_subscription_id = %billing_subscription_id, "subscription_expired: no matching user");
             StatusCode::OK
         }
         Err(e) => {
@@ -570,7 +574,7 @@ mod tests {
         let pool = crate::test_pool_or_skip!();
         let u = crate::test_support::seed_user(&pool).await;
         let sub = format!("sub_{u}");
-        sqlx::query("UPDATE users SET subscription_tier = 'pro', ls_subscription_id = $1 WHERE id = $2")
+        sqlx::query("UPDATE users SET subscription_tier = 'pro', billing_subscription_id = $1 WHERE id = $2")
             .bind(&sub)
             .bind(u)
             .execute(&pool)
