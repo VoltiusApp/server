@@ -412,6 +412,7 @@ pub async fn get_subscription(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
+    let paid = row.3.is_some() && row.4.as_deref() != Some("incomplete");
     let tier = &row.0;
     let is_team_tier = tier == "teams" || tier == "business";
     // Both numbers come from the helpers the invite path enforces with, so the
@@ -437,8 +438,8 @@ pub async fn get_subscription(
         effective_seats,
         used_seats,
         trial_ends_at: row.1.map(|t| t.timestamp()),
-        has_ls_subscription: row.3.is_some(),
-        has_paid_subscription: row.3.is_some(),
+        has_ls_subscription: paid,
+        has_paid_subscription: paid,
         billing_provider: row.8,
     }))
 }
@@ -746,6 +747,22 @@ mod tests {
         assert_eq!(info.billing_provider.as_deref(), Some("lemonsqueezy"));
         assert_eq!(info.tier, "pro");
         assert_eq!(info.renews_at, Some(1_800_000_000));
+    }
+
+    #[tokio::test]
+    async fn incomplete_subscription_is_not_reported_paid() {
+        let pool = test_pool_or_skip!();
+        let user = seed_user(&pool).await;
+        set_billing(&pool, user, "stripe", "incomplete", "free").await;
+
+        let info = get_subscription(State(pool), Extension(AuthUser(user)))
+            .await
+            .expect("info")
+            .0;
+
+        assert!(!info.has_ls_subscription);
+        assert!(!info.has_paid_subscription);
+        assert_eq!(info.status.as_deref(), Some("incomplete"));
     }
 
     #[tokio::test]

@@ -68,7 +68,9 @@ pub async fn persist_for_user<'e>(
     st: &SubscriptionState,
     link: LinkMode,
 ) -> sqlx::Result<PersistOutcome> {
-    let tier = tier_for(st.price_id.as_deref(), st.product_id.as_deref());
+    let status = stored_status(st);
+    let grants = status != "incomplete";
+    let tier = tier_for(st.price_id.as_deref(), st.product_id.as_deref()).filter(|_| grants);
     let current_only = link == LinkMode::CurrentOnly;
     let row = sqlx::query_as::<_, (Uuid,)>(
         "UPDATE users SET
@@ -81,11 +83,11 @@ pub async fn persist_for_user<'e>(
             subscription_cancelled = $7,
             subscription_renews_at = $8,
             subscription_ends_at = $9,
-            seat_count = COALESCE($10, seat_count),
-            trial_used = TRUE,
-            trial_ends_at = NULL,
-            pro_trial_available = FALSE,
-            teams_trial_available = FALSE
+            seat_count = CASE WHEN $13 THEN COALESCE($10, seat_count) ELSE seat_count END,
+            trial_used = trial_used OR $13,
+            trial_ends_at = CASE WHEN $13 THEN NULL ELSE trial_ends_at END,
+            pro_trial_available = pro_trial_available AND NOT $13,
+            teams_trial_available = teams_trial_available AND NOT $13
          WHERE id = $11 AND admin_override = FALSE
            AND (NOT $12 OR billing_subscription_id = $4)
          RETURNING id",
@@ -94,7 +96,7 @@ pub async fn persist_for_user<'e>(
     .bind(st.provider)
     .bind(&st.customer_id)
     .bind(&st.subscription_id)
-    .bind(stored_status(st))
+    .bind(status)
     .bind(&st.price_id)
     .bind(st.cancelled)
     .bind(st.renews_at)
@@ -102,6 +104,7 @@ pub async fn persist_for_user<'e>(
     .bind(st.seat_count)
     .bind(user_id)
     .bind(current_only)
+    .bind(grants)
     .fetch_optional(exec)
     .await?;
     Ok(row.map_or(PersistOutcome::Ignored, |(id,)| PersistOutcome::Updated(id)))
@@ -112,34 +115,40 @@ pub async fn end_subscription(
     subscription_id: &str,
     reason: &str,
 ) -> sqlx::Result<Option<Uuid>> {
-    let old = sqlx::query_as::<_, (Uuid, String)>(
-        "SELECT id, subscription_tier FROM users WHERE billing_subscription_id = $1",
-    )
-    .bind(subscription_id)
-    .fetch_optional(pool)
-    .await?;
-    let Some((user_id, old_tier)) = old else {
-        return Ok(None);
-    };
-    let res = sqlx::query(
-        "UPDATE users SET
-            subscription_tier = 'free',
+    // An `incomplete` subscription never granted anything, so ending it only unlinks it.
+    let ended = sqlx::query_as::<_, (Uuid, String, bool)>(
+        "WITH old AS (
+            SELECT id, subscription_tier,
+                   billing_subscription_status IS NOT DISTINCT FROM 'incomplete' AS unpaid
+              FROM users
+             WHERE billing_subscription_id = $1 AND admin_override = FALSE
+               FOR UPDATE
+         )
+         UPDATE users u SET
+            subscription_tier = CASE WHEN old.unpaid THEN u.subscription_tier ELSE 'free' END,
             billing_subscription_id = NULL,
             billing_subscription_status = NULL,
             billing_price_id = NULL,
             subscription_cancelled = FALSE,
             subscription_renews_at = NULL,
-            subscription_ends_at = COALESCE(subscription_ends_at, NOW()),
-            trial_used = TRUE,
-            last_plan_ended_at = now(),
-            last_plan_ended_kind = 'subscription'
-         WHERE billing_subscription_id = $1 AND admin_override = FALSE",
+            subscription_ends_at = CASE WHEN old.unpaid THEN u.subscription_ends_at
+                                        ELSE COALESCE(u.subscription_ends_at, NOW()) END,
+            trial_used = u.trial_used OR NOT old.unpaid,
+            last_plan_ended_at = CASE WHEN old.unpaid THEN u.last_plan_ended_at ELSE now() END,
+            last_plan_ended_kind = CASE WHEN old.unpaid THEN u.last_plan_ended_kind
+                                        ELSE 'subscription' END
+           FROM old
+          WHERE u.id = old.id
+         RETURNING u.id, old.subscription_tier, old.unpaid",
     )
     .bind(subscription_id)
-    .execute(pool)
+    .fetch_optional(pool)
     .await?;
-    if res.rows_affected() == 0 {
+    let Some((user_id, old_tier, unpaid)) = ended else {
         return Ok(None);
+    };
+    if unpaid {
+        return Ok(Some(user_id));
     }
     sqlx::query(
         "INSERT INTO churn_events (user_id, from_tier, to_tier, reason) VALUES ($1, $2, 'free', $3)",

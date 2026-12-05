@@ -679,6 +679,97 @@ mod tests {
         assert_eq!(row(&pool, uid).await, paid(&sub));
     }
 
+    type Offers = (bool, bool, bool, Option<i64>, Option<String>);
+
+    async fn offers(pool: &PgPool, uid: Uuid) -> Offers {
+        sqlx::query_as(
+            "SELECT trial_used, pro_trial_available, teams_trial_available,
+                    extract(epoch FROM trial_ends_at)::bigint, last_plan_ended_kind
+             FROM users WHERE id = $1",
+        )
+        .bind(uid)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn sync_with_status(pool: &PgPool, uid: Uuid, sub: &str, status: &str, kind: &str) {
+        let (base, _cap) = mock_routes(vec![(
+            format!("/v1/subscriptions/{sub}"),
+            sub_json(sub, Some(uid), status, "price_wh_teams", "prod_any", "cus_inc"),
+        )])
+        .await;
+        std::env::set_var("STRIPE_API_BASE", &base);
+        let obj = json!({"id": sub, "object": "subscription"});
+        assert_eq!(send(pool, kind, obj).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn incomplete_subscription_grants_nothing_until_active() {
+        let pool = crate::test_pool_or_skip!();
+        let uid = seed_user(&pool).await;
+        sqlx::query(
+            "UPDATE users SET trial_used = FALSE, pro_trial_available = TRUE,
+                teams_trial_available = TRUE WHERE id = $1",
+        )
+        .bind(uid)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let before = offers(&pool, uid).await;
+        let sub = format!("sub_inc_{}", uid.simple());
+        let _env = Env::new(NOWHERE);
+
+        sync_with_status(&pool, uid, &sub, "incomplete", "customer.subscription.created").await;
+        assert_eq!(
+            row(&pool, uid).await,
+            (
+                "free".into(),
+                Some("stripe".into()),
+                Some(sub.clone()),
+                Some("incomplete".into())
+            )
+        );
+        assert_eq!(offers(&pool, uid).await, before);
+
+        sync_with_status(&pool, uid, &sub, "active", "customer.subscription.updated").await;
+        assert_eq!(row(&pool, uid).await.0, "teams");
+        assert_eq!(
+            offers(&pool, uid).await,
+            (true, false, false, None, None)
+        );
+    }
+
+    #[tokio::test]
+    async fn incomplete_subscription_that_expires_leaves_no_trace() {
+        let pool = crate::test_pool_or_skip!();
+        let uid = seed_user(&pool).await;
+        sqlx::query(
+            "UPDATE users SET subscription_tier = 'pro', trial_ends_at = now() + interval '5 days',
+                trial_used = FALSE, pro_trial_available = FALSE, teams_trial_available = TRUE
+             WHERE id = $1",
+        )
+        .bind(uid)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let before = offers(&pool, uid).await;
+        let sub = format!("sub_ince_{}", uid.simple());
+        let _env = Env::new(NOWHERE);
+
+        sync_with_status(&pool, uid, &sub, "incomplete", "customer.subscription.created").await;
+        assert_eq!(offers(&pool, uid).await, before);
+        assert_eq!(
+            send(&pool, "customer.subscription.deleted", json!({"id": sub})).await,
+            StatusCode::OK
+        );
+
+        let r = row(&pool, uid).await;
+        assert_eq!((r.0.as_str(), r.2, r.3), ("pro", None, None));
+        assert_eq!(offers(&pool, uid).await, before);
+        assert!(churn(&pool, uid).await.is_empty());
+    }
+
     #[tokio::test]
     async fn stripe_row_with_matching_email_is_not_relinked() {
         let pool = crate::test_pool_or_skip!();
