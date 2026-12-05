@@ -121,8 +121,9 @@ where
     let mut tx = pool.begin().await.map_err(|e| db_err(e, "begin", user_id))?;
 
     // Locks the row so a concurrent subscription webhook or second delete waits.
-    let (provider, renewing_subscription): (Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT billing_provider, CASE WHEN billing_subscription_id IS NOT NULL
+    let (migration_pending, renewing_subscription): (bool, Option<String>) = sqlx::query_as(
+        "SELECT billing_provider IS NOT DISTINCT FROM 'lemonsqueezy' AND billing_subscription_id IS NOT NULL,
+                CASE WHEN billing_subscription_id IS NOT NULL
                        AND NOT subscription_cancelled
                        AND COALESCE(billing_subscription_status, '') NOT IN ('cancelled', 'expired')
                      THEN billing_subscription_id END
@@ -134,7 +135,7 @@ where
     .map_err(|e| db_err(e, "lock user", user_id))?
     .ok_or(DeleteAccountError::NotFound)?;
 
-    if provider.as_deref() == Some("lemonsqueezy") {
+    if migration_pending {
         info!(user_id = %user_id, "Account deletion refused: billing migration pending");
         return Err(DeleteAccountError::BillingMigrationPending);
     }
@@ -605,6 +606,25 @@ mod tests {
         assert_eq!(err.into_response().status(), StatusCode::CONFLICT);
         assert!(user_exists(&pool, me).await);
         assert!(team_exists(&pool, team).await);
+    }
+
+    #[tokio::test]
+    async fn a_lemonsqueezy_row_without_subscription_is_deleted() {
+        let pool = test_pool_or_skip!();
+        let me = seed_user(&pool).await;
+        sqlx::query(
+            "UPDATE users SET billing_provider = 'lemonsqueezy', billing_customer_id = 'ls_cus_1'
+              WHERE id = $1",
+        )
+        .bind(me)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let out = delete_account_inner(&pool, me, no_ls).await.unwrap();
+
+        assert_eq!(out.cancelled_subscription, None);
+        assert!(!user_exists(&pool, me).await);
     }
 
     #[tokio::test]

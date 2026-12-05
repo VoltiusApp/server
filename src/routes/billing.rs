@@ -291,6 +291,7 @@ pub async fn get_portal(
     }
     let customer_id = row
         .customer_id
+        .filter(|_| row.provider.as_deref() == Some("stripe"))
         .ok_or_else(|| status_response(StatusCode::NOT_FOUND))?;
     let portal_url = stripe::create_portal_session(&customer_id, &return_url())
         .await
@@ -747,6 +748,26 @@ mod tests {
         assert_eq!(info.billing_provider.as_deref(), Some("lemonsqueezy"));
         assert_eq!(info.tier, "pro");
         assert_eq!(info.renews_at, Some(1_800_000_000));
+    }
+
+    #[tokio::test]
+    async fn portal_ignores_a_non_stripe_customer_id() {
+        let pool = test_pool_or_skip!();
+        let _billing = BillingMode::hosted();
+        let (base, cap) = mock(200, r#"{"url":"u"}"#).await;
+        std::env::set_var("STRIPE_API_BASE", &base);
+        let user = verified_user(&pool).await;
+        sqlx::query("UPDATE users SET billing_customer_id = 'ls_cus_1' WHERE id = $1")
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let res = get_portal(State(pool), Extension(AuthUser(user))).await;
+        clear_env();
+
+        assert_eq!(res.err().expect("refused").status(), StatusCode::NOT_FOUND);
+        assert!(cap.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

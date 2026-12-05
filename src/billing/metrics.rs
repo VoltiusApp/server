@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 use tokio::sync::RwLock;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 const SUBSCRIPTION_PAGE_CAP: usize = 200;
 const INVOICE_PAGE_CAP: usize = 20;
@@ -89,21 +89,28 @@ impl BillingCache {
         }
 
         let result = match compute_stripe_metrics().await {
-            Ok(mut m) => app_trial_count(pool).await.map(|n| {
-                m.on_trial_count = n;
-                m
-            }),
+            Ok((mut m, mut partial)) => {
+                match app_trial_count(pool).await {
+                    Ok(n) => m.on_trial_count = n,
+                    Err(e) => partial.push(e),
+                }
+                Ok((m, partial))
+            }
             Err(e) => Err(e),
         };
 
         let mut w = self.inner.write().await;
         w.refreshing = false;
         match result {
-            Ok(m) => {
+            Ok((m, partial)) => {
                 info!(mrr = m.mrr_cents, paying = m.paying_count, "billing metrics refreshed");
+                let partial = (!partial.is_empty()).then(|| partial.join("; "));
+                if let Some(e) = &partial {
+                    warn!(error = %e, "billing metrics partially refreshed");
+                }
                 w.metrics = Some(m);
                 w.refreshed_at = Some(Utc::now());
-                w.last_error = None;
+                w.last_error = partial;
                 Ok(())
             }
             Err(e) => {
@@ -163,7 +170,9 @@ fn start_of_current_month() -> DateTime<Utc> {
         .unwrap_or(now)
 }
 
-pub(crate) async fn compute_stripe_metrics() -> Result<BillingMetrics, String> {
+/// Metrics plus the non-fatal failures (sections left empty).
+pub(crate) async fn compute_stripe_metrics() -> Result<(BillingMetrics, Vec<String>), String> {
+    let mut partial = Vec::new();
     let month_start = start_of_current_month().timestamp().to_string();
     let cutoff_30d = (Utc::now() - Duration::days(30)).timestamp().to_string();
 
@@ -244,7 +253,11 @@ pub(crate) async fn compute_stripe_metrics() -> Result<BillingMetrics, String> {
         ],
     )
     .await
-    .map_err(ctx("recent invoices"))?;
+    .map_err(ctx("recent invoices"))
+    .unwrap_or_else(|e| {
+        partial.push(e);
+        Value::Null
+    });
     let recent = recent["data"].as_array().cloned().unwrap_or_default();
     let recent_orders = recent
         .iter()
@@ -285,7 +298,7 @@ pub(crate) async fn compute_stripe_metrics() -> Result<BillingMetrics, String> {
         .unwrap_or("eur")
         .to_uppercase();
 
-    Ok(BillingMetrics {
+    let metrics = BillingMetrics {
         mrr_cents: mrr_monthly_cents + mrr_annual_cents,
         mrr_monthly_cents,
         mrr_annual_cents,
@@ -298,7 +311,8 @@ pub(crate) async fn compute_stripe_metrics() -> Result<BillingMetrics, String> {
         failed_payments_30d,
         recent_orders,
         currency,
-    })
+    };
+    Ok((metrics, partial))
 }
 
 #[cfg(test)]
@@ -351,7 +365,8 @@ mod tests {
         let m = compute_stripe_metrics().await;
         std::env::remove_var("STRIPE_API_BASE");
         std::env::remove_var("STRIPE_SECRET_KEY");
-        let m = m.unwrap();
+        let (m, partial) = m.unwrap();
+        assert!(partial.is_empty(), "{partial:?}");
 
         assert_eq!(m.mrr_cents, 3000 + 700 + 500);
         assert_eq!(m.mrr_monthly_cents, 3500);
@@ -404,9 +419,46 @@ mod tests {
         let m = compute_stripe_metrics().await;
         std::env::remove_var("STRIPE_API_BASE");
         std::env::remove_var("STRIPE_SECRET_KEY");
-        let m = m.unwrap();
+        let (m, partial) = m.unwrap();
+        assert!(partial.is_empty(), "{partial:?}");
         assert_eq!(m.failed_payments_30d, 1);
         assert_eq!(m.currency, "EUR");
+    }
+
+    #[tokio::test]
+    async fn partial_failures_keep_the_other_metrics() {
+        let _g = EnvLockGuard(env_lock());
+        let subs = list(vec![sub("sub_t", "active", false, &[(1000, "month", 3)])]);
+        let (base, _) = crate::billing::stripe::tests::mock_routes_with_status(vec![
+            (
+                "/v1/invoices?status=paid&limit=10&".into(),
+                400,
+                r#"{"error":{"message":"bad expand"}}"#.into(),
+            ),
+            ("/v1/subscriptions".into(), 200, subs),
+            ("/v1/invoices".into(), 200, list(vec![])),
+            ("/v1/refunds".into(), 200, list(vec![])),
+        ])
+        .await;
+        std::env::set_var("STRIPE_API_BASE", &base);
+        std::env::set_var("STRIPE_SECRET_KEY", "sk_test_x");
+        let cache = BillingCache::default();
+        let _ = cache
+            .refresh(&crate::test_support::dead_pool().await)
+            .await;
+        std::env::remove_var("STRIPE_API_BASE");
+        std::env::remove_var("STRIPE_SECRET_KEY");
+
+        let s = cache.summary().await;
+        let m = s.metrics.expect("metrics kept");
+        assert_eq!(m.mrr_cents, 3000);
+        assert_eq!(m.paying_count, 1);
+        assert!(m.recent_orders.is_empty());
+        assert_eq!(m.on_trial_count, 0);
+        assert!(s.refreshed_at.is_some());
+        let err = s.last_error.expect("partial failure reported");
+        assert!(err.contains("recent invoices"), "{err}");
+        assert!(err.contains("trial count"), "{err}");
     }
 
     #[tokio::test]

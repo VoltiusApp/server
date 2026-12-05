@@ -342,10 +342,17 @@ pub(crate) mod tests {
         (format!("http://{addr}"), cap)
     }
 
-    type Routes = Arc<Vec<(String, String)>>;
+    type Routes = Arc<Vec<(String, u16, String)>>;
 
     /// Mock answering per path; unknown paths get 404. Captures "METHOD path?query".
     pub(crate) async fn mock_routes(routes: Vec<(String, String)>) -> (String, Captured) {
+        mock_routes_with_status(routes.into_iter().map(|(p, r)| (p, 200, r)).collect()).await
+    }
+
+    /// Like `mock_routes`; a key with `?` matches by path-and-query prefix. First match wins.
+    pub(crate) async fn mock_routes_with_status(
+        routes: Vec<(String, u16, String)>,
+    ) -> (String, Captured) {
         let cap: Captured = Arc::default();
         async fn h(
             State((cap, routes)): State<(Captured, Routes)>,
@@ -358,8 +365,14 @@ pub(crate) mod tests {
             cap.lock()
                 .unwrap()
                 .push((format!("{method} {pq}"), headers, body));
-            match routes.iter().find(|(p, _)| p == uri.path()) {
-                Some((_, reply)) => (axum::http::StatusCode::OK, reply.clone()),
+            let hit = routes.iter().find(|(p, _, _)| {
+                p == uri.path() || (p.contains('?') && pq.starts_with(p.as_str()))
+            });
+            match hit {
+                Some((_, status, reply)) => (
+                    axum::http::StatusCode::from_u16(*status).unwrap(),
+                    reply.clone(),
+                ),
                 None => (
                     axum::http::StatusCode::NOT_FOUND,
                     r#"{"error":{}}"#.to_string(),
