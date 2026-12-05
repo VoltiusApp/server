@@ -432,7 +432,7 @@ pub async fn set_user_billing_status(pool: &PgPool, user: Uuid, status: &str) {
         .bind(user)
         .execute(pool)
         .await
-        .expect("set user ls status");
+        .expect("set user billing status");
 }
 
 /// Handles are unique and never recycled (that's the feature), so two test

@@ -379,6 +379,10 @@ fn variant_id(sub: &Value) -> Option<String> {
 
 /// Parse an RFC 3339 / ISO-8601 timestamp into UTC. Shared by the metrics
 /// cache and by billing/webhook subscription parsing.
+pub fn normalize_ls_status(raw: &str) -> String {
+    if raw == "on_trial" { "trialing" } else { raw }.to_owned()
+}
+
 pub fn parse_ls_datetime(s: Option<&str>) -> Option<DateTime<Utc>> {
     let s = s?;
     DateTime::parse_from_rfc3339(s)

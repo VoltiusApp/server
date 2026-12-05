@@ -1,4 +1,4 @@
-use crate::lemonsqueezy::{parse_ls_datetime, tier_from_variant_id};
+use crate::lemonsqueezy::{normalize_ls_status, parse_ls_datetime, tier_from_variant_id};
 use crate::sync_notifier::SyncNotifier;
 use axum::{
     body::Bytes,
@@ -63,9 +63,7 @@ fn parse_webhook_subscription(payload: &serde_json::Value) -> Option<WebhookSubs
         customer_id,
         variant_id,
         tier,
-        status: attrs["status"]
-            .as_str()
-            .map(|s| if s == "on_trial" { "trialing" } else { s }.to_owned()),
+        status: attrs["status"].as_str().map(normalize_ls_status),
         cancelled: attrs["cancelled"].as_bool().unwrap_or(false),
         renews_at: parse_ls_datetime(attrs["renews_at"].as_str()),
         ends_at: parse_ls_datetime(attrs["ends_at"].as_str()),

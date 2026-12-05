@@ -10,7 +10,7 @@ use tracing::error;
 use uuid::Uuid;
 
 use crate::auth::AuthUser;
-use crate::lemonsqueezy::{parse_ls_datetime, tier_from_variant_id};
+use crate::lemonsqueezy::{normalize_ls_status, parse_ls_datetime, tier_from_variant_id};
 use crate::routes::email_not_verified_response;
 use crate::self_host;
 
@@ -128,7 +128,7 @@ fn parse_ls_subscription(body: &serde_json::Value) -> Option<LemonSubscriptionSt
         customer_id,
         variant_id,
         tier,
-        status: attrs["status"].as_str().map(ToOwned::to_owned),
+        status: attrs["status"].as_str().map(normalize_ls_status),
         cancelled: attrs["cancelled"].as_bool().unwrap_or(false),
         renews_at: parse_ls_datetime(attrs["renews_at"].as_str()),
         ends_at: parse_ls_datetime(attrs["ends_at"].as_str()),
@@ -759,6 +759,13 @@ mod tests {
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json, serde_json::json!({ "error": "EMAIL_NOT_VERIFIED" }));
+    }
+
+    #[test]
+    fn parse_ls_subscription_maps_on_trial_to_trialing() {
+        let body = serde_json::json!({"data": {"id": "sub_1", "attributes": {"status": "on_trial"}}});
+        let state = parse_ls_subscription(&body).unwrap();
+        assert_eq!(state.status.as_deref(), Some("trialing"));
     }
 
     #[test]
