@@ -29,7 +29,7 @@ pub(crate) async fn team_owner(pool: &PgPool, team_id: Uuid) -> Result<Uuid, Sta
 }
 
 /// The owner's effective seat cap, or `None` when uncapped. A trial clamps it to 10;
-/// LemonSqueezy trials clear `trial_ends_at` and show only as `trialing` status.
+/// Paid-provider trials clear `trial_ends_at` and show only as `trialing` status.
 pub(crate) async fn owner_seat_cap(pool: &PgPool, owner_id: Uuid) -> Result<Option<i64>, StatusCode> {
     let (seat_count, on_trial) = sqlx::query_as::<_, (Option<i32>, bool)>(
         "SELECT seat_count,
@@ -2905,10 +2905,10 @@ mod authz_tests {
 
     #[tokio::test]
     async fn create_role_forbidden_without_manage_roles() {
-        // No LEMONSQUEEZY_API_KEY in test env → business gate is bypassed, so the
+        // No STRIPE_SECRET_KEY in test env → business gate is bypassed, so the
         // PERM_MANAGE_ROLES check is what rejects here. Hold the env lock (without
         // mutating anything) so this can't race against a concurrently-running
-        // BillingMode-holding test that sets LEMONSQUEEZY_API_KEY out from under us.
+        // BillingMode-holding test that sets STRIPE_SECRET_KEY out from under us.
         let _env = EnvLockGuard(env_lock());
         let pool = test_pool_or_skip!();
         let owner = seed_user(&pool).await;
@@ -2989,11 +2989,11 @@ mod authz_tests {
 
     #[tokio::test]
     async fn update_role_forbidden_without_manage_roles() {
-        // Same shape as create_role: no LEMONSQUEEZY_API_KEY → business gate
+        // Same shape as create_role: no STRIPE_SECRET_KEY → business gate
         // bypassed, so PERM_MANAGE_ROLES is what rejects. Both gates fire
         // before the role lookup, so a random role_id is fine. Hold the env
         // lock (without mutating anything) so this can't race a concurrently
-        // running BillingMode-holding test that sets LEMONSQUEEZY_API_KEY.
+        // running BillingMode-holding test that sets STRIPE_SECRET_KEY.
         let _env = EnvLockGuard(env_lock());
         let pool = test_pool_or_skip!();
         let owner = seed_user(&pool).await;

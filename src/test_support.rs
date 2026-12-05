@@ -12,7 +12,7 @@ use sqlx::PgPool;
 use std::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
 
-/// Serializes tests that mutate process-global env vars (e.g. `LS_VARIANT_*`).
+/// Serializes tests that mutate process-global env vars (e.g. `BILLING_PRICE_*`).
 /// Without this, parallel tests race on shared env and fail intermittently.
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 

@@ -160,7 +160,7 @@ async fn fetch_billing_row(pool: &PgPool, user_id: Uuid) -> Result<BillingRow, S
 }
 
 /// The caller's Stripe subscription id, read from the database only. Rows still
-/// on Lemon Squeezy answer `BILLING_MIGRATION_PENDING` before any Stripe call.
+/// on the legacy provider answer `BILLING_MIGRATION_PENDING` before any Stripe call.
 #[allow(clippy::result_large_err)]
 async fn stripe_subscription_id(pool: &PgPool, user_id: Uuid) -> Result<String, Response> {
     let row = fetch_billing_row(pool, user_id)

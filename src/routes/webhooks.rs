@@ -309,7 +309,7 @@ async fn sync_subscription(
     }
     tx.commit().await?;
     if r.mode == LinkMode::MigrationRelink {
-        info!(user_id = %uid, subscription_id = %st.subscription_id, "Lemon Squeezy subscription relinked to Stripe by customer email");
+        info!(user_id = %uid, subscription_id = %st.subscription_id, "Legacy subscription relinked to Stripe by customer email");
     }
     info!(user_id = %uid, subscription_id = %st.subscription_id, status = %st.status, "Stripe subscription synced");
     Ok(Some(uid))

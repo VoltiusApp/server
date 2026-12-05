@@ -3,7 +3,7 @@
 //! A trial is represented by `trial_ends_at` being set on a non-free tier. When
 //! that timestamp passes the user reverts to `free` — there is no paid
 //! subscription to keep them on the paid tier. Paid accounts have
-//! `trial_ends_at = NULL` (the LemonSqueezy webhook clears it on activation), so
+//! `trial_ends_at = NULL` (the billing webhook clears it on activation), so
 //! they are never affected. Admin-comped accounts (`admin_override`) and accounts
 //! with an active paid subscription are always left untouched.
 

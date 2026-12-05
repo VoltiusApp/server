@@ -20,7 +20,7 @@
 //!    (`502 SUBSCRIPTION_CANCEL_FAILED`): a deleted account must never keep
 //!    being billed. The reverse failure (cancelled, then the commit fails) only
 //!    leaves an existing account whose plan runs to the end of the period.
-//!    A row still billed through Lemon Squeezy refuses the deletion with
+//!    A row still billed through the legacy provider refuses the deletion with
 //!    `409 BILLING_MIGRATION_PENDING` before anything is touched.
 
 use std::future::Future;
