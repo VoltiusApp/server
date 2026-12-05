@@ -60,8 +60,8 @@ fn stored_status(st: &SubscriptionState, link: LinkMode) -> &str {
     }
 }
 
-pub async fn persist_for_user(
-    pool: &PgPool,
+pub async fn persist_for_user<'e>(
+    exec: impl sqlx::PgExecutor<'e>,
     user_id: Uuid,
     st: &SubscriptionState,
     link: LinkMode,
@@ -100,7 +100,7 @@ pub async fn persist_for_user(
     .bind(st.seat_count)
     .bind(user_id)
     .bind(current_only)
-    .fetch_optional(pool)
+    .fetch_optional(exec)
     .await?;
     Ok(row.map_or(PersistOutcome::Ignored, |(id,)| PersistOutcome::Updated(id)))
 }

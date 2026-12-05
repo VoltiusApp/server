@@ -8,6 +8,7 @@ mod entitlement;
 mod features;
 mod handles;
 mod last_seen;
+#[allow(dead_code)] // LS webhook helpers left until the metrics module moves to Stripe
 mod lemonsqueezy;
 mod login_sessions;
 mod models;
@@ -402,13 +403,10 @@ async fn main() {
         .layer(middleware::from_fn(rate_limit::waitlist_rate_limit))
         .layer(Extension(waitlist_limiter));
 
-    // Webhooks — public, signature-verified internally. Lemon Squeezy is disabled in self-hosted
+    // Webhooks — public, signature-verified internally. Stripe is disabled in self-hosted
     // mode; Resend is routed after the layers so self-hosters keep bounce tracking.
     let webhooks = Router::new()
-        .route(
-            "/v1/webhooks/lemonsqueezy",
-            post(routes::webhooks::lemonsqueezy_webhook),
-        )
+        .route("/v1/webhooks/stripe", post(routes::webhooks::stripe_webhook))
         .layer(middleware::from_fn(self_host::block_when_self_hosted))
         .layer(Extension(notifier.clone()))
         .route("/v1/webhooks/resend", post(routes::resend_webhook::resend_webhook));

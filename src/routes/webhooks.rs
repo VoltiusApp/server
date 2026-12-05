@@ -1,4 +1,8 @@
-use crate::lemonsqueezy::{normalize_ls_status, parse_ls_datetime, tier_from_variant_id};
+use crate::billing::{
+    self,
+    stripe::{self, StripeError},
+    LinkMode, PersistOutcome, SubscriptionState,
+};
 use crate::sync_notifier::SyncNotifier;
 use axum::{
     body::Bytes,
@@ -6,590 +10,823 @@ use axum::{
     http::{HeaderMap, StatusCode},
     Extension,
 };
-use hmac::{Hmac, Mac};
-use sha2::Sha256;
+use serde_json::{json, Value};
 use sqlx::PgPool;
 use tracing::{error, info, warn};
+use uuid::Uuid;
 
-type HmacSha256 = Hmac<Sha256>;
-
-fn verify_ls_signature(body: &[u8], signature_header: &str) -> bool {
-    let secret = match std::env::var("LEMONSQUEEZY_SIGNING_SECRET") {
-        Ok(s) => s,
-        Err(_) => {
-            error!("LEMONSQUEEZY_SIGNING_SECRET not set — rejecting webhook");
-            return false;
-        }
-    };
-
-    let mut mac = match HmacSha256::new_from_slice(secret.as_bytes()) {
-        Ok(m) => m,
-        Err(_) => return false,
-    };
-    mac.update(body);
-    let result = hex::encode(mac.finalize().into_bytes());
-    result == signature_header
+enum Failure {
+    BadPayload(&'static str),
+    Db(sqlx::Error),
+    Stripe(StripeError),
 }
 
-#[derive(Debug, Clone)]
-struct WebhookSubscriptionState {
-    subscription_id: String,
-    customer_id: Option<String>,
-    variant_id: Option<String>,
-    tier: Option<&'static str>,
-    status: Option<String>,
-    cancelled: bool,
-    renews_at: Option<chrono::DateTime<chrono::Utc>>,
-    ends_at: Option<chrono::DateTime<chrono::Utc>>,
-    seat_count: Option<i32>,
+impl From<sqlx::Error> for Failure {
+    fn from(e: sqlx::Error) -> Self {
+        Failure::Db(e)
+    }
 }
 
-fn parse_webhook_subscription(payload: &serde_json::Value) -> Option<WebhookSubscriptionState> {
-    let data = &payload["data"];
-    let attrs = &data["attributes"];
-    let subscription_id = data["id"].as_str()?.to_string();
-    let variant_id = attrs["variant_id"].as_i64().map(|v| v.to_string());
-    let customer_id = data["relationships"]["customer"]["data"]["id"]
-        .as_str()
-        .map(ToOwned::to_owned)
-        .or_else(|| attrs["customer_id"].as_i64().map(|v| v.to_string()));
-    let tier = variant_id.as_deref().and_then(tier_from_variant_id);
-    let seat_count = attrs["first_subscription_item"]["quantity"]
-        .as_i64()
-        .and_then(|q| i32::try_from(q).ok());
-
-    Some(WebhookSubscriptionState {
-        subscription_id,
-        customer_id,
-        variant_id,
-        tier,
-        status: attrs["status"].as_str().map(normalize_ls_status),
-        cancelled: attrs["cancelled"].as_bool().unwrap_or(false),
-        renews_at: parse_ls_datetime(attrs["renews_at"].as_str()),
-        ends_at: parse_ls_datetime(attrs["ends_at"].as_str()),
-        seat_count,
-    })
+impl From<StripeError> for Failure {
+    fn from(e: StripeError) -> Self {
+        Failure::Stripe(e)
+    }
 }
 
-fn configured_tier_for_subscription(
-    event_name: &str,
-    subscription: &WebhookSubscriptionState,
-) -> Option<&'static str> {
-    match subscription.tier {
-        Some(tier) => Some(tier),
-        None => {
-            warn!(
-                event = %event_name,
-                billing_subscription_id = %subscription.subscription_id,
-                variant_id = ?subscription.variant_id,
-                "LemonSqueezy webhook variant is not configured; skipping tier update"
-            );
-            None
+impl Failure {
+    fn status(self, event: &str) -> StatusCode {
+        match self {
+            Failure::BadPayload(what) => {
+                error!(event, what, "Stripe webhook: malformed payload");
+                StatusCode::BAD_REQUEST
+            }
+            Failure::Db(e) => {
+                error!(event, error = %e, "Stripe webhook: DB error");
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+            Failure::Stripe(e) => {
+                error!(event, error = ?e, "Stripe webhook: Stripe API error");
+                e.into()
+            }
         }
     }
 }
 
-fn tier_for_subscription_update(subscription: &WebhookSubscriptionState) -> &'static str {
-    subscription.tier.unwrap_or("free")
-}
-
-pub async fn lemonsqueezy_webhook(
+pub async fn stripe_webhook(
     State(pool): State<PgPool>,
     Extension(notifier): Extension<SyncNotifier>,
     headers: HeaderMap,
     body: Bytes,
 ) -> StatusCode {
+    let Some(secret) = billing::stripe_webhook_secret() else {
+        error!("STRIPE_WEBHOOK_SECRET is not set: rejecting Stripe webhook");
+        return StatusCode::SERVICE_UNAVAILABLE;
+    };
     let signature = headers
-        .get("x-signature")
+        .get("stripe-signature")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-
-    if !verify_ls_signature(&body, signature) {
-        warn!("LemonSqueezy webhook: invalid signature");
+    let now = chrono::Utc::now().timestamp();
+    if signature.is_empty() || !stripe::verify_signature(&body, signature, &secret, now) {
+        warn!("Stripe webhook: invalid signature");
         return StatusCode::UNAUTHORIZED;
     }
 
-    let payload: serde_json::Value = match serde_json::from_slice(&body) {
+    let event: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
-            error!(error = %e, "LemonSqueezy webhook: failed to parse body");
+            error!(error = %e, "Stripe webhook: failed to parse body");
             return StatusCode::BAD_REQUEST;
         }
     };
+    let kind = event["type"].as_str().unwrap_or("unknown");
+    let obj = &event["data"]["object"];
+    info!(event = %kind, id = ?event["id"].as_str(), "Stripe webhook received");
 
-    let event_name = payload["meta"]["event_name"].as_str().unwrap_or("unknown");
-
-    info!(event = %event_name, "LemonSqueezy webhook received");
-
-    let status = match event_name {
-        "subscription_created" => handle_subscription_created(&pool, &notifier, &payload).await,
-        "subscription_updated" => handle_subscription_updated(&pool, &notifier, &payload).await,
-        "subscription_cancelled" => handle_subscription_cancelled(&pool, &notifier, &payload).await,
-        "subscription_expired" => handle_subscription_expired(&pool, &notifier, &payload).await,
+    let result = match kind {
+        "checkout.session.completed" => match obj["subscription"].as_str() {
+            Some(sub) => {
+                let hint = obj["client_reference_id"]
+                    .as_str()
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                sync_subscription(&pool, sub, hint).await
+            }
+            None => {
+                info!("Stripe webhook: checkout session without subscription");
+                Ok(None)
+            }
+        },
+        "customer.subscription.created" | "customer.subscription.updated" => {
+            match obj["id"].as_str() {
+                Some(sub) => sync_subscription(&pool, sub, None).await,
+                None => Err(Failure::BadPayload("subscription id")),
+            }
+        }
+        "customer.subscription.deleted" => match obj["id"].as_str() {
+            Some(sub) => end(&pool, sub, "subscription_expired").await,
+            None => Err(Failure::BadPayload("subscription id")),
+        },
+        "charge.refunded" => {
+            if fully_refunded(obj) {
+                revoke(&pool, obj, "refunded").await
+            } else {
+                info!(charge = ?obj["id"].as_str(), "Stripe webhook: partial refund, access kept");
+                Ok(None)
+            }
+        }
+        "charge.dispute.closed" => {
+            if obj["status"].as_str() == Some("lost") {
+                revoke(&pool, obj, "dispute_lost").await
+            } else {
+                info!(dispute = ?obj["id"].as_str(), status = ?obj["status"].as_str(), "Stripe webhook: dispute not lost, access kept");
+                Ok(None)
+            }
+        }
         _ => {
-            info!(event = %event_name, "LemonSqueezy webhook: unhandled event");
-            StatusCode::OK
+            info!(event = %kind, "Stripe webhook: unhandled event");
+            Ok(None)
         }
-    };
-    let (pool, notifier) = (pool.clone(), notifier.clone());
-    tokio::spawn(async move { crate::team_plan::reconcile_all_teams(&pool, &notifier).await });
-    status
-}
-
-async fn handle_subscription_created(
-    pool: &PgPool,
-    notifier: &SyncNotifier,
-    payload: &serde_json::Value,
-) -> StatusCode {
-    let attrs = &payload["data"]["attributes"];
-    let customer_email = attrs["user_email"].as_str().unwrap_or("");
-    let billing_customer_id = payload["data"]["relationships"]["customer"]["data"]["id"]
-        .as_str()
-        .unwrap_or("");
-    let subscription = match parse_webhook_subscription(payload) {
-        Some(s) => s,
-        None => {
-            error!("subscription_created missing subscription id");
-            return StatusCode::BAD_REQUEST;
-        }
-    };
-    let tier = match configured_tier_for_subscription("subscription_created", &subscription) {
-        Some(tier) => tier,
-        None => return StatusCode::OK,
-    };
-
-    // Prefer UUID match from checkout custom_data — survives email changes at checkout
-    let user_id = payload["meta"]["custom_data"]["user_id"]
-        .as_str()
-        .and_then(|s| uuid::Uuid::parse_str(s).ok());
-
-    let result = if let Some(uid) = user_id {
-        sqlx::query(
-            "UPDATE users SET
-                subscription_tier = $1,
-                billing_customer_id = $2,
-                billing_subscription_id = $3,
-                seat_count = COALESCE($4, seat_count),
-                billing_subscription_status = $5,
-                billing_price_id = $6,
-                billing_provider = 'lemonsqueezy',
-                subscription_cancelled = $7,
-                subscription_renews_at = $8,
-                subscription_ends_at = $9,
-                trial_used = TRUE,
-                trial_ends_at = NULL,
-                pro_trial_available = FALSE,
-                teams_trial_available = FALSE
-             WHERE id = $10",
-        )
-        .bind(tier)
-        .bind(
-            subscription
-                .customer_id
-                .as_deref()
-                .unwrap_or(billing_customer_id),
-        )
-        .bind(&subscription.subscription_id)
-        .bind(subscription.seat_count)
-        .bind(&subscription.status)
-        .bind(&subscription.variant_id)
-        .bind(subscription.cancelled)
-        .bind(subscription.renews_at)
-        .bind(subscription.ends_at)
-        .bind(uid)
-        .execute(pool)
-        .await
-    } else {
-        // Fallback: match by email (e.g. manual LS admin actions without custom_data)
-        sqlx::query(
-            "UPDATE users SET
-                subscription_tier = $1,
-                billing_customer_id = $2,
-                billing_subscription_id = $3,
-                seat_count = COALESCE($4, seat_count),
-                billing_subscription_status = $5,
-                billing_price_id = $6,
-                billing_provider = 'lemonsqueezy',
-                subscription_cancelled = $7,
-                subscription_renews_at = $8,
-                subscription_ends_at = $9,
-                trial_used = TRUE,
-                trial_ends_at = NULL,
-                pro_trial_available = FALSE,
-                teams_trial_available = FALSE
-             WHERE email = $10",
-        )
-        .bind(tier)
-        .bind(
-            subscription
-                .customer_id
-                .as_deref()
-                .unwrap_or(billing_customer_id),
-        )
-        .bind(&subscription.subscription_id)
-        .bind(subscription.seat_count)
-        .bind(&subscription.status)
-        .bind(&subscription.variant_id)
-        .bind(subscription.cancelled)
-        .bind(subscription.renews_at)
-        .bind(subscription.ends_at)
-        .bind(customer_email)
-        .execute(pool)
-        .await
     };
 
     match result {
-        Ok(r) if r.rows_affected() > 0 => {
-            info!(email = %customer_email, tier = %tier, "Subscription created");
-            // Notify client to refresh JWT so it picks up the new tier immediately
-            if let Some(uid) = user_id {
-                notifier.notify(uid, "token_invalidated".to_string());
-            } else if let Ok(Some((uid,))) =
-                sqlx::query_as::<_, (uuid::Uuid,)>("SELECT id FROM users WHERE email = $1")
-                    .bind(customer_email)
-                    .fetch_optional(pool)
-                    .await
-            {
-                notifier.notify(uid, "token_invalidated".to_string());
-            }
+        Ok(Some(uid)) => {
+            notifier.notify(uid, "token_invalidated".to_string());
+            let (pool, notifier) = (pool.clone(), notifier.clone());
+            tokio::spawn(
+                async move { crate::team_plan::reconcile_all_teams(&pool, &notifier).await },
+            );
             StatusCode::OK
         }
-        Ok(_) => {
-            warn!(email = %customer_email, "subscription_created: no matching user");
-            StatusCode::OK // return 200 so LS doesn't retry
-        }
-        Err(e) => {
-            error!(error = %e, "subscription_created DB error");
-            StatusCode::INTERNAL_SERVER_ERROR
-        }
+        Ok(None) => StatusCode::OK,
+        Err(f) => f.status(kind),
     }
 }
 
-async fn handle_subscription_updated(
-    pool: &PgPool,
-    notifier: &SyncNotifier,
-    payload: &serde_json::Value,
-) -> StatusCode {
-    let subscription = match parse_webhook_subscription(payload) {
-        Some(s) => s,
+fn fully_refunded(charge: &Value) -> bool {
+    let amount = charge["amount"].as_i64().unwrap_or(0);
+    let refunded = charge["amount_refunded"].as_i64().unwrap_or(0);
+    charge["refunded"].as_bool() == Some(true) || (amount > 0 && refunded >= amount)
+}
+
+async fn end(pool: &PgPool, sub: &str, reason: &str) -> Result<Option<Uuid>, Failure> {
+    let uid = billing::end_subscription(pool, sub, reason).await?;
+    match uid {
+        Some(u) => {
+            info!(user_id = %u, subscription_id = %sub, reason, "Stripe subscription ended, downgraded to free")
+        }
         None => {
-            error!("subscription_updated missing subscription id");
-            return StatusCode::BAD_REQUEST;
+            info!(subscription_id = %sub, reason, "Stripe webhook: ended subscription is no user's current one")
+        }
+    }
+    Ok(uid)
+}
+
+async fn revoke(pool: &PgPool, obj: &Value, reason: &str) -> Result<Option<Uuid>, Failure> {
+    let Some(sub) = stripe::subscription_for_payment(obj).await? else {
+        info!(object = ?obj["id"].as_str(), reason, "Stripe webhook: payment has no subscription, nothing to revoke");
+        return Ok(None);
+    };
+    match stripe::cancel_now(&sub).await {
+        Ok(()) => {}
+        Err(StripeError::Http(s @ (400 | 404))) => {
+            warn!(subscription_id = %sub, status = s, "Stripe refused the immediate cancel (already ended?)")
+        }
+        Err(e) => return Err(e.into()),
+    }
+    end(pool, &sub, reason).await
+}
+
+struct Resolved {
+    user_id: Uuid,
+    mode: LinkMode,
+    previous_subscription_id: Option<String>,
+}
+
+fn mode_for(current: Option<&str>, sub: &str) -> LinkMode {
+    match current {
+        None => LinkMode::FirstLink,
+        Some(c) if c == sub => LinkMode::FirstLink,
+        Some(_) => LinkMode::CurrentOnly,
+    }
+}
+
+async fn resolve_user(
+    pool: &PgPool,
+    st: &SubscriptionState,
+    hint: Option<Uuid>,
+) -> Result<Option<Resolved>, Failure> {
+    let sub = st.subscription_id.as_str();
+    let row: Option<(Uuid, Option<String>)> = match hint {
+        Some(uid) => {
+            sqlx::query_as("SELECT id, billing_subscription_id FROM users WHERE id = $1")
+                .bind(uid)
+                .fetch_optional(pool)
+                .await?
+        }
+        None => {
+            sqlx::query_as(
+                "SELECT id, billing_subscription_id FROM users
+                 WHERE billing_subscription_id = $1
+                    OR ($2::text IS NOT NULL AND billing_customer_id = $2)
+                 ORDER BY (billing_subscription_id = $1) DESC NULLS LAST
+                 LIMIT 1",
+            )
+            .bind(sub)
+            .bind(&st.customer_id)
+            .fetch_optional(pool)
+            .await?
         }
     };
-    let billing_subscription_id = subscription.subscription_id.as_str();
-    let tier = tier_for_subscription_update(&subscription);
-    if subscription.tier.is_none() {
-        warn!(
-            billing_subscription_id = %billing_subscription_id,
-            variant_id = ?subscription.variant_id,
-            "subscription_updated variant is not configured; downgrading matching subscription to free"
+    if let Some((user_id, current)) = row {
+        return Ok(Some(Resolved {
+            user_id,
+            mode: mode_for(current.as_deref(), sub),
+            previous_subscription_id: current,
+        }));
+    }
+    if hint.is_some() {
+        return Ok(None);
+    }
+    let Some(customer) = st.customer_id.as_deref() else {
+        return Ok(None);
+    };
+    let Some(email) = stripe::customer_email(customer).await? else {
+        return Ok(None);
+    };
+    let row: Option<(Uuid, Option<String>)> = sqlx::query_as(
+        "SELECT id, billing_subscription_id FROM users
+         WHERE billing_provider = 'lemonsqueezy' AND lower(email) = lower($1)",
+    )
+    .bind(email.trim())
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(user_id, current)| Resolved {
+        user_id,
+        mode: LinkMode::MigrationRelink,
+        previous_subscription_id: current,
+    }))
+}
+
+async fn sync_subscription(
+    pool: &PgPool,
+    sub: &str,
+    hint: Option<Uuid>,
+) -> Result<Option<Uuid>, Failure> {
+    let v = stripe::get_subscription(sub).await?;
+    let st = stripe::parse_subscription(&v).ok_or(StripeError::Parse)?;
+    if st.status == "expired" {
+        return end(pool, &st.subscription_id, "subscription_expired").await;
+    }
+    if billing::tier_for(st.price_id.as_deref(), st.product_id.as_deref()).is_none() {
+        error!(
+            subscription_id = %st.subscription_id,
+            price_id = ?st.price_id,
+            product_id = ?st.product_id,
+            "Stripe subscription has an unknown price and product: stored tier left unchanged"
         );
     }
-
-    let result = sqlx::query_as::<_, (uuid::Uuid,)>(
-        "UPDATE users SET
-            subscription_tier = $1,
-            seat_count = COALESCE($2, seat_count),
-            billing_subscription_status = $3,
-            billing_price_id = $4,
-            subscription_cancelled = $5,
-            subscription_renews_at = $6,
-            subscription_ends_at = $7
-         WHERE billing_subscription_id = $8 AND admin_override = FALSE
-         RETURNING id",
-    )
-    .bind(tier)
-    .bind(subscription.seat_count)
-    .bind(&subscription.status)
-    .bind(&subscription.variant_id)
-    .bind(subscription.cancelled)
-    .bind(subscription.renews_at)
-    .bind(subscription.ends_at)
-    .bind(billing_subscription_id)
-    .fetch_optional(pool)
-    .await;
-
-    match result {
-        Ok(Some((uid,))) => {
-            info!(billing_subscription_id = %billing_subscription_id, tier = %tier, "Subscription updated");
-            notifier.notify(uid, "token_invalidated".to_string());
-            StatusCode::OK
-        }
-        Ok(None) => {
-            info!(billing_subscription_id = %billing_subscription_id, "subscription_updated: no matching user");
-            StatusCode::OK
-        }
-        Err(e) => {
-            error!(error = %e, "subscription_updated DB error");
-            StatusCode::INTERNAL_SERVER_ERROR
-        }
-    }
-}
-
-async fn handle_subscription_cancelled(
-    pool: &PgPool,
-    notifier: &SyncNotifier,
-    payload: &serde_json::Value,
-) -> StatusCode {
-    let subscription = match parse_webhook_subscription(payload) {
-        Some(s) => s,
-        None => {
-            error!("subscription_cancelled missing subscription id");
-            return StatusCode::BAD_REQUEST;
-        }
+    let hint = stripe::subscription_user_id(&v).or(hint);
+    let Some(r) = resolve_user(pool, &st, hint).await? else {
+        warn!(
+            subscription_id = %st.subscription_id,
+            customer_id = ?st.customer_id,
+            "Stripe webhook: no user matches this subscription, nothing changed"
+        );
+        return Ok(None);
     };
 
-    let result = sqlx::query_as::<_, (uuid::Uuid,)>(
-        "UPDATE users SET
-            billing_subscription_status = $1,
-            billing_price_id = $2,
-            subscription_cancelled = TRUE,
-            subscription_renews_at = $3,
-            subscription_ends_at = $4
-         WHERE billing_subscription_id = $5 AND admin_override = FALSE
-         RETURNING id",
-    )
-    .bind(&subscription.status)
-    .bind(&subscription.variant_id)
-    .bind(subscription.renews_at)
-    .bind(subscription.ends_at)
-    .bind(&subscription.subscription_id)
-    .fetch_optional(pool)
-    .await;
-
-    match result {
-        Ok(Some((uid,))) => {
-            info!(billing_subscription_id = %subscription.subscription_id, "Subscription cancelled at period end");
-            notifier.notify(uid, "token_invalidated".to_string());
-            StatusCode::OK
-        }
-        Ok(None) => {
-            info!(billing_subscription_id = %subscription.subscription_id, "subscription_cancelled: no matching user");
-            StatusCode::OK
-        }
-        Err(e) => {
-            error!(error = %e, "subscription_cancelled DB error");
-            StatusCode::INTERNAL_SERVER_ERROR
-        }
+    let mut tx = pool.begin().await?;
+    let PersistOutcome::Updated(uid) =
+        billing::persist_for_user(&mut *tx, r.user_id, &st, r.mode).await?
+    else {
+        info!(
+            user_id = %r.user_id,
+            subscription_id = %st.subscription_id,
+            "Stripe webhook: not the user's current subscription, ignored"
+        );
+        return Ok(None);
+    };
+    if r.mode == LinkMode::MigrationRelink {
+        sqlx::query(
+            "INSERT INTO admin_audit_log (admin_email, target_id, action, detail)
+             VALUES ('system', $1, 'billing_relinked', $2)",
+        )
+        .bind(uid)
+        .bind(json!({
+            "provider": "stripe",
+            "subscription_id": st.subscription_id,
+            "customer_id": st.customer_id,
+            "previous_subscription_id": r.previous_subscription_id,
+        }))
+        .execute(&mut *tx)
+        .await?;
     }
-}
-
-async fn handle_subscription_expired(
-    pool: &PgPool,
-    notifier: &SyncNotifier,
-    payload: &serde_json::Value,
-) -> StatusCode {
-    let billing_subscription_id = payload["data"]["id"].as_str().unwrap_or("");
-
-    let old_tier_row = sqlx::query_as::<_, (uuid::Uuid, String)>(
-        "SELECT id, subscription_tier FROM users WHERE billing_subscription_id = $1",
-    )
-    .bind(billing_subscription_id)
-    .fetch_optional(pool)
-    .await;
-
-    let result = sqlx::query(
-        "UPDATE users SET
-            subscription_tier = 'free',
-            billing_subscription_id = NULL,
-            billing_subscription_status = NULL,
-            billing_price_id = NULL,
-            subscription_cancelled = FALSE,
-            subscription_renews_at = NULL,
-            subscription_ends_at = COALESCE(subscription_ends_at, NOW()),
-            trial_used = TRUE,
-            last_plan_ended_at = now(),
-            last_plan_ended_kind = 'subscription'
-         WHERE billing_subscription_id = $1 AND admin_override = FALSE",
-    )
-    .bind(billing_subscription_id)
-    .execute(pool)
-    .await;
-
-    match result {
-        Ok(r) if r.rows_affected() > 0 => {
-            if let Ok(Some((user_id, old_tier))) = old_tier_row {
-                let _ = sqlx::query(
-                    "INSERT INTO churn_events (user_id, from_tier, to_tier, reason) VALUES ($1, $2, 'free', 'subscription_expired')",
-                )
-                .bind(user_id)
-                .bind(&old_tier)
-                .execute(pool)
-                .await;
-                notifier.notify(user_id, "token_invalidated".to_string());
-            }
-            info!(billing_subscription_id = %billing_subscription_id, "Subscription expired — downgraded to free");
-            StatusCode::OK
-        }
-        Ok(_) => {
-            info!(billing_subscription_id = %billing_subscription_id, "subscription_expired: no matching user");
-            StatusCode::OK
-        }
-        Err(e) => {
-            error!(error = %e, "subscription_expired DB error");
-            StatusCode::INTERNAL_SERVER_ERROR
-        }
+    tx.commit().await?;
+    if r.mode == LinkMode::MigrationRelink {
+        info!(user_id = %uid, subscription_id = %st.subscription_id, "Lemon Squeezy subscription relinked to Stripe by customer email");
     }
+    info!(user_id = %uid, subscription_id = %st.subscription_id, status = %st.status, "Stripe subscription synced");
+    Ok(Some(uid))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use crate::billing::stripe::tests::{mock_routes, Captured};
+    use crate::test_support::{seed_user, BillingMode};
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
 
-    #[test]
-    fn parse_webhook_subscription_maps_variant_and_lifecycle_fields() {
-        let _env = crate::test_support::env_lock();
-        std::env::set_var("LS_VARIANT_PRO_MONTHLY", "101");
-        std::env::set_var("LS_VARIANT_PRO_YEARLY", "102");
-        std::env::set_var("LS_VARIANT_TEAMS_MONTHLY", "201");
-        std::env::set_var("LS_VARIANT_TEAMS_YEARLY", "202");
+    const SECRET: &str = "whsec_test";
+    const VARS: [&str; 5] = [
+        "STRIPE_WEBHOOK_SECRET",
+        "STRIPE_API_BASE",
+        "BILLING_PRICE_PRO_MONTHLY",
+        "BILLING_PRICE_TEAMS_MONTHLY",
+        "BILLING_PRODUCT_PRO",
+    ];
+    const NOWHERE: &str = "http://127.0.0.1:1";
 
-        let payload = json!({
-            "data": {
-                "id": "sub_123",
-                "relationships": {
-                    "customer": { "data": { "id": "cus_456" } }
-                },
-                "attributes": {
-                    "variant_id": 201,
-                    "status": "active",
-                    "cancelled": true,
-                    "renews_at": "2026-06-01T00:00:00Z",
-                    "ends_at": "2026-07-01T00:00:00Z",
-                    "first_subscription_item": { "quantity": 7 }
-                }
-            }
-        });
+    struct Env(#[allow(dead_code)] BillingMode);
 
-        let subscription = parse_webhook_subscription(&payload).unwrap();
-
-        assert_eq!(subscription.subscription_id, "sub_123");
-        assert_eq!(subscription.customer_id.as_deref(), Some("cus_456"));
-        assert_eq!(subscription.variant_id.as_deref(), Some("201"));
-        assert_eq!(subscription.tier, Some("teams"));
-        assert_eq!(subscription.status.as_deref(), Some("active"));
-        assert!(subscription.cancelled);
-        assert_eq!(subscription.seat_count, Some(7));
-        assert_eq!(subscription.renews_at.unwrap().timestamp(), 1_780_272_000);
-        assert_eq!(subscription.ends_at.unwrap().timestamp(), 1_782_864_000);
-
-        std::env::remove_var("LS_VARIANT_PRO_MONTHLY");
-        std::env::remove_var("LS_VARIANT_PRO_YEARLY");
-        std::env::remove_var("LS_VARIANT_TEAMS_MONTHLY");
-        std::env::remove_var("LS_VARIANT_TEAMS_YEARLY");
+    impl Env {
+        fn new(base: &str) -> Self {
+            let g = BillingMode::hosted();
+            std::env::set_var("STRIPE_WEBHOOK_SECRET", SECRET);
+            std::env::set_var("STRIPE_API_BASE", base);
+            std::env::set_var("BILLING_PRICE_PRO_MONTHLY", "price_wh_pro");
+            std::env::set_var("BILLING_PRICE_TEAMS_MONTHLY", "price_wh_teams");
+            std::env::set_var("BILLING_PRODUCT_PRO", "prod_ls_pro_m,prod_ls_pro_y");
+            Env(g)
+        }
     }
 
-    #[test]
-    fn configured_tier_for_subscription_returns_none_for_unknown_variant() {
-        let _env = crate::test_support::env_lock();
-        std::env::set_var("LS_VARIANT_PRO_MONTHLY", "101");
-        std::env::set_var("LS_VARIANT_TEAMS_MONTHLY", "201");
-
-        let payload = json!({
-            "data": {
-                "id": "sub_unknown",
-                "attributes": {
-                    "variant_id": 999,
-                    "first_subscription_item": { "quantity": 1 }
-                }
+    impl Drop for Env {
+        fn drop(&mut self) {
+            for v in VARS {
+                std::env::remove_var(v);
             }
-        });
+        }
+    }
 
-        let subscription = parse_webhook_subscription(&payload).unwrap();
+    fn sign(body: &str, secret: &str, now: i64) -> String {
+        let mut m = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+        m.update(format!("{now}.").as_bytes());
+        m.update(body.as_bytes());
+        format!("t={now},v1={}", hex::encode(m.finalize().into_bytes()))
+    }
 
-        assert_eq!(subscription.variant_id.as_deref(), Some("999"));
+    fn event(kind: &str, object: Value) -> String {
+        json!({"id": "evt_test", "type": kind, "data": {"object": object}}).to_string()
+    }
+
+    async fn send_raw(pool: &PgPool, body: String, sig: Option<String>) -> StatusCode {
+        let mut h = HeaderMap::new();
+        if let Some(s) = sig {
+            h.insert("stripe-signature", s.parse().unwrap());
+        }
+        stripe_webhook(
+            State(pool.clone()),
+            Extension(SyncNotifier::new()),
+            h,
+            Bytes::from(body),
+        )
+        .await
+    }
+
+    async fn send(pool: &PgPool, kind: &str, object: Value) -> StatusCode {
+        let body = event(kind, object);
+        let sig = sign(&body, SECRET, chrono::Utc::now().timestamp());
+        send_raw(pool, body, Some(sig)).await
+    }
+
+    fn sub_json(
+        id: &str,
+        uid: Option<Uuid>,
+        status: &str,
+        price: &str,
+        product: &str,
+        customer: &str,
+    ) -> String {
+        let metadata = uid.map_or(json!({}), |u| json!({"user_id": u.to_string()}));
+        json!({
+            "id": id, "object": "subscription", "customer": customer, "status": status,
+            "cancel_at_period_end": false, "cancel_at": null, "ended_at": null,
+            "metadata": metadata,
+            "items": {"data": [{"id": "si_1", "quantity": 1, "current_period_end": 1_900_000_000,
+                "price": {"id": price, "product": product}}]}
+        })
+        .to_string()
+    }
+
+    type Row = (String, Option<String>, Option<String>, Option<String>);
+
+    async fn row(pool: &PgPool, uid: Uuid) -> Row {
+        sqlx::query_as(
+            "SELECT subscription_tier, billing_provider, billing_subscription_id, billing_subscription_status FROM users WHERE id = $1",
+        )
+        .bind(uid)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn churn(pool: &PgPool, uid: Uuid) -> Vec<String> {
+        sqlx::query_scalar("SELECT reason FROM churn_events WHERE user_id = $1")
+            .bind(uid)
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn paying_user(pool: &PgPool, sub: &str) -> Uuid {
+        let uid = seed_user(pool).await;
+        sqlx::query(
+            "UPDATE users SET subscription_tier = 'pro', billing_provider = 'stripe',
+                billing_subscription_id = $2, billing_subscription_status = 'active'
+             WHERE id = $1",
+        )
+        .bind(uid)
+        .bind(sub)
+        .execute(pool)
+        .await
+        .unwrap();
+        uid
+    }
+
+    fn paid(sub: &str) -> Row {
+        (
+            "pro".into(),
+            Some("stripe".into()),
+            Some(sub.into()),
+            Some("active".into()),
+        )
+    }
+
+    fn requests(cap: &Captured) -> Vec<String> {
+        cap.lock().unwrap().iter().map(|c| c.0.clone()).collect()
+    }
+
+    fn refund_routes(sub: &str) -> Vec<(String, String)> {
+        let inv = format!("in_{sub}");
+        vec![
+            (
+                "/v1/invoice_payments".into(),
+                json!({"data": [{"invoice": inv}]}).to_string(),
+            ),
+            (
+                format!("/v1/invoices/{inv}"),
+                json!({"parent": {"subscription_details": {"subscription": sub}}}).to_string(),
+            ),
+            (
+                format!("/v1/subscriptions/{sub}"),
+                json!({"id": sub, "status": "canceled"}).to_string(),
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn bad_signature_is_401() {
+        let pool = crate::test_support::dead_pool().await;
+        let _env = Env::new(NOWHERE);
+        let body = event("customer.subscription.deleted", json!({"id": "sub_x"}));
+        let now = chrono::Utc::now().timestamp();
+        let wrong = sign(&body, "whsec_other", now);
         assert_eq!(
-            configured_tier_for_subscription("subscription_created", &subscription),
-            None
+            send_raw(&pool, body.clone(), Some(wrong)).await,
+            StatusCode::UNAUTHORIZED
         );
-
-        std::env::remove_var("LS_VARIANT_PRO_MONTHLY");
-        std::env::remove_var("LS_VARIANT_TEAMS_MONTHLY");
-    }
-
-    #[test]
-    fn tier_for_subscription_update_fails_closed_for_unknown_variant() {
-        let _env = crate::test_support::env_lock();
-        std::env::set_var("LS_VARIANT_PRO_MONTHLY", "101");
-
-        let payload = json!({
-            "data": {
-                "id": "sub_unknown",
-                "attributes": {
-                    "variant_id": 999,
-                    "first_subscription_item": { "quantity": 3 }
-                }
-            }
-        });
-
-        let subscription = parse_webhook_subscription(&payload).unwrap();
-
-        assert_eq!(tier_for_subscription_update(&subscription), "free");
-
-        std::env::remove_var("LS_VARIANT_PRO_MONTHLY");
+        assert_eq!(
+            send_raw(&pool, body.clone(), None).await,
+            StatusCode::UNAUTHORIZED
+        );
+        let tampered = sign(&body, SECRET, now);
+        let other = event("customer.subscription.deleted", json!({"id": "sub_y"}));
+        assert_eq!(
+            send_raw(&pool, other, Some(tampered)).await,
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     #[tokio::test]
-    async fn created_webhook_clears_trial_offers() {
-        let pool = crate::test_pool_or_skip!();
-        let _env = crate::test_support::EnvLockGuard(crate::test_support::env_lock());
-        std::env::set_var("LS_VARIANT_TEAMS_MONTHLY", "201");
-        let u = crate::test_support::seed_user(&pool).await;
-        sqlx::query("UPDATE users SET pro_trial_available = TRUE, teams_trial_available = TRUE WHERE id = $1")
-            .bind(u)
-            .execute(&pool)
-            .await
-            .unwrap();
-        let payload = json!({
-            "meta": { "custom_data": { "user_id": u.to_string() } },
-            "data": {
-                "id": format!("sub_{u}"),
-                "attributes": {
-                    "variant_id": 201,
-                    "status": "active",
-                    "user_email": "nobody@example.invalid",
-                    "first_subscription_item": { "quantity": 3 }
-                }
-            }
-        });
-        let status = handle_subscription_created(&pool, &SyncNotifier::new(), &payload).await;
-        std::env::remove_var("LS_VARIANT_TEAMS_MONTHLY");
-        assert_eq!(status, StatusCode::OK);
-        let row: (String, bool, bool) = sqlx::query_as(
-            "SELECT subscription_tier, pro_trial_available, teams_trial_available FROM users WHERE id = $1",
-        )
-        .bind(u)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(row, ("teams".to_string(), false, false));
+    async fn stale_signature_is_401() {
+        let pool = crate::test_support::dead_pool().await;
+        let _env = Env::new(NOWHERE);
+        let body = event("customer.subscription.deleted", json!({"id": "sub_x"}));
+        let stale = sign(&body, SECRET, chrono::Utc::now().timestamp() - 301);
+        assert_eq!(
+            send_raw(&pool, body, Some(stale)).await,
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     #[tokio::test]
-    async fn expired_webhook_records_subscription_end() {
+    async fn missing_secret_is_503() {
+        let pool = crate::test_support::dead_pool().await;
+        let _env = Env::new(NOWHERE);
+        std::env::set_var("STRIPE_WEBHOOK_SECRET", "  ");
+        let body = event("customer.subscription.deleted", json!({"id": "sub_x"}));
+        let sig = sign(&body, "", chrono::Utc::now().timestamp());
+        assert_eq!(
+            send_raw(&pool, body, Some(sig)).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[tokio::test]
+    async fn checkout_completed_links_user_from_metadata() {
         let pool = crate::test_pool_or_skip!();
-        let u = crate::test_support::seed_user(&pool).await;
-        let sub = format!("sub_{u}");
-        sqlx::query("UPDATE users SET subscription_tier = 'pro', billing_subscription_id = $1 WHERE id = $2")
-            .bind(&sub)
-            .bind(u)
-            .execute(&pool)
-            .await
-            .unwrap();
-        let payload = json!({ "data": { "id": sub } });
-        let status = handle_subscription_expired(&pool, &SyncNotifier::new(), &payload).await;
-        assert_eq!(status, StatusCode::OK);
-        let (tier, kind, at_recent): (String, Option<String>, bool) = sqlx::query_as(
-            "SELECT subscription_tier, last_plan_ended_kind, COALESCE(last_plan_ended_at > now() - interval '1 minute', FALSE) FROM users WHERE id = $1",
+        let uid = seed_user(&pool).await;
+        let sub = format!("sub_co_{}", uid.simple());
+        let (base, _cap) = mock_routes(vec![(
+            format!("/v1/subscriptions/{sub}"),
+            sub_json(
+                &sub,
+                Some(uid),
+                "active",
+                "price_wh_teams",
+                "prod_any",
+                "cus_co",
+            ),
+        )])
+        .await;
+        let _env = Env::new(&base);
+        let status = send(
+            &pool,
+            "checkout.session.completed",
+            json!({"id": "cs_1", "object": "checkout.session", "mode": "subscription",
+                   "subscription": sub, "client_reference_id": uid.to_string()}),
         )
-        .bind(u)
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            row(&pool, uid).await,
+            (
+                "teams".into(),
+                Some("stripe".into()),
+                Some(sub),
+                Some("active".into())
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn migrated_subscription_relinks_lemonsqueezy_row_by_email() {
+        let pool = crate::test_pool_or_skip!();
+        let uid = seed_user(&pool).await;
+        let email = format!("First-{}@Example.com", uid.simple());
+        sqlx::query(
+            "UPDATE users SET email = $2, subscription_tier = 'pro', billing_provider = 'lemonsqueezy',
+                billing_subscription_id = $3, billing_customer_id = $4, billing_subscription_status = 'active'
+             WHERE id = $1",
+        )
+        .bind(uid)
+        .bind(&email)
+        .bind(format!("ls_{}", uid.simple()))
+        .bind(format!("ls_cus_{}", uid.simple()))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let sub = format!("sub_mig_{}", uid.simple());
+        let cus = format!("cus_mig_{}", uid.simple());
+        let (base, _cap) = mock_routes(vec![
+            (
+                format!("/v1/subscriptions/{sub}"),
+                sub_json(
+                    &sub,
+                    None,
+                    "trialing",
+                    "price_ls_migrated",
+                    "prod_ls_pro_y",
+                    &cus,
+                ),
+            ),
+            (
+                format!("/v1/customers/{cus}"),
+                json!({"id": cus, "email": email.to_lowercase()}).to_string(),
+            ),
+        ])
+        .await;
+        let _env = Env::new(&base);
+        let status = send(
+            &pool,
+            "customer.subscription.created",
+            json!({"id": sub, "object": "subscription"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(row(&pool, uid).await, paid(&sub));
+        let customer: Option<String> =
+            sqlx::query_scalar("SELECT billing_customer_id FROM users WHERE id = $1")
+                .bind(uid)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(customer, Some(cus));
+        let audits: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM admin_audit_log WHERE target_id = $1 AND action = 'billing_relinked'",
+        )
+        .bind(uid)
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(tier, "free");
-        assert_eq!(kind.as_deref(), Some("subscription"));
-        assert!(at_recent);
+        assert_eq!(audits, 1);
+    }
+
+    #[tokio::test]
+    async fn deleted_old_subscription_does_not_downgrade() {
+        let pool = crate::test_pool_or_skip!();
+        let seed = seed_user(&pool).await;
+        let new = format!("sub_new_{}", seed.simple());
+        let uid = paying_user(&pool, &new).await;
+        let _env = Env::new(NOWHERE);
+        let old = format!("sub_old_{}", seed.simple());
+        let status = send(&pool, "customer.subscription.deleted", json!({"id": old})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(row(&pool, uid).await, paid(&new));
+        assert!(churn(&pool, uid).await.is_empty());
+
+        let status = send(&pool, "customer.subscription.deleted", json!({"id": new})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(row(&pool, uid).await.0, "free");
+        assert_eq!(
+            churn(&pool, uid).await,
+            vec!["subscription_expired".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn full_refund_ends_access() {
+        let pool = crate::test_pool_or_skip!();
+        let seed = seed_user(&pool).await;
+        let sub = format!("sub_rf_{}", seed.simple());
+        let uid = paying_user(&pool, &sub).await;
+        let (base, cap) = mock_routes(refund_routes(&sub)).await;
+        let _env = Env::new(&base);
+        let status = send(
+            &pool,
+            "charge.refunded",
+            json!({"id": "ch_1", "object": "charge", "amount": 4800, "amount_refunded": 4800,
+                   "refunded": true, "payment_intent": "pi_1"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let r = row(&pool, uid).await;
+        assert_eq!((r.0.as_str(), r.2), ("free", None));
+        assert_eq!(churn(&pool, uid).await, vec!["refunded".to_string()]);
+        assert!(requests(&cap).contains(&format!("DELETE /v1/subscriptions/{sub}")));
+    }
+
+    #[tokio::test]
+    async fn partial_refund_keeps_access() {
+        let pool = crate::test_pool_or_skip!();
+        let seed = seed_user(&pool).await;
+        let sub = format!("sub_pr_{}", seed.simple());
+        let uid = paying_user(&pool, &sub).await;
+        let (base, cap) = mock_routes(refund_routes(&sub)).await;
+        let _env = Env::new(&base);
+        let status = send(
+            &pool,
+            "charge.refunded",
+            json!({"id": "ch_2", "object": "charge", "amount": 4800, "amount_refunded": 1000,
+                   "refunded": false, "payment_intent": "pi_2"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(row(&pool, uid).await, paid(&sub));
+        assert!(churn(&pool, uid).await.is_empty());
+        assert!(requests(&cap).is_empty());
+    }
+
+    #[tokio::test]
+    async fn lost_dispute_ends_access() {
+        let pool = crate::test_pool_or_skip!();
+        let seed = seed_user(&pool).await;
+        let sub = format!("sub_dl_{}", seed.simple());
+        let uid = paying_user(&pool, &sub).await;
+        let (base, cap) = mock_routes(refund_routes(&sub)).await;
+        let _env = Env::new(&base);
+        let status = send(
+            &pool,
+            "charge.dispute.closed",
+            json!({"id": "dp_1", "object": "dispute", "status": "lost",
+                   "charge": "ch_3", "payment_intent": "pi_3"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(row(&pool, uid).await.0, "free");
+        assert_eq!(churn(&pool, uid).await, vec!["dispute_lost".to_string()]);
+        assert!(requests(&cap).contains(&format!("DELETE /v1/subscriptions/{sub}")));
+    }
+
+    #[tokio::test]
+    async fn won_dispute_keeps_access() {
+        let pool = crate::test_pool_or_skip!();
+        let seed = seed_user(&pool).await;
+        let sub = format!("sub_dw_{}", seed.simple());
+        let uid = paying_user(&pool, &sub).await;
+        let (base, cap) = mock_routes(refund_routes(&sub)).await;
+        let _env = Env::new(&base);
+        let status = send(
+            &pool,
+            "charge.dispute.closed",
+            json!({"id": "dp_2", "object": "dispute", "status": "won",
+                   "charge": "ch_4", "payment_intent": "pi_4"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(row(&pool, uid).await, paid(&sub));
+        assert!(churn(&pool, uid).await.is_empty());
+        assert!(requests(&cap).is_empty());
+    }
+
+    #[tokio::test]
+    async fn out_of_order_updated_before_created_is_consistent() {
+        let pool = crate::test_pool_or_skip!();
+        let uid = seed_user(&pool).await;
+        let sub = format!("sub_oo_{}", uid.simple());
+        let (base, _cap) = mock_routes(vec![(
+            format!("/v1/subscriptions/{sub}"),
+            sub_json(
+                &sub,
+                Some(uid),
+                "active",
+                "price_wh_pro",
+                "prod_any",
+                "cus_oo",
+            ),
+        )])
+        .await;
+        let _env = Env::new(&base);
+        let obj = json!({"id": sub, "object": "subscription"});
+        let full = |pool: PgPool| async move {
+            sqlx::query_as::<
+                _,
+                (
+                    String,
+                    Option<String>,
+                    Option<String>,
+                    Option<i64>,
+                    Option<i32>,
+                ),
+            >(
+                "SELECT subscription_tier, billing_subscription_id, billing_subscription_status,
+                        extract(epoch FROM subscription_renews_at)::bigint, seat_count
+                 FROM users WHERE id = $1",
+            )
+            .bind(uid)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        assert_eq!(
+            send(&pool, "customer.subscription.updated", obj.clone()).await,
+            StatusCode::OK
+        );
+        let after_updated = full(pool.clone()).await;
+        assert_eq!(
+            send(&pool, "customer.subscription.created", obj).await,
+            StatusCode::OK
+        );
+        let after_created = full(pool.clone()).await;
+        assert_eq!(after_updated, after_created);
+        assert_eq!(
+            after_created,
+            (
+                "pro".into(),
+                Some(sub),
+                Some("active".into()),
+                Some(1_900_000_000),
+                Some(1)
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_user_is_200_and_changes_nothing() {
+        let pool = crate::test_pool_or_skip!();
+        let bystander = seed_user(&pool).await;
+        let ls_sub = format!("ls_{}", bystander.simple());
+        sqlx::query(
+            "UPDATE users SET subscription_tier = 'pro', billing_provider = 'lemonsqueezy',
+                billing_subscription_id = $2, billing_subscription_status = 'active'
+             WHERE id = $1",
+        )
+        .bind(bystander)
+        .bind(&ls_sub)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let before = row(&pool, bystander).await;
+        let sub = format!("sub_unk_{}", bystander.simple());
+        let cus = format!("cus_unk_{}", bystander.simple());
+        let (base, _cap) = mock_routes(vec![
+            (
+                format!("/v1/subscriptions/{sub}"),
+                sub_json(&sub, None, "active", "price_wh_pro", "prod_any", &cus),
+            ),
+            (
+                format!("/v1/customers/{cus}"),
+                json!({"id": cus, "email": format!("nobody-{}@example.invalid", bystander.simple())})
+                    .to_string(),
+            ),
+        ])
+        .await;
+        let _env = Env::new(&base);
+        let status = send(
+            &pool,
+            "customer.subscription.updated",
+            json!({"id": sub, "object": "subscription"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(row(&pool, bystander).await, before);
+        let linked: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM users WHERE billing_subscription_id = $1")
+                .bind(&sub)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(linked, 0);
     }
 }

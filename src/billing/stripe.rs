@@ -143,6 +143,33 @@ pub async fn customer_email(customer_id: &str) -> Result<Option<String>, StripeE
     Ok(v["email"].as_str().map(str::to_string))
 }
 
+async fn invoice_for_payment_intent(pi: &str) -> Result<Option<String>, StripeError> {
+    let v = request(
+        reqwest::Method::GET,
+        &format!(
+            "/v1/invoice_payments?payment%5Btype%5D=payment_intent&payment%5Bpayment_intent%5D={pi}"
+        ),
+        None,
+    )
+    .await?;
+    Ok(v["data"][0]["invoice"].as_str().map(str::to_string))
+}
+
+/// Subscription id behind a charge or dispute object, via its invoice.
+pub async fn subscription_for_payment(obj: &Value) -> Result<Option<String>, StripeError> {
+    let invoice = match (obj["invoice"].as_str(), obj["payment_intent"].as_str()) {
+        (Some(inv), _) => Some(inv.to_string()),
+        (None, Some(pi)) => invoice_for_payment_intent(pi).await?,
+        _ => None,
+    };
+    let Some(inv) = invoice else { return Ok(None) };
+    let v = request(reqwest::Method::GET, &format!("/v1/invoices/{inv}"), None).await?;
+    Ok(v["parent"]["subscription_details"]["subscription"]
+        .as_str()
+        .or_else(|| v["subscription"].as_str())
+        .map(str::to_string))
+}
+
 pub async fn update_quantity(
     sub_id: &str,
     quantity: u32,
@@ -272,6 +299,39 @@ pub(crate) mod tests {
         (format!("http://{addr}"), cap)
     }
 
+    type Routes = Arc<Vec<(String, String)>>;
+
+    /// Mock answering per path; unknown paths get 404. Captures "METHOD path?query".
+    pub(crate) async fn mock_routes(routes: Vec<(String, String)>) -> (String, Captured) {
+        let cap: Captured = Arc::default();
+        async fn h(
+            State((cap, routes)): State<(Captured, Routes)>,
+            method: axum::http::Method,
+            uri: axum::http::Uri,
+            headers: HeaderMap,
+            body: String,
+        ) -> (axum::http::StatusCode, String) {
+            let pq = uri.path_and_query().map_or(uri.path(), |p| p.as_str());
+            cap.lock()
+                .unwrap()
+                .push((format!("{method} {pq}"), headers, body));
+            match routes.iter().find(|(p, _)| p == uri.path()) {
+                Some((_, reply)) => (axum::http::StatusCode::OK, reply.clone()),
+                None => (
+                    axum::http::StatusCode::NOT_FOUND,
+                    r#"{"error":{}}"#.to_string(),
+                ),
+            }
+        }
+        let app = Router::new()
+            .route("/*p", any(h))
+            .with_state((cap.clone(), Arc::new(routes)));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        (format!("http://{addr}"), cap)
+    }
+
     fn setup(base: &str) {
         std::env::set_var("STRIPE_API_BASE", base);
         std::env::set_var("STRIPE_SECRET_KEY", "sk_test_x");
@@ -395,6 +455,41 @@ pub(crate) mod tests {
         teardown();
         assert!(matches!(e, StripeError::NotConfigured));
         assert_eq!(axum::http::StatusCode::from(e), 503);
+    }
+
+    #[tokio::test]
+    async fn subscription_for_payment_follows_invoice() {
+        let _g = EnvLockGuard(env_lock());
+        let (base, cap) = mock_routes(vec![
+            (
+                "/v1/invoice_payments".into(),
+                r#"{"data":[{"invoice":"in_1"}]}"#.into(),
+            ),
+            (
+                "/v1/invoices/in_1".into(),
+                r#"{"parent":{"subscription_details":{"subscription":"sub_9"}}}"#.into(),
+            ),
+            (
+                "/v1/invoices/in_2".into(),
+                r#"{"subscription":"sub_8"}"#.into(),
+            ),
+        ])
+        .await;
+        setup(&base);
+        let via_pi = subscription_for_payment(&serde_json::json!({"payment_intent": "pi_1"})).await;
+        let via_invoice = subscription_for_payment(&serde_json::json!({"invoice": "in_2"})).await;
+        let none = subscription_for_payment(&serde_json::json!({"id": "ch_1"})).await;
+        teardown();
+        assert_eq!(via_pi.unwrap().as_deref(), Some("sub_9"));
+        assert_eq!(via_invoice.unwrap().as_deref(), Some("sub_8"));
+        assert_eq!(none.unwrap(), None);
+        let c = cap.lock().unwrap();
+        assert_eq!(
+            c[0].0,
+            "GET /v1/invoice_payments?payment%5Btype%5D=payment_intent&payment%5Bpayment_intent%5D=pi_1"
+        );
+        assert_eq!(c[0].1["stripe-version"], API_VERSION);
+        assert_eq!(c.len(), 3);
     }
 
     #[test]
