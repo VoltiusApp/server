@@ -188,10 +188,11 @@ struct Resolved {
     previous_subscription_id: Option<String>,
 }
 
-fn mode_for(current: Option<&str>, sub: &str) -> LinkMode {
+fn mode_for(current: Option<&str>, provider: Option<&str>, sub: &str) -> LinkMode {
     match current {
-        None => LinkMode::FirstLink,
         Some(c) if c == sub => LinkMode::FirstLink,
+        _ if provider == Some("lemonsqueezy") => LinkMode::MigrationRelink,
+        None => LinkMode::FirstLink,
         Some(_) => LinkMode::CurrentOnly,
     }
 }
@@ -202,16 +203,18 @@ async fn resolve_user(
     hint: Option<Uuid>,
 ) -> Result<Option<Resolved>, Failure> {
     let sub = st.subscription_id.as_str();
-    let row: Option<(Uuid, Option<String>)> = match hint {
+    let row: Option<(Uuid, Option<String>, Option<String>)> = match hint {
         Some(uid) => {
-            sqlx::query_as("SELECT id, billing_subscription_id FROM users WHERE id = $1")
-                .bind(uid)
-                .fetch_optional(pool)
-                .await?
+            sqlx::query_as(
+                "SELECT id, billing_subscription_id, billing_provider FROM users WHERE id = $1",
+            )
+            .bind(uid)
+            .fetch_optional(pool)
+            .await?
         }
         None => {
             sqlx::query_as(
-                "SELECT id, billing_subscription_id FROM users
+                "SELECT id, billing_subscription_id, billing_provider FROM users
                  WHERE billing_subscription_id = $1
                     OR ($2::text IS NOT NULL AND billing_customer_id = $2)
                  ORDER BY (billing_subscription_id = $1) DESC NULLS LAST
@@ -223,10 +226,10 @@ async fn resolve_user(
             .await?
         }
     };
-    if let Some((user_id, current)) = row {
+    if let Some((user_id, current, provider)) = row {
         return Ok(Some(Resolved {
             user_id,
-            mode: mode_for(current.as_deref(), sub),
+            mode: mode_for(current.as_deref(), provider.as_deref(), sub),
             previous_subscription_id: current,
         }));
     }
@@ -624,6 +627,54 @@ mod tests {
             json!({"id": sub, "object": "subscription"}),
         )
         .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(row(&pool, uid).await, paid(&sub));
+    }
+
+    #[tokio::test]
+    async fn migrated_subscription_with_user_id_metadata_relinks_lemonsqueezy_row() {
+        let pool = crate::test_pool_or_skip!();
+        let uid = seed_user(&pool).await;
+        let ls_sub = format!("ls_md_{}", uid.simple());
+        sqlx::query(
+            "UPDATE users SET subscription_tier = 'pro', billing_provider = 'lemonsqueezy',
+                billing_subscription_id = $2, billing_subscription_status = 'active'
+             WHERE id = $1",
+        )
+        .bind(uid)
+        .bind(&ls_sub)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let sub = format!("sub_md_{}", uid.simple());
+        let cus = format!("cus_md_{}", uid.simple());
+        let (base, _cap) = mock_routes(vec![(
+            format!("/v1/subscriptions/{sub}"),
+            sub_json(
+                &sub,
+                Some(uid),
+                "trialing",
+                "price_ls_migrated",
+                "prod_ls_pro_y",
+                &cus,
+            ),
+        )])
+        .await;
+        let _env = Env::new(&base);
+        let obj = json!({"id": sub, "object": "subscription"});
+        let status = send(&pool, "customer.subscription.created", obj.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(row(&pool, uid).await, paid(&sub));
+        let detail: serde_json::Value = sqlx::query_scalar(
+            "SELECT detail FROM admin_audit_log WHERE target_id = $1 AND action = 'billing_relinked'",
+        )
+        .bind(uid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(detail["previous_subscription_id"], ls_sub.as_str());
+
+        let status = send(&pool, "customer.subscription.updated", obj).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(row(&pool, uid).await, paid(&sub));
     }
