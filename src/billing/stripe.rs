@@ -52,7 +52,10 @@ async fn request(
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .build()
-        .map_err(|_| StripeError::Transport)?;
+        .map_err(|_| {
+            tracing::warn!(path, "Stripe HTTP client could not be built");
+            StripeError::Transport
+        })?;
     let mut req = client
         .request(method, format!("{}{}", base_url(), path))
         .bearer_auth(key)
@@ -60,13 +63,33 @@ async fn request(
     if let Some(f) = form {
         req = req.form(f);
     }
-    let resp = req.send().await.map_err(|_| StripeError::Transport)?;
+    let resp = req.send().await.map_err(|e| {
+        tracing::warn!(
+            path,
+            timeout = e.is_timeout(),
+            connect = e.is_connect(),
+            "Stripe API unreachable"
+        );
+        StripeError::Transport
+    })?;
     let status = resp.status();
     if !status.is_success() {
-        tracing::warn!(status = status.as_u16(), path, "Stripe API error");
+        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        let message = error_message(&body);
+        tracing::warn!(status = status.as_u16(), path, message, "Stripe API error");
         return Err(StripeError::Http(status.as_u16()));
     }
     resp.json().await.map_err(|_| StripeError::Parse)
+}
+
+fn error_message(body: &Value) -> String {
+    body["error"]["message"]
+        .as_str()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect()
 }
 
 fn url_field(v: &Value) -> Result<String, StripeError> {
@@ -207,7 +230,10 @@ pub async fn list_all(
     for page in 1..=max_pages {
         let v = list_page(path, &q).await?;
         let data = v["data"].as_array().cloned().unwrap_or_default();
-        let last = data.last().and_then(|d| d["id"].as_str()).map(str::to_string);
+        let last = data
+            .last()
+            .and_then(|d| d["id"].as_str())
+            .map(str::to_string);
         all.extend(data);
         let (true, Some(last)) = (v["has_more"].as_bool().unwrap_or(false), last) else {
             return Ok(all);
@@ -572,7 +598,10 @@ pub(crate) mod tests {
         setup(&base);
         let v = get_subscription_with_invoice("sub_1").await;
         teardown();
-        assert_eq!(v.unwrap()["latest_invoice"]["hosted_invoice_url"], "https://pay");
+        assert_eq!(
+            v.unwrap()["latest_invoice"]["hosted_invoice_url"],
+            "https://pay"
+        );
         let c = cap.lock().unwrap();
         assert_eq!(
             c[0].0,
@@ -596,7 +625,10 @@ pub(crate) mod tests {
         let c = cap.lock().unwrap();
         assert_eq!(c.len(), 3);
         assert_eq!(c[0].0, "GET /v1/things?status=all&limit=100");
-        assert_eq!(c[1].0, "GET /v1/things?status=all&limit=100&starting_after=x2");
+        assert_eq!(
+            c[1].0,
+            "GET /v1/things?status=all&limit=100&starting_after=x2"
+        );
     }
 
     #[test]
@@ -643,6 +675,15 @@ pub(crate) mod tests {
                 .timestamp(),
             1700000000
         );
+    }
+
+    #[test]
+    fn error_message_is_sanitized_and_capped() {
+        let long = format!("No such customer\n\u{1b}[31m{}", "x".repeat(300));
+        let m = error_message(&serde_json::json!({"error": {"message": long}}));
+        assert!(m.starts_with("No such customer[31m"));
+        assert_eq!(m.chars().count(), 200);
+        assert_eq!(error_message(&serde_json::json!({"error": {}})), "");
     }
 
     #[test]

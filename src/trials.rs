@@ -223,7 +223,7 @@ pub async fn get_promos(
         coded_error(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR")
     };
 
-    let (pro, teams, verified, ended_at, ended_kind, ls_status, renews): PromoUserRow = sqlx::query_as(concat!(
+    let (pro, teams, verified, ended_at, ended_kind, billing_status, renews): PromoUserRow = sqlx::query_as(concat!(
         "SELECT pro_trial_available AND ",
         offer_eligible!(),
         ", teams_trial_available AND ",
@@ -266,7 +266,7 @@ pub async fn get_promos(
         (Some(at), Some(kind)) => Some(PlanEnded { kind, at: at.timestamp() }),
         _ => None,
     };
-    let payment_issue = ls_status
+    let payment_issue = billing_status
         .filter(|s| s == "past_due" || s == "unpaid")
         .map(|status| PaymentIssue { status, renews_at: renews.map(|r| r.timestamp()) });
 

@@ -244,7 +244,10 @@ async fn pending_first_payment(
             .map_or(Pending::Live, |u| Pending::PayInvoice(u.to_string())));
     }
     let state = stripe::parse_subscription(&v).ok_or_else(|| {
-        error!(subscription_id = sub_id, "Stripe response missing subscription data");
+        error!(
+            subscription_id = sub_id,
+            "Stripe response missing subscription data"
+        );
         status_response(StatusCode::BAD_GATEWAY)
     })?;
     let db_err = |e: sqlx::Error| {
@@ -255,7 +258,9 @@ async fn pending_first_payment(
         end_subscription(pool, sub_id, "subscription_expired")
             .await
             .map_err(db_err)?;
-        let row = fetch_billing_row(pool, user_id).await.map_err(status_response)?;
+        let row = fetch_billing_row(pool, user_id)
+            .await
+            .map_err(status_response)?;
         return Ok(if row.has_live_subscription() {
             Pending::Live
         } else {
@@ -291,7 +296,9 @@ pub async fn create_checkout(
         .map_err(status_response)?;
     if row.has_live_subscription() {
         match pending_first_payment(&pool, auth.0, &row).await? {
-            Pending::PayInvoice(checkout_url) => return Ok(Json(CheckoutResponse { checkout_url })),
+            Pending::PayInvoice(checkout_url) => {
+                return Ok(Json(CheckoutResponse { checkout_url }))
+            }
             Pending::Live => return Err(coded_error(StatusCode::CONFLICT, "ALREADY_SUBSCRIBED")),
             Pending::Expired => {}
         }
@@ -766,7 +773,9 @@ mod tests {
         let (status, json) = error_parts(res.err().expect("refused")).await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(json, serde_json::json!({ "error": "ALREADY_SUBSCRIBED" }));
-        assert!(!requests(&cap).iter().any(|r| r.contains("/v1/checkout/sessions")));
+        assert!(!requests(&cap)
+            .iter()
+            .any(|r| r.contains("/v1/checkout/sessions")));
         let stored: (Option<String>, String) = sqlx::query_as(
             "SELECT billing_subscription_status, subscription_tier FROM users WHERE id = $1",
         )

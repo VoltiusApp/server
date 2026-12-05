@@ -63,7 +63,10 @@ pub fn tier_for(price_id: Option<&str>, product_id: Option<&str>) -> Option<&'st
     }
     let product = product_id.map(str::trim).filter(|p| !p.is_empty())?;
     PLANS.into_iter().find_map(|plan| {
-        let list = env_nonblank(&format!("BILLING_PRODUCT_{}", plan.as_tier().to_uppercase()))?;
+        let list = env_nonblank(&format!(
+            "BILLING_PRODUCT_{}",
+            plan.as_tier().to_uppercase()
+        ))?;
         list.split(',')
             .any(|p| p.trim() == product)
             .then(|| plan.as_tier())

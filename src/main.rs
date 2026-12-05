@@ -1,5 +1,4 @@
 mod auth;
-#[allow(dead_code)]
 mod billing;
 mod db;
 mod email;

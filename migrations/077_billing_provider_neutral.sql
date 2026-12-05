@@ -8,8 +8,9 @@ ALTER TABLE users ADD COLUMN billing_provider TEXT NULL
 
 UPDATE users SET billing_provider = 'lemonsqueezy' WHERE billing_subscription_id IS NOT NULL;
 UPDATE users SET billing_subscription_status = 'trialing' WHERE billing_subscription_status = 'on_trial';
+UPDATE users SET billing_subscription_status = 'past_due' WHERE billing_subscription_status = 'paused';
 
--- Down:
+-- Down (paused -> past_due is not reverted):
 -- UPDATE users SET billing_subscription_status = 'on_trial' WHERE billing_subscription_status = 'trialing';
 -- ALTER TABLE users DROP COLUMN billing_provider;
 -- ALTER TABLE users RENAME COLUMN billing_price_id TO ls_variant_id;

@@ -103,7 +103,11 @@ impl BillingCache {
         w.refreshing = false;
         match result {
             Ok((m, partial)) => {
-                info!(mrr = m.mrr_cents, paying = m.paying_count, "billing metrics refreshed");
+                info!(
+                    mrr = m.mrr_cents,
+                    paying = m.paying_count,
+                    "billing metrics refreshed"
+                );
                 let partial = (!partial.is_empty()).then(|| partial.join("; "));
                 if let Some(e) = &partial {
                     warn!(error = %e, "billing metrics partially refreshed");
@@ -154,7 +158,10 @@ fn item_monthly_cents(item: &Value) -> (i64, bool) {
             .map_or(0, |d| d.round() as i64)
     });
     let total = unit * item["quantity"].as_i64().unwrap_or(1);
-    let count = price["recurring"]["interval_count"].as_i64().unwrap_or(1).max(1);
+    let count = price["recurring"]["interval_count"]
+        .as_i64()
+        .unwrap_or(1)
+        .max(1);
     match price["recurring"]["interval"].as_str().unwrap_or("month") {
         "year" => (total / (12 * count), true),
         "week" => ((total * 52) / (12 * count), false),
@@ -270,10 +277,13 @@ pub(crate) async fn compute_stripe_metrics() -> Result<(BillingMetrics, Vec<Stri
                     .into_iter()
                     .flatten()
                     .any(|p| {
-                        [p["payment"]["charge"].as_str(), p["payment"]["payment_intent"].as_str()]
-                            .into_iter()
-                            .flatten()
-                            .any(|id| refunded_payments.contains(id))
+                        [
+                            p["payment"]["charge"].as_str(),
+                            p["payment"]["payment_intent"].as_str(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .any(|id| refunded_payments.contains(id))
                     });
             BillingRecentOrder {
                 id: inv["id"].as_str().unwrap_or("").to_string(),
@@ -387,12 +397,12 @@ mod tests {
 
         let c = cap.lock().unwrap();
         let reqs: Vec<&str> = c.iter().map(|r| r.0.as_str()).collect();
-        assert!(reqs
-            .iter()
-            .any(|r| r.starts_with("GET /v1/subscriptions?") && r.contains("status=all") && r.contains("limit=100")));
-        assert!(reqs
-            .iter()
-            .any(|r| r.contains("/v1/invoices?") && r.contains("status=paid") && r.contains("created%5Bgte%5D=")));
+        assert!(reqs.iter().any(|r| r.starts_with("GET /v1/subscriptions?")
+            && r.contains("status=all")
+            && r.contains("limit=100")));
+        assert!(reqs.iter().any(|r| r.contains("/v1/invoices?")
+            && r.contains("status=paid")
+            && r.contains("created%5Bgte%5D=")));
         assert!(reqs
             .iter()
             .any(|r| r.contains("/v1/invoices?") && r.contains("status=open")));
@@ -443,9 +453,7 @@ mod tests {
         std::env::set_var("STRIPE_API_BASE", &base);
         std::env::set_var("STRIPE_SECRET_KEY", "sk_test_x");
         let cache = BillingCache::default();
-        let _ = cache
-            .refresh(&crate::test_support::dead_pool().await)
-            .await;
+        let _ = cache.refresh(&crate::test_support::dead_pool().await).await;
         std::env::remove_var("STRIPE_API_BASE");
         std::env::remove_var("STRIPE_SECRET_KEY");
 
@@ -533,7 +541,15 @@ mod tests {
         );
         assert_eq!(
             keys(&v["metrics"]["recent_orders"][0]),
-            ["created_at", "currency", "email", "id", "refunded", "status", "total_cents"]
+            [
+                "created_at",
+                "currency",
+                "email",
+                "id",
+                "refunded",
+                "status",
+                "total_cents"
+            ]
         );
     }
 }

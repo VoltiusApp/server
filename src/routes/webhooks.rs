@@ -297,11 +297,22 @@ async fn sync_subscription(
     let PersistOutcome::Updated(uid) =
         billing::persist_for_user(&mut *tx, r.user_id, &st, r.mode).await?
     else {
-        info!(
-            user_id = %r.user_id,
-            subscription_id = %st.subscription_id,
-            "Stripe webhook: subscription not applied (not current or admin_override)"
-        );
+        if matches!(
+            billing::stored_status(&st),
+            "active" | "trialing" | "past_due"
+        ) {
+            error!(
+                user_id = %r.user_id,
+                subscription_id = %st.subscription_id,
+                "Stripe webhook: paid subscription not applied (not current or admin_override): refund by hand?"
+            );
+        } else {
+            info!(
+                user_id = %r.user_id,
+                subscription_id = %st.subscription_id,
+                "Stripe webhook: subscription not applied (not current or admin_override)"
+            );
+        }
         return Ok(None);
     };
     if r.mode == LinkMode::MigrationRelink {
@@ -711,7 +722,14 @@ mod tests {
     async fn sync_with_status(pool: &PgPool, uid: Uuid, sub: &str, status: &str, kind: &str) {
         let (base, _cap) = mock_routes(vec![(
             format!("/v1/subscriptions/{sub}"),
-            sub_json(sub, Some(uid), status, "price_wh_teams", "prod_any", "cus_inc"),
+            sub_json(
+                sub,
+                Some(uid),
+                status,
+                "price_wh_teams",
+                "prod_any",
+                "cus_inc",
+            ),
         )])
         .await;
         std::env::set_var("STRIPE_API_BASE", &base);
@@ -735,7 +753,14 @@ mod tests {
         let sub = format!("sub_inc_{}", uid.simple());
         let _env = Env::new(NOWHERE);
 
-        sync_with_status(&pool, uid, &sub, "incomplete", "customer.subscription.created").await;
+        sync_with_status(
+            &pool,
+            uid,
+            &sub,
+            "incomplete",
+            "customer.subscription.created",
+        )
+        .await;
         assert_eq!(
             row(&pool, uid).await,
             (
@@ -749,10 +774,7 @@ mod tests {
 
         sync_with_status(&pool, uid, &sub, "active", "customer.subscription.updated").await;
         assert_eq!(row(&pool, uid).await.0, "teams");
-        assert_eq!(
-            offers(&pool, uid).await,
-            (true, false, false, None, None)
-        );
+        assert_eq!(offers(&pool, uid).await, (true, false, false, None, None));
     }
 
     #[tokio::test]
@@ -772,7 +794,14 @@ mod tests {
         let sub = format!("sub_ince_{}", uid.simple());
         let _env = Env::new(NOWHERE);
 
-        sync_with_status(&pool, uid, &sub, "incomplete", "customer.subscription.created").await;
+        sync_with_status(
+            &pool,
+            uid,
+            &sub,
+            "incomplete",
+            "customer.subscription.created",
+        )
+        .await;
         assert_eq!(offers(&pool, uid).await, before);
         assert_eq!(
             send(&pool, "customer.subscription.deleted", json!({"id": sub})).await,

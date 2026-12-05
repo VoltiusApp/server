@@ -2,7 +2,6 @@ pub mod config;
 pub mod metrics;
 pub mod stripe;
 
-#[allow(unused_imports)]
 pub use config::{
     price_id_for, startup_misconfiguration, stripe_secret_key, stripe_webhook_secret, tier_for,
     Plan,
@@ -50,7 +49,7 @@ pub fn normalise_stripe_status(s: &str) -> &'static str {
     }
 }
 
-fn stored_status(st: &SubscriptionState) -> &str {
+pub(crate) fn stored_status(st: &SubscriptionState) -> &str {
     let live = matches!(st.status.as_str(), "active" | "trialing");
     if st.cancelled && live {
         "cancelled"
