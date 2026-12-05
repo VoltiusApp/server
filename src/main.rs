@@ -1,4 +1,6 @@
 mod auth;
+#[allow(dead_code)]
+mod billing;
 mod db;
 mod email;
 mod enrollment;
@@ -133,6 +135,11 @@ async fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
+
+    if let Some(msg) = billing::startup_misconfiguration() {
+        tracing::error!("{msg}");
+        std::process::exit(1);
+    }
 
     let email_transport = email::Transport::validated_from_env()
         .unwrap_or_else(|e| panic!("Invalid email configuration: {e}"));

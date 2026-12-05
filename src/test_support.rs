@@ -41,7 +41,7 @@ impl BillingMode {
 
     fn set(key: Option<&str>) -> Self {
         let lock = env_lock();
-        let prev = swap_env("LEMONSQUEEZY_API_KEY", key);
+        let prev = swap_env("STRIPE_SECRET_KEY", key);
         let prev_mode = crate::self_host::set_test_billing_mode(Some(key.is_none()));
         BillingMode(lock, prev, prev_mode)
     }
@@ -49,7 +49,7 @@ impl BillingMode {
 
 impl Drop for BillingMode {
     fn drop(&mut self) {
-        swap_env("LEMONSQUEEZY_API_KEY", self.1.as_deref());
+        swap_env("STRIPE_SECRET_KEY", self.1.as_deref());
         crate::self_host::set_test_billing_mode(self.2);
     }
 }
