@@ -1,0 +1,464 @@
+use super::{config::stripe_secret_key, normalise_stripe_status, SubscriptionState};
+use chrono::{DateTime, Utc};
+use hmac::{Hmac, Mac};
+use serde_json::Value;
+use sha2::Sha256;
+use std::time::Duration;
+use uuid::Uuid;
+
+const API_VERSION: &str = "2025-03-31.basil";
+const SIGNATURE_TOLERANCE_SECS: i64 = 300;
+
+#[derive(Debug)]
+pub enum StripeError {
+    NotConfigured,
+    Http(u16),
+    Transport,
+    Parse,
+}
+
+impl From<StripeError> for axum::http::StatusCode {
+    fn from(e: StripeError) -> Self {
+        match e {
+            StripeError::NotConfigured => axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            _ => axum::http::StatusCode::BAD_GATEWAY,
+        }
+    }
+}
+
+pub struct CheckoutParams<'a> {
+    pub price_id: &'a str,
+    pub quantity: u32,
+    pub user_id: Uuid,
+    pub email: &'a str,
+    pub customer_id: Option<&'a str>,
+    pub success_url: &'a str,
+    pub cancel_url: &'a str,
+}
+
+fn base_url() -> String {
+    std::env::var("STRIPE_API_BASE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "https://api.stripe.com".to_string())
+}
+
+async fn request(
+    method: reqwest::Method,
+    path: &str,
+    form: Option<&[(&str, String)]>,
+) -> Result<Value, StripeError> {
+    let key = stripe_secret_key().ok_or(StripeError::NotConfigured)?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|_| StripeError::Transport)?;
+    let mut req = client
+        .request(method, format!("{}{}", base_url(), path))
+        .bearer_auth(key)
+        .header("Stripe-Version", API_VERSION);
+    if let Some(f) = form {
+        req = req.form(f);
+    }
+    let resp = req.send().await.map_err(|_| StripeError::Transport)?;
+    let status = resp.status();
+    if !status.is_success() {
+        tracing::warn!(status = status.as_u16(), path, "Stripe API error");
+        return Err(StripeError::Http(status.as_u16()));
+    }
+    resp.json().await.map_err(|_| StripeError::Parse)
+}
+
+fn url_field(v: &Value) -> Result<String, StripeError> {
+    v["url"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or(StripeError::Parse)
+}
+
+pub async fn create_checkout_session(p: CheckoutParams<'_>) -> Result<String, StripeError> {
+    let uid = p.user_id.to_string();
+    let mut f: Vec<(&str, String)> = vec![
+        ("mode", "subscription".into()),
+        ("managed_payments[enabled]", "true".into()),
+        ("line_items[0][price]", p.price_id.into()),
+        ("line_items[0][quantity]", p.quantity.to_string()),
+        ("client_reference_id", uid.clone()),
+        ("subscription_data[metadata][user_id]", uid),
+        ("success_url", p.success_url.into()),
+        ("cancel_url", p.cancel_url.into()),
+    ];
+    match p.customer_id {
+        Some(c) => f.push(("customer", c.into())),
+        None => f.push(("customer_email", p.email.into())),
+    }
+    let v = request(reqwest::Method::POST, "/v1/checkout/sessions", Some(&f)).await?;
+    url_field(&v)
+}
+
+pub async fn get_subscription(id: &str) -> Result<Value, StripeError> {
+    request(
+        reqwest::Method::GET,
+        &format!("/v1/subscriptions/{id}"),
+        None,
+    )
+    .await
+}
+
+fn ts(v: &Value) -> Option<DateTime<Utc>> {
+    DateTime::from_timestamp(v.as_i64()?, 0)
+}
+
+pub fn parse_subscription(v: &Value) -> Option<SubscriptionState> {
+    let item = &v["items"]["data"][0];
+    let cancelled = v["cancel_at_period_end"].as_bool().unwrap_or(false);
+    let period_end = ts(&item["current_period_end"]).or_else(|| ts(&v["current_period_end"]));
+    Some(SubscriptionState {
+        provider: "stripe",
+        customer_id: v["customer"].as_str().map(str::to_string),
+        subscription_id: v["id"].as_str()?.to_string(),
+        price_id: item["price"]["id"].as_str().map(str::to_string),
+        product_id: item["price"]["product"].as_str().map(str::to_string),
+        status: normalise_stripe_status(v["status"].as_str()?).to_string(),
+        cancelled,
+        renews_at: if cancelled { None } else { period_end },
+        ends_at: ts(&v["ended_at"]).or_else(|| ts(&v["cancel_at"])),
+        seat_count: item["quantity"]
+            .as_i64()
+            .and_then(|q| i32::try_from(q).ok()),
+    })
+}
+
+pub fn subscription_user_id(v: &Value) -> Option<Uuid> {
+    Uuid::parse_str(v["metadata"]["user_id"].as_str()?).ok()
+}
+
+pub async fn customer_email(customer_id: &str) -> Result<Option<String>, StripeError> {
+    let v = request(
+        reqwest::Method::GET,
+        &format!("/v1/customers/{customer_id}"),
+        None,
+    )
+    .await?;
+    Ok(v["email"].as_str().map(str::to_string))
+}
+
+pub async fn update_quantity(
+    sub_id: &str,
+    quantity: u32,
+    invoice_now: bool,
+) -> Result<Value, StripeError> {
+    let sub = get_subscription(sub_id).await?;
+    let item_id = sub["items"]["data"][0]["id"]
+        .as_str()
+        .ok_or(StripeError::Parse)?;
+    let f = [
+        ("items[0][id]", item_id.to_string()),
+        ("items[0][quantity]", quantity.to_string()),
+        (
+            "proration_behavior",
+            if invoice_now {
+                "always_invoice"
+            } else {
+                "create_prorations"
+            }
+            .into(),
+        ),
+    ];
+    request(
+        reqwest::Method::POST,
+        &format!("/v1/subscriptions/{sub_id}"),
+        Some(&f),
+    )
+    .await
+}
+
+pub async fn set_cancel_at_period_end(sub_id: &str, cancel: bool) -> Result<Value, StripeError> {
+    let f = [("cancel_at_period_end", cancel.to_string())];
+    request(
+        reqwest::Method::POST,
+        &format!("/v1/subscriptions/{sub_id}"),
+        Some(&f),
+    )
+    .await
+}
+
+pub async fn cancel_now(sub_id: &str) -> Result<(), StripeError> {
+    request(
+        reqwest::Method::DELETE,
+        &format!("/v1/subscriptions/{sub_id}"),
+        None,
+    )
+    .await
+    .map(|_| ())
+}
+
+pub async fn create_portal_session(
+    customer_id: &str,
+    return_url: &str,
+) -> Result<String, StripeError> {
+    let f = [
+        ("customer", customer_id.to_string()),
+        ("return_url", return_url.to_string()),
+    ];
+    let v = request(
+        reqwest::Method::POST,
+        "/v1/billing_portal/sessions",
+        Some(&f),
+    )
+    .await?;
+    url_field(&v)
+}
+
+pub fn verify_signature(body: &[u8], header: &str, secret: &str, now: i64) -> bool {
+    let mut t: Option<i64> = None;
+    let mut sigs: Vec<Vec<u8>> = Vec::new();
+    for part in header.split(',') {
+        match part.trim().split_once('=') {
+            Some(("t", v)) => t = v.parse().ok(),
+            Some(("v1", v)) => {
+                if let Ok(b) = hex::decode(v) {
+                    sigs.push(b);
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(t) = t else { return false };
+    if (now - t).abs() > SIGNATURE_TOLERANCE_SECS {
+        return false;
+    }
+    sigs.iter().any(|sig| {
+        let Ok(mut m) = Hmac::<Sha256>::new_from_slice(secret.as_bytes()) else {
+            return false;
+        };
+        m.update(format!("{t}.").as_bytes());
+        m.update(body);
+        m.verify_slice(sig).is_ok()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{env_lock, EnvLockGuard};
+    use axum::{extract::State, http::HeaderMap, routing::any, Router};
+    use std::sync::{Arc, Mutex};
+
+    type Captured = Arc<Mutex<Vec<(String, HeaderMap, String)>>>;
+
+    async fn mock(status: u16, reply: &'static str) -> (String, Captured) {
+        let cap: Captured = Arc::default();
+        async fn h(
+            State((cap, status, reply)): State<(Captured, u16, &'static str)>,
+            uri: axum::http::Uri,
+            headers: HeaderMap,
+            body: String,
+        ) -> (axum::http::StatusCode, String) {
+            cap.lock()
+                .unwrap()
+                .push((uri.path().to_string(), headers, body));
+            (
+                axum::http::StatusCode::from_u16(status).unwrap(),
+                reply.to_string(),
+            )
+        }
+        let app = Router::new()
+            .route("/*p", any(h))
+            .with_state((cap.clone(), status, reply));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        (format!("http://{addr}"), cap)
+    }
+
+    fn setup(base: &str) {
+        std::env::set_var("STRIPE_API_BASE", base);
+        std::env::set_var("STRIPE_SECRET_KEY", "sk_test_x");
+    }
+
+    fn teardown() {
+        std::env::remove_var("STRIPE_API_BASE");
+        std::env::remove_var("STRIPE_SECRET_KEY");
+    }
+
+    fn form(body: &str) -> Vec<(String, String)> {
+        url::form_urlencoded::parse(body.as_bytes())
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect()
+    }
+
+    fn has(f: &[(String, String)], k: &str, v: &str) -> bool {
+        f.iter().any(|(a, b)| a == k && b == v)
+    }
+
+    fn params<'a>(customer: Option<&'a str>, uid: Uuid) -> CheckoutParams<'a> {
+        CheckoutParams {
+            price_id: "price_1",
+            quantity: 3,
+            user_id: uid,
+            email: "a@b.c",
+            customer_id: customer,
+            success_url: "https://x/ok",
+            cancel_url: "https://x/no",
+        }
+    }
+
+    #[tokio::test]
+    async fn checkout_posts_managed_payments_form() {
+        let _g = EnvLockGuard(env_lock());
+        let (base, cap) = mock(200, r#"{"url":"https://checkout.stripe.com/c/1"}"#).await;
+        setup(&base);
+        let uid = Uuid::new_v4();
+        let url = create_checkout_session(params(None, uid)).await.unwrap();
+        teardown();
+        assert_eq!(url, "https://checkout.stripe.com/c/1");
+        let c = cap.lock().unwrap();
+        let (path, h, body) = &c[0];
+        assert_eq!(path, "/v1/checkout/sessions");
+        assert_eq!(h["authorization"], "Bearer sk_test_x");
+        assert_eq!(h["stripe-version"], "2025-03-31.basil");
+        let f = form(body);
+        let u = uid.to_string();
+        for (k, v) in [
+            ("mode", "subscription"),
+            ("managed_payments[enabled]", "true"),
+            ("line_items[0][price]", "price_1"),
+            ("line_items[0][quantity]", "3"),
+            ("client_reference_id", u.as_str()),
+            ("subscription_data[metadata][user_id]", u.as_str()),
+            ("customer_email", "a@b.c"),
+            ("success_url", "https://x/ok"),
+            ("cancel_url", "https://x/no"),
+        ] {
+            assert!(has(&f, k, v), "missing {k}={v} in {body}");
+        }
+        assert!(!f.iter().any(|(k, _)| k == "customer"));
+    }
+
+    #[tokio::test]
+    async fn checkout_uses_customer_when_known() {
+        let _g = EnvLockGuard(env_lock());
+        let (base, cap) = mock(200, r#"{"url":"u"}"#).await;
+        setup(&base);
+        create_checkout_session(params(Some("cus_9"), Uuid::new_v4()))
+            .await
+            .unwrap();
+        teardown();
+        let f = form(&cap.lock().unwrap()[0].2);
+        assert!(has(&f, "customer", "cus_9"));
+        assert!(!f.iter().any(|(k, _)| k == "customer_email"));
+    }
+
+    #[tokio::test]
+    async fn update_quantity_sends_item_id_and_proration() {
+        let _g = EnvLockGuard(env_lock());
+        let (base, cap) = mock(200, r#"{"id":"sub_1","items":{"data":[{"id":"si_7"}]}}"#).await;
+        setup(&base);
+        update_quantity("sub_1", 5, true).await.unwrap();
+        update_quantity("sub_1", 2, false).await.unwrap();
+        teardown();
+        let c = cap.lock().unwrap();
+        assert_eq!(c.len(), 4);
+        assert_eq!(c[0].0, "/v1/subscriptions/sub_1");
+        let a = form(&c[1].2);
+        assert!(has(&a, "items[0][id]", "si_7"));
+        assert!(has(&a, "items[0][quantity]", "5"));
+        assert!(has(&a, "proration_behavior", "always_invoice"));
+        let b = form(&c[3].2);
+        assert!(has(&b, "items[0][quantity]", "2"));
+        assert!(has(&b, "proration_behavior", "create_prorations"));
+    }
+
+    #[tokio::test]
+    async fn set_cancel_at_period_end_posts_flag() {
+        let _g = EnvLockGuard(env_lock());
+        let (base, cap) = mock(200, r#"{"id":"sub_1"}"#).await;
+        setup(&base);
+        set_cancel_at_period_end("sub_1", true).await.unwrap();
+        teardown();
+        let c = cap.lock().unwrap();
+        assert_eq!(c[0].0, "/v1/subscriptions/sub_1");
+        assert!(has(&form(&c[0].2), "cancel_at_period_end", "true"));
+    }
+
+    #[tokio::test]
+    async fn http_error_maps_to_502_and_missing_key_to_503() {
+        let _g = EnvLockGuard(env_lock());
+        let (base, _) = mock(402, r#"{"error":{}}"#).await;
+        setup(&base);
+        let e = get_subscription("sub_1").await.unwrap_err();
+        assert!(matches!(e, StripeError::Http(402)));
+        assert_eq!(axum::http::StatusCode::from(e), 502);
+        std::env::remove_var("STRIPE_SECRET_KEY");
+        let e = get_subscription("sub_1").await.unwrap_err();
+        teardown();
+        assert!(matches!(e, StripeError::NotConfigured));
+        assert_eq!(axum::http::StatusCode::from(e), 503);
+    }
+
+    #[test]
+    fn parse_subscription_reads_item_period_end() {
+        let v = serde_json::json!({
+            "id": "sub_1", "customer": "cus_1", "status": "active",
+            "cancel_at_period_end": false, "ended_at": null, "cancel_at": null,
+            "metadata": {"user_id": "7b0e1c1e-0000-4000-8000-000000000001"},
+            "items": {"data": [{"id": "si_1", "quantity": 4, "current_period_end": 1800000000,
+                "price": {"id": "price_1", "product": "prod_1"}}]}
+        });
+        let s = parse_subscription(&v).unwrap();
+        assert_eq!(s.provider, "stripe");
+        assert_eq!(s.subscription_id, "sub_1");
+        assert_eq!(s.customer_id.as_deref(), Some("cus_1"));
+        assert_eq!(s.price_id.as_deref(), Some("price_1"));
+        assert_eq!(s.product_id.as_deref(), Some("prod_1"));
+        assert_eq!(s.seat_count, Some(4));
+        assert_eq!(s.status, "active");
+        assert!(!s.cancelled);
+        assert_eq!(s.renews_at.unwrap().timestamp(), 1800000000);
+        assert!(s.ends_at.is_none());
+        assert!(subscription_user_id(&v).is_some());
+
+        let mut c = v.clone();
+        c["cancel_at_period_end"] = true.into();
+        c["cancel_at"] = 1800000000.into();
+        let s = parse_subscription(&c).unwrap();
+        assert!(s.cancelled);
+        assert!(s.renews_at.is_none());
+        assert_eq!(s.ends_at.unwrap().timestamp(), 1800000000);
+
+        let mut t = v.clone();
+        t["items"]["data"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("current_period_end");
+        t["current_period_end"] = 1700000000.into();
+        assert_eq!(
+            parse_subscription(&t)
+                .unwrap()
+                .renews_at
+                .unwrap()
+                .timestamp(),
+            1700000000
+        );
+    }
+
+    #[test]
+    fn verify_signature_accepts_valid_rejects_tampered_and_stale() {
+        let body = br#"{"a":1}"#;
+        let sign = |t: i64, secret: &str| {
+            let mut m = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+            m.update(format!("{t}.").as_bytes());
+            m.update(body);
+            hex::encode(m.finalize().into_bytes())
+        };
+        let t = 1_000_000;
+        let hdr = format!("t={t},v1=deadbeef,v1={}", sign(t, "whsec_x"));
+        assert!(verify_signature(body, &hdr, "whsec_x", t));
+        assert!(verify_signature(body, &hdr, "whsec_x", t + 300));
+        assert!(!verify_signature(body, &hdr, "whsec_x", t + 301));
+        assert!(!verify_signature(body, &hdr, "whsec_y", t));
+        assert!(!verify_signature(b"{\"a\":2}", &hdr, "whsec_x", t));
+        assert!(!verify_signature(body, "garbage", "whsec_x", t));
+    }
+}

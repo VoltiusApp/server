@@ -1,4 +1,5 @@
 pub mod config;
+pub mod stripe;
 
 #[allow(unused_imports)]
 pub use config::{
