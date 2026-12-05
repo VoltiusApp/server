@@ -49,11 +49,12 @@ pub fn normalise_stripe_status(s: &str) -> &'static str {
     }
 }
 
-fn stored_status(st: &SubscriptionState, link: LinkMode) -> &str {
+fn stored_status(st: &SubscriptionState) -> &str {
     let live = matches!(st.status.as_str(), "active" | "trialing");
     if st.cancelled && live {
         "cancelled"
-    } else if link == LinkMode::MigrationRelink && st.status == "trialing" {
+    } else if st.provider == "stripe" && st.status == "trialing" {
+        // Checkout never sets a Stripe trial: only migrated subscriptions trial.
         "active"
     } else {
         &st.status
@@ -92,7 +93,7 @@ pub async fn persist_for_user<'e>(
     .bind(st.provider)
     .bind(&st.customer_id)
     .bind(&st.subscription_id)
-    .bind(stored_status(st, link))
+    .bind(stored_status(st))
     .bind(&st.price_id)
     .bind(st.cancelled)
     .bind(st.renews_at)
@@ -196,6 +197,33 @@ mod tests {
             ("paused", "past_due"),
         ] {
             assert_eq!(normalise_stripe_status(i), o, "{i}");
+        }
+    }
+
+    #[test]
+    fn stripe_trialing_is_stored_active_in_every_link_mode() {
+        let mut st = state("sub_t", None, "trialing");
+        assert_eq!(stored_status(&st), "active");
+        st.cancelled = true;
+        assert_eq!(stored_status(&st), "cancelled");
+    }
+
+    #[tokio::test]
+    async fn stripe_trialing_persists_active_for_first_link_and_current_only() {
+        let pool = crate::test_pool_or_skip!();
+        let _g = EnvLockGuard(env_lock());
+        let uid = seed_user(&pool).await;
+        let sub = format!("sub_tr_{}", uid.simple());
+        for link in [LinkMode::FirstLink, LinkMode::CurrentOnly] {
+            let out = persist_for_user(&pool, uid, &state(&sub, None, "trialing"), link)
+                .await
+                .unwrap();
+            assert_eq!(out, PersistOutcome::Updated(uid), "{link:?}");
+            assert_eq!(
+                row(&pool, uid).await.3.as_deref(),
+                Some("active"),
+                "{link:?}"
+            );
         }
     }
 

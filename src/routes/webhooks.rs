@@ -108,7 +108,7 @@ pub async fn stripe_webhook(
         },
         "charge.refunded" => {
             if fully_refunded(obj) {
-                revoke(&pool, obj, "refunded").await
+                revoke(&pool, obj, kind, "refunded").await
             } else {
                 info!(charge = ?obj["id"].as_str(), "Stripe webhook: partial refund, access kept");
                 Ok(None)
@@ -116,7 +116,7 @@ pub async fn stripe_webhook(
         }
         "charge.dispute.closed" => {
             if obj["status"].as_str() == Some("lost") {
-                revoke(&pool, obj, "dispute_lost").await
+                revoke(&pool, obj, kind, "dispute_lost").await
             } else {
                 info!(dispute = ?obj["id"].as_str(), status = ?obj["status"].as_str(), "Stripe webhook: dispute not lost, access kept");
                 Ok(None)
@@ -161,9 +161,15 @@ async fn end(pool: &PgPool, sub: &str, reason: &str) -> Result<Option<Uuid>, Fai
     Ok(uid)
 }
 
-async fn revoke(pool: &PgPool, obj: &Value, reason: &str) -> Result<Option<Uuid>, Failure> {
+async fn revoke(
+    pool: &PgPool,
+    obj: &Value,
+    event: &str,
+    reason: &str,
+) -> Result<Option<Uuid>, Failure> {
     let Some(sub) = stripe::subscription_for_payment(obj).await? else {
-        info!(object = ?obj["id"].as_str(), reason, "Stripe webhook: payment has no subscription, nothing to revoke");
+        let charge = obj["charge"].as_str().or(obj["id"].as_str());
+        error!(event, charge = ?charge, reason, "Stripe webhook: cannot resolve the subscription to revoke, nothing changed");
         return Ok(None);
     };
     match stripe::cancel_now(&sub).await {
@@ -282,7 +288,7 @@ async fn sync_subscription(
         info!(
             user_id = %r.user_id,
             subscription_id = %st.subscription_id,
-            "Stripe webhook: not the user's current subscription, ignored"
+            "Stripe webhook: subscription not applied (not current or admin_override)"
         );
         return Ok(None);
     };
@@ -611,6 +617,65 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(audits, 1);
+
+        let status = send(
+            &pool,
+            "customer.subscription.updated",
+            json!({"id": sub, "object": "subscription"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(row(&pool, uid).await, paid(&sub));
+    }
+
+    #[tokio::test]
+    async fn stripe_row_with_matching_email_is_not_relinked() {
+        let pool = crate::test_pool_or_skip!();
+        let uid = seed_user(&pool).await;
+        let email = format!("Stripe-{}@Example.com", uid.simple());
+        let current = format!("sub_cur_{}", uid.simple());
+        sqlx::query(
+            "UPDATE users SET email = $2, subscription_tier = 'pro', billing_provider = 'stripe',
+                billing_subscription_id = $3, billing_customer_id = $4, billing_subscription_status = 'active'
+             WHERE id = $1",
+        )
+        .bind(uid)
+        .bind(&email)
+        .bind(&current)
+        .bind(format!("cus_cur_{}", uid.simple()))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let sub = format!("sub_other_{}", uid.simple());
+        let cus = format!("cus_other_{}", uid.simple());
+        let (base, _cap) = mock_routes(vec![
+            (
+                format!("/v1/subscriptions/{sub}"),
+                sub_json(&sub, None, "active", "price_wh_pro", "prod_any", &cus),
+            ),
+            (
+                format!("/v1/customers/{cus}"),
+                json!({"id": cus, "email": email.to_lowercase()}).to_string(),
+            ),
+        ])
+        .await;
+        let _env = Env::new(&base);
+        let status = send(
+            &pool,
+            "customer.subscription.created",
+            json!({"id": sub, "object": "subscription"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(row(&pool, uid).await, paid(&current));
+        let audits: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM admin_audit_log WHERE target_id = $1 AND action = 'billing_relinked'",
+        )
+        .bind(uid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(audits, 0);
     }
 
     #[tokio::test]
