@@ -244,7 +244,7 @@ async fn cancel_renewal(subscription_id: String) -> Result<(), StatusCode> {
     }
     match tokio::time::timeout(
         LS_CANCEL_TIMEOUT,
-        crate::routes::billing::cancel_ls_subscription(&subscription_id),
+        crate::routes::billing::stop_renewal(&subscription_id),
     )
     .await
     {

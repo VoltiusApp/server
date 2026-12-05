@@ -10,8 +10,12 @@ use tracing::error;
 use uuid::Uuid;
 
 use crate::auth::AuthUser;
-use crate::lemonsqueezy::{normalize_ls_status, parse_ls_datetime, tier_from_variant_id};
-use crate::routes::email_not_verified_response;
+use crate::billing::{
+    persist_for_user, price_id_for,
+    stripe::{self, CheckoutParams},
+    LinkMode, Plan,
+};
+use crate::routes::{coded_error, email_not_verified_response};
 use crate::self_host;
 
 #[derive(Serialize)]
@@ -31,7 +35,10 @@ pub struct SubscriptionInfoResponse {
     pub effective_seats: Option<i64>,
     pub used_seats: Option<i64>,
     pub trial_ends_at: Option<i64>,
+    /// Legacy name kept for installed app versions; same meaning as `has_paid_subscription`.
     pub has_ls_subscription: bool,
+    pub has_paid_subscription: bool,
+    pub billing_provider: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -52,7 +59,7 @@ pub struct CheckoutRequest {
     pub seats: Option<u32>,
     pub interval: Option<String>, // "monthly" | "yearly", defaults to "monthly"
     // The portal sends `billing_period: "annual"`; only `interval` was ever read,
-    // so every annual checkout silently resolved the monthly variant.
+    // so every annual checkout silently resolved the monthly price.
     #[serde(default)]
     pub billing_period: Option<String>,
 }
@@ -71,21 +78,15 @@ impl CheckoutRequest {
 /// Plans billed per seat, and the seat floor they share.
 const PER_SEAT_PLANS: [&str; 2] = ["teams", "business"];
 const MIN_SEATS: u32 = 3;
-
-/// Variant id for a plan/interval pair, or `None` when the plan is unknown or
-/// its variant is unconfigured.
-fn variant_id_for(plan: &str, yearly: bool) -> Option<String> {
-    let key = match (plan, yearly) {
-        ("pro", false) => "LS_VARIANT_PRO_MONTHLY",
-        ("pro", true) => "LS_VARIANT_PRO_YEARLY",
-        ("teams", false) => "LS_VARIANT_TEAMS_MONTHLY",
-        ("teams", true) => "LS_VARIANT_TEAMS_YEARLY",
-        ("business", false) => "LS_VARIANT_BUSINESS_MONTHLY",
-        ("business", true) => "LS_VARIANT_BUSINESS_YEARLY",
-        _ => return None,
-    };
-    std::env::var(key).ok().filter(|v| !v.is_empty())
-}
+const DEFAULT_RETURN_URL: &str = "https://app.voltius.app/account";
+const LIVE_STATUSES: [&str; 6] = [
+    "active",
+    "trialing",
+    "past_due",
+    "unpaid",
+    "incomplete",
+    "cancelled",
+];
 
 #[derive(Serialize)]
 pub struct CheckoutResponse {
@@ -96,171 +97,111 @@ fn status_response(status: StatusCode) -> Response {
     status.into_response()
 }
 
-#[derive(Debug, Clone)]
-struct LemonSubscriptionState {
-    subscription_id: String,
+fn migration_pending_response() -> Response {
+    coded_error(StatusCode::CONFLICT, "BILLING_MIGRATION_PENDING")
+}
+
+fn return_url() -> String {
+    std::env::var("BILLING_RETURN_URL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| DEFAULT_RETURN_URL.to_string())
+}
+
+struct BillingRow {
+    provider: Option<String>,
     customer_id: Option<String>,
-    variant_id: Option<String>,
-    tier: Option<&'static str>,
+    subscription_id: Option<String>,
     status: Option<String>,
-    cancelled: bool,
-    renews_at: Option<chrono::DateTime<chrono::Utc>>,
-    ends_at: Option<chrono::DateTime<chrono::Utc>>,
-    seat_count: Option<i32>,
 }
 
-fn parse_ls_subscription(body: &serde_json::Value) -> Option<LemonSubscriptionState> {
-    let data = &body["data"];
-    let attrs = &data["attributes"];
-    let subscription_id = data["id"].as_str()?.to_string();
-    let variant_id = attrs["variant_id"].as_i64().map(|v| v.to_string());
-    let customer_id = data["relationships"]["customer"]["data"]["id"]
-        .as_str()
-        .map(ToOwned::to_owned)
-        .or_else(|| attrs["customer_id"].as_i64().map(|v| v.to_string()));
-    let tier = variant_id.as_deref().and_then(tier_from_variant_id);
-    let seat_count = attrs["first_subscription_item"]["quantity"]
-        .as_i64()
-        .and_then(|q| i32::try_from(q).ok());
-
-    Some(LemonSubscriptionState {
-        subscription_id,
-        customer_id,
-        variant_id,
-        tier,
-        status: attrs["status"].as_str().map(normalize_ls_status),
-        cancelled: attrs["cancelled"].as_bool().unwrap_or(false),
-        renews_at: parse_ls_datetime(attrs["renews_at"].as_str()),
-        ends_at: parse_ls_datetime(attrs["ends_at"].as_str()),
-        seat_count,
-    })
-}
-
-fn subscription_tier_for_persistence(
-    state: &LemonSubscriptionState,
-) -> Result<&'static str, StatusCode> {
-    state.tier.ok_or_else(|| {
-        error!(
-            subscription_id = %state.subscription_id,
-            variant_id = ?state.variant_id,
-            "LS subscription state has unknown variant tier"
-        );
-        StatusCode::BAD_GATEWAY
-    })
-}
-
-async fn persist_subscription_state(
-    pool: &PgPool,
-    user_id: Uuid,
-    state: &LemonSubscriptionState,
-) -> Result<(), StatusCode> {
-    let tier = subscription_tier_for_persistence(state)?;
-    sqlx::query(
-        "UPDATE users SET
-            subscription_tier = $1,
-            billing_customer_id = COALESCE($2, billing_customer_id),
-            billing_subscription_id = $3,
-            billing_subscription_status = $4,
-            billing_price_id = $5,
-            subscription_cancelled = $6,
-            subscription_renews_at = $7,
-            subscription_ends_at = $8,
-            seat_count = COALESCE($9, seat_count),
-            trial_used = TRUE,
-            trial_ends_at = NULL
-         WHERE id = $10 AND admin_override = FALSE",
-    )
-    .bind(tier)
-    .bind(&state.customer_id)
-    .bind(&state.subscription_id)
-    .bind(&state.status)
-    .bind(&state.variant_id)
-    .bind(state.cancelled)
-    .bind(state.renews_at)
-    .bind(state.ends_at)
-    .bind(state.seat_count)
-    .bind(user_id)
-    .execute(pool)
-    .await
-    .map_err(|e| {
-        error!(error = %e, user_id = %user_id, "Failed to persist subscription state");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
-    Ok(())
-}
-
-async fn mutate_ls_subscription(
-    subscription_id: &str,
-    method: reqwest::Method,
-) -> Result<LemonSubscriptionState, StatusCode> {
-    let api_key = std::env::var("LEMONSQUEEZY_API_KEY").unwrap_or_default();
-    if api_key.is_empty() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
+impl BillingRow {
+    fn is_lemonsqueezy(&self) -> bool {
+        self.provider.as_deref() == Some("lemonsqueezy")
     }
 
-    let client = reqwest::Client::new();
-    let mut req = client
-        .request(
-            method.clone(),
-            format!("https://api.lemonsqueezy.com/v1/subscriptions/{subscription_id}"),
-        )
-        .bearer_auth(&api_key)
-        .header("Accept", "application/vnd.api+json")
-        .header("Content-Type", "application/vnd.api+json");
-
-    if method == reqwest::Method::PATCH {
-        req = req.json(&serde_json::json!({
-            "data": {
-                "type": "subscriptions",
-                "id": subscription_id,
-                "attributes": { "cancelled": false }
-            }
-        }));
+    fn has_live_subscription(&self) -> bool {
+        self.subscription_id.is_some()
+            && self
+                .status
+                .as_deref()
+                .is_some_and(|s| LIVE_STATUSES.contains(&s))
     }
-
-    let res = req.send().await.map_err(|e| {
-        error!(error = %e, "LS subscription mutation request failed");
-        StatusCode::BAD_GATEWAY
-    })?;
-
-    if !res.status().is_success() {
-        error!(status = %res.status(), "LS subscription mutation failed");
-        return Err(StatusCode::BAD_GATEWAY);
-    }
-
-    let body: serde_json::Value = res.json().await.map_err(|e| {
-        error!(error = %e, "LS subscription mutation response parse failed");
-        StatusCode::BAD_GATEWAY
-    })?;
-
-    parse_ls_subscription(&body).ok_or_else(|| {
-        error!("LS subscription mutation response missing subscription data");
-        StatusCode::BAD_GATEWAY
-    })
 }
 
-/// Stop a subscription from renewing (Lemon Squeezy "cancel": it runs to the
-/// end of the paid period, then expires). Account deletion calls this so a
-/// deleted account is never billed again.
-pub(crate) async fn cancel_ls_subscription(subscription_id: &str) -> Result<(), StatusCode> {
-    mutate_ls_subscription(subscription_id, reqwest::Method::DELETE)
-        .await
-        .map(|_| ())
-}
-
-async fn fetch_current_subscription_id(pool: &PgPool, user_id: Uuid) -> Result<String, StatusCode> {
-    let row = sqlx::query_as::<_, (Option<String>,)>(
-        "SELECT billing_subscription_id FROM users WHERE id = $1",
+async fn fetch_billing_row(pool: &PgPool, user_id: Uuid) -> Result<BillingRow, StatusCode> {
+    let row = sqlx::query_as::<
+        _,
+        (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ),
+    >(
+        "SELECT billing_provider, billing_customer_id, billing_subscription_id,
+                billing_subscription_status
+         FROM users WHERE id = $1",
     )
     .bind(user_id)
     .fetch_one(pool)
     .await
     .map_err(|e| {
-        error!(error = %e, user_id = %user_id, "Failed to fetch subscription id");
+        error!(error = %e, user_id = %user_id, "Failed to fetch billing row");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
+    Ok(BillingRow {
+        provider: row.0,
+        customer_id: row.1,
+        subscription_id: row.2,
+        status: row.3,
+    })
+}
 
-    row.0.ok_or(StatusCode::NOT_FOUND)
+/// The caller's Stripe subscription id, read from the database only. Rows still
+/// on Lemon Squeezy answer `BILLING_MIGRATION_PENDING` before any Stripe call.
+#[allow(clippy::result_large_err)]
+async fn stripe_subscription_id(pool: &PgPool, user_id: Uuid) -> Result<String, Response> {
+    let row = fetch_billing_row(pool, user_id)
+        .await
+        .map_err(status_response)?;
+    if row.is_lemonsqueezy() {
+        return Err(migration_pending_response());
+    }
+    row.subscription_id
+        .ok_or_else(|| status_response(StatusCode::NOT_FOUND))
+}
+
+/// Stop a subscription from renewing: it runs to the end of the paid period.
+/// Account deletion calls this so a deleted account is never billed again.
+pub(crate) async fn stop_renewal(subscription_id: &str) -> Result<(), StatusCode> {
+    stripe::set_cancel_at_period_end(subscription_id, true)
+        .await
+        .map(|_| ())
+        .map_err(StatusCode::from)
+}
+
+async fn set_renewal(
+    pool: &PgPool,
+    user_id: Uuid,
+    subscription_id: &str,
+    cancel: bool,
+) -> Result<(), StatusCode> {
+    let body = stripe::set_cancel_at_period_end(subscription_id, cancel)
+        .await
+        .map_err(StatusCode::from)?;
+    let state = stripe::parse_subscription(&body).ok_or_else(|| {
+        error!(subscription_id, "Stripe response missing subscription data");
+        StatusCode::BAD_GATEWAY
+    })?;
+    persist_for_user(pool, user_id, &state, LinkMode::CurrentOnly)
+        .await
+        .map_err(|e| {
+            error!(error = %e, user_id = %user_id, "Failed to persist subscription state");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    Ok(())
 }
 
 async fn require_per_seat_plan(pool: &PgPool, user_id: Uuid) -> Result<(), StatusCode> {
@@ -290,237 +231,154 @@ pub async fn create_checkout(
     if !email_verified {
         return Err(email_not_verified_response());
     }
-
-    let store_id = std::env::var("LEMONSQUEEZY_STORE_ID").unwrap_or_default();
-    let api_key = std::env::var("LEMONSQUEEZY_API_KEY").unwrap_or_default();
-    let yearly = body.wants_yearly();
-    if !matches!(body.plan.as_str(), "pro" | "teams" | "business") {
-        return Err(status_response(StatusCode::BAD_REQUEST));
+    let row = fetch_billing_row(&pool, auth.0)
+        .await
+        .map_err(status_response)?;
+    if row.has_live_subscription() {
+        return Err(coded_error(StatusCode::CONFLICT, "ALREADY_SUBSCRIBED"));
     }
-    let variant_id = variant_id_for(&body.plan, yearly).unwrap_or_default();
 
-    if store_id.is_empty() || api_key.is_empty() || variant_id.is_empty() {
-        return Err(status_response(StatusCode::SERVICE_UNAVAILABLE));
-    }
+    let plan = Plan::parse(&body.plan).ok_or_else(|| status_response(StatusCode::BAD_REQUEST))?;
 
     // Per-seat plans bill on quantity and share a 3-seat floor, so Business can
-    // never undercut Teams. Pro is single-seat and sends no quantity at all.
-    let seats = if PER_SEAT_PLANS.contains(&body.plan.as_str()) {
+    // never undercut Teams. Pro is single-seat.
+    let quantity = if plan.per_seat() {
         let s = body.seats.unwrap_or(MIN_SEATS);
         if s < MIN_SEATS {
             return Err(status_response(StatusCode::UNPROCESSABLE_ENTITY));
         }
-        Some(s)
+        s
     } else {
-        None
+        1
     };
 
-    let test_mode = std::env::var("LS_TEST_MODE").as_deref() == Ok("true");
+    let price_id = price_id_for(plan, body.wants_yearly())
+        .ok_or_else(|| status_response(StatusCode::SERVICE_UNAVAILABLE))?;
+    let url = return_url();
+    let customer_id = row
+        .customer_id
+        .as_deref()
+        .filter(|_| row.provider.as_deref() == Some("stripe"));
 
-    let variant_id_num: u64 = variant_id.parse().map_err(|_| {
-        error!("LS variant ID is not a valid number: {variant_id}");
-        status_response(StatusCode::INTERNAL_SERVER_ERROR)
-    })?;
-
-    let mut checkout_data = serde_json::json!({
-        "email": email,
-        "custom": { "user_id": auth.0 }
-    });
-
-    if let Some(s) = seats {
-        checkout_data["variant_quantities"] = serde_json::json!([{
-            "variant_id": variant_id_num,
-            "quantity": s
-        }]);
-    }
-
-    let payload = serde_json::json!({
-        "data": {
-            "type": "checkouts",
-            "attributes": {
-                "checkout_data": checkout_data,
-                "test_mode": test_mode,
-            },
-            "relationships": {
-                "store": { "data": { "type": "stores", "id": store_id } },
-                "variant": { "data": { "type": "variants", "id": variant_id } }
-            }
-        }
-    });
-
-    let client = reqwest::Client::new();
-    let ls_res = client
-        .post("https://api.lemonsqueezy.com/v1/checkouts")
-        .bearer_auth(&api_key)
-        .header("Accept", "application/vnd.api+json")
-        .header("Content-Type", "application/vnd.api+json")
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|e| {
-            error!(error = %e, "LS checkout creation request failed");
-            status_response(StatusCode::BAD_GATEWAY)
-        })?;
-
-    if !ls_res.status().is_success() {
-        error!(status = %ls_res.status(), "LS checkout creation failed");
-        return Err(status_response(StatusCode::BAD_GATEWAY));
-    }
-
-    let ls_body: serde_json::Value = ls_res.json().await.map_err(|e| {
-        error!(error = %e, "LS checkout response parse failed");
-        status_response(StatusCode::BAD_GATEWAY)
-    })?;
-
-    let checkout_url = ls_body["data"]["attributes"]["url"]
-        .as_str()
-        .ok_or_else(|| {
-            error!("LS checkout response missing url");
-            status_response(StatusCode::BAD_GATEWAY)
-        })?
-        .to_string();
+    let checkout_url = stripe::create_checkout_session(CheckoutParams {
+        price_id: &price_id,
+        quantity,
+        user_id: auth.0,
+        email: &email,
+        customer_id,
+        success_url: &url,
+        cancel_url: &url,
+    })
+    .await
+    .map_err(|e| status_response(e.into()))?;
 
     Ok(Json(CheckoutResponse { checkout_url }))
 }
 
+#[allow(clippy::result_large_err)]
 pub async fn get_portal(
     State(pool): State<PgPool>,
     axum::Extension(auth): axum::Extension<AuthUser>,
-) -> Result<Json<PortalResponse>, StatusCode> {
+) -> Result<Json<PortalResponse>, Response> {
     if self_host::is_self_hosted() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
+        return Err(status_response(StatusCode::SERVICE_UNAVAILABLE));
     }
-    let subscription_id = fetch_current_subscription_id(&pool, auth.0).await?;
-    let api_key = std::env::var("LEMONSQUEEZY_API_KEY").unwrap_or_default();
-    if api_key.is_empty() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
-
-    let client = reqwest::Client::new();
-    let ls_res = client
-        .get(format!(
-            "https://api.lemonsqueezy.com/v1/subscriptions/{subscription_id}"
-        ))
-        .bearer_auth(&api_key)
-        .header("Accept", "application/vnd.api+json")
-        .send()
+    let row = fetch_billing_row(&pool, auth.0)
         .await
-        .map_err(|e| {
-            error!(error = %e, "LS subscription fetch request failed");
-            StatusCode::BAD_GATEWAY
-        })?;
-
-    if !ls_res.status().is_success() {
-        error!(status = %ls_res.status(), "LS subscription fetch failed");
-        return Err(StatusCode::BAD_GATEWAY);
+        .map_err(status_response)?;
+    if row.is_lemonsqueezy() {
+        return Err(migration_pending_response());
     }
-
-    let ls_body: serde_json::Value = ls_res.json().await.map_err(|e| {
-        error!(error = %e, "LS subscription response parse failed");
-        StatusCode::BAD_GATEWAY
-    })?;
-
-    let portal_url = ls_body["data"]["attributes"]["urls"]["customer_portal"]
-        .as_str()
-        .ok_or_else(|| {
-            error!("LS subscription response missing customer_portal URL");
-            StatusCode::BAD_GATEWAY
-        })?
-        .to_string();
-
+    let customer_id = row
+        .customer_id
+        .ok_or_else(|| status_response(StatusCode::NOT_FOUND))?;
+    let portal_url = stripe::create_portal_session(&customer_id, &return_url())
+        .await
+        .map_err(|e| status_response(e.into()))?;
     Ok(Json(PortalResponse { portal_url }))
 }
 
+#[allow(clippy::result_large_err)]
 pub async fn update_seats(
     State(pool): State<PgPool>,
     axum::Extension(auth): axum::Extension<AuthUser>,
     Json(body): Json<UpdateSeatsRequest>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, Response> {
     if self_host::is_self_hosted() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
+        return Err(status_response(StatusCode::SERVICE_UNAVAILABLE));
     }
-    if body.seats < 3 {
-        return Err(StatusCode::UNPROCESSABLE_ENTITY);
-    }
-
-    require_per_seat_plan(&pool, auth.0).await?;
-    let subscription_id = fetch_current_subscription_id(&pool, auth.0).await?;
-    let api_key = std::env::var("LEMONSQUEEZY_API_KEY").unwrap_or_default();
-    if api_key.is_empty() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
-
-    let mut attributes = serde_json::json!({ "quantity": body.seats });
-    if body.invoice_immediately == Some(true) {
-        attributes["invoice_immediately"] = serde_json::json!(true);
-    }
-
-    let client = reqwest::Client::new();
-    let res = client
-        .patch(format!(
-            "https://api.lemonsqueezy.com/v1/subscriptions/{subscription_id}"
-        ))
-        .bearer_auth(&api_key)
-        .header("Accept", "application/vnd.api+json")
-        .header("Content-Type", "application/vnd.api+json")
-        .json(&serde_json::json!({
-            "data": {
-                "type": "subscriptions",
-                "id": subscription_id,
-                "attributes": attributes,
-            }
-        }))
-        .send()
+    let row = fetch_billing_row(&pool, auth.0)
         .await
-        .map_err(|e| {
-            error!(error = %e, "LS seats update request failed");
-            StatusCode::BAD_GATEWAY
-        })?;
-
-    if !res.status().is_success() {
-        error!(status = %res.status(), "LS seats update failed");
-        return Err(StatusCode::BAD_GATEWAY);
+        .map_err(status_response)?;
+    if row.is_lemonsqueezy() {
+        return Err(migration_pending_response());
     }
+    if body.seats < MIN_SEATS {
+        return Err(status_response(StatusCode::UNPROCESSABLE_ENTITY));
+    }
+
+    require_per_seat_plan(&pool, auth.0)
+        .await
+        .map_err(status_response)?;
+    let subscription_id = row
+        .subscription_id
+        .ok_or_else(|| status_response(StatusCode::NOT_FOUND))?;
+
+    stripe::update_quantity(
+        &subscription_id,
+        body.seats,
+        body.invoice_immediately == Some(true),
+    )
+    .await
+    .map_err(|e| status_response(e.into()))?;
 
     // Optimistically update seat_count so the subsequent add_member call doesn't
-    // race the LS webhook (which updates it asynchronously).
-    sqlx::query("UPDATE users SET seat_count = $1 WHERE id = $2")
+    // race the Stripe webhook, which updates it asynchronously.
+    sqlx::query("UPDATE users SET seat_count = $1 WHERE id = $2 AND admin_override = FALSE")
         .bind(body.seats as i32)
         .bind(auth.0)
         .execute(&pool)
         .await
         .map_err(|e| {
             error!(error = %e, "Failed to optimistically update seat_count");
-            StatusCode::INTERNAL_SERVER_ERROR
+            status_response(StatusCode::INTERNAL_SERVER_ERROR)
         })?;
 
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[allow(clippy::result_large_err)]
 pub async fn cancel_subscription(
     State(pool): State<PgPool>,
     axum::Extension(auth): axum::Extension<AuthUser>,
-) -> Result<Json<SubscriptionInfoResponse>, StatusCode> {
-    if self_host::is_self_hosted() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
-    let subscription_id = fetch_current_subscription_id(&pool, auth.0).await?;
-    let state = mutate_ls_subscription(&subscription_id, reqwest::Method::DELETE).await?;
-    persist_subscription_state(&pool, auth.0, &state).await?;
-    get_subscription(State(pool), axum::Extension(auth)).await
+) -> Result<Json<SubscriptionInfoResponse>, Response> {
+    change_renewal(pool, auth, true).await
 }
 
+#[allow(clippy::result_large_err)]
 pub async fn resume_subscription(
     State(pool): State<PgPool>,
     axum::Extension(auth): axum::Extension<AuthUser>,
-) -> Result<Json<SubscriptionInfoResponse>, StatusCode> {
+) -> Result<Json<SubscriptionInfoResponse>, Response> {
+    change_renewal(pool, auth, false).await
+}
+
+#[allow(clippy::result_large_err)]
+async fn change_renewal(
+    pool: PgPool,
+    auth: AuthUser,
+    cancel: bool,
+) -> Result<Json<SubscriptionInfoResponse>, Response> {
     if self_host::is_self_hosted() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
+        return Err(status_response(StatusCode::SERVICE_UNAVAILABLE));
     }
-    let subscription_id = fetch_current_subscription_id(&pool, auth.0).await?;
-    let state = mutate_ls_subscription(&subscription_id, reqwest::Method::PATCH).await?;
-    persist_subscription_state(&pool, auth.0, &state).await?;
-    get_subscription(State(pool), axum::Extension(auth)).await
+    let subscription_id = stripe_subscription_id(&pool, auth.0).await?;
+    set_renewal(&pool, auth.0, &subscription_id, cancel)
+        .await
+        .map_err(status_response)?;
+    get_subscription(State(pool), axum::Extension(auth))
+        .await
+        .map_err(status_response)
 }
 
 pub async fn get_subscription(
@@ -538,11 +396,12 @@ pub async fn get_subscription(
             bool,
             Option<chrono::DateTime<chrono::Utc>>,
             Option<chrono::DateTime<chrono::Utc>>,
+            Option<String>,
         ),
     >(
         "SELECT subscription_tier, trial_ends_at, seat_count, billing_subscription_id,
                 billing_subscription_status, subscription_cancelled, subscription_renews_at,
-                subscription_ends_at
+                subscription_ends_at, billing_provider
          FROM users WHERE id = $1",
     )
     .bind(auth.0)
@@ -579,6 +438,8 @@ pub async fn get_subscription(
         used_seats,
         trial_ends_at: row.1.map(|t| t.timestamp()),
         has_ls_subscription: row.3.is_some(),
+        has_paid_subscription: row.3.is_some(),
+        billing_provider: row.8,
     }))
 }
 
@@ -595,12 +456,13 @@ async fn fetch_checkout_user(pool: &PgPool, user_id: Uuid) -> Result<(String, bo
 
 #[cfg(test)]
 mod tests {
-    use axum::{body::to_bytes, response::IntoResponse};
+    use axum::{body::to_bytes, Extension};
 
     use super::*;
+    use crate::billing::stripe::tests::{form, has, mock};
+    use crate::test_pool_or_skip;
+    use crate::test_support::{seed_user, BillingMode};
 
-    /// Set the variant env vars and return the held env lock; keep the guard
-    /// alive (`let _env = set_variant_env();`) so the test runs serially.
     fn req(plan: &str, interval: Option<&str>, billing_period: Option<&str>) -> CheckoutRequest {
         CheckoutRequest {
             plan: plan.to_string(),
@@ -611,14 +473,14 @@ mod tests {
     }
 
     #[test]
-    fn interval_yearly_selects_the_yearly_variant() {
+    fn interval_yearly_selects_the_yearly_price() {
         assert!(req("teams", Some("yearly"), None).wants_yearly());
     }
 
     #[test]
     fn portals_billing_period_annual_is_honoured() {
         // The portal sends billing_period: "annual"; before this it was dropped
-        // and every annual checkout resolved the monthly variant.
+        // and every annual checkout resolved the monthly price.
         assert!(req("teams", None, Some("annual")).wants_yearly());
     }
 
@@ -635,29 +497,6 @@ mod tests {
     }
 
     #[test]
-    fn variant_lookup_covers_every_sellable_plan() {
-        let _env = set_variant_env();
-        assert_eq!(variant_id_for("pro", false).as_deref(), Some("101"));
-        assert_eq!(variant_id_for("pro", true).as_deref(), Some("102"));
-        assert_eq!(variant_id_for("teams", false).as_deref(), Some("201"));
-        assert_eq!(variant_id_for("teams", true).as_deref(), Some("202"));
-        assert_eq!(variant_id_for("nope", false), None);
-    }
-
-    #[test]
-    fn business_resolves_both_intervals_once_configured() {
-        let _env = set_variant_env();
-        assert_eq!(variant_id_for("business", false), None);
-        assert_eq!(variant_id_for("business", true), None);
-        std::env::set_var("LS_VARIANT_BUSINESS_MONTHLY", "301");
-        std::env::set_var("LS_VARIANT_BUSINESS_YEARLY", "302");
-        assert_eq!(variant_id_for("business", false).as_deref(), Some("301"));
-        assert_eq!(variant_id_for("business", true).as_deref(), Some("302"));
-        std::env::remove_var("LS_VARIANT_BUSINESS_MONTHLY");
-        std::env::remove_var("LS_VARIANT_BUSINESS_YEARLY");
-    }
-
-    #[test]
     fn every_per_seat_plan_shares_the_three_seat_floor() {
         // Business must never undercut Teams: both floor at 3 seats, so the
         // cheapest Business plan is always dearer than the cheapest Teams plan.
@@ -665,90 +504,6 @@ mod tests {
         assert!(PER_SEAT_PLANS.contains(&"teams"));
         assert!(PER_SEAT_PLANS.contains(&"business"));
         assert!(!PER_SEAT_PLANS.contains(&"pro"));
-    }
-
-    fn set_variant_env() -> std::sync::MutexGuard<'static, ()> {
-        let guard = crate::test_support::env_lock();
-        std::env::set_var("LS_VARIANT_PRO_MONTHLY", "101");
-        std::env::set_var("LS_VARIANT_PRO_YEARLY", "102");
-        std::env::set_var("LS_VARIANT_TEAMS_MONTHLY", "201");
-        std::env::set_var("LS_VARIANT_TEAMS_YEARLY", "202");
-        guard
-    }
-
-    /// Unset every `LS_VARIANT_*` var and return the held env lock, so the mapping
-    /// is exercised with no variants configured. Keep the guard alive.
-    fn clear_variant_env() -> std::sync::MutexGuard<'static, ()> {
-        let guard = crate::test_support::env_lock();
-        std::env::remove_var("LS_VARIANT_PRO_MONTHLY");
-        std::env::remove_var("LS_VARIANT_PRO_YEARLY");
-        std::env::remove_var("LS_VARIANT_TEAMS_MONTHLY");
-        std::env::remove_var("LS_VARIANT_TEAMS_YEARLY");
-        guard
-    }
-
-    #[test]
-    fn tier_from_variant_id_maps_configured_pro_variants() {
-        let _env = set_variant_env();
-        assert_eq!(tier_from_variant_id("101"), Some("pro"));
-        assert_eq!(tier_from_variant_id("102"), Some("pro"));
-    }
-
-    #[test]
-    fn tier_from_variant_id_maps_configured_teams_variants() {
-        let _env = set_variant_env();
-        assert_eq!(tier_from_variant_id("201"), Some("teams"));
-        assert_eq!(tier_from_variant_id("202"), Some("teams"));
-    }
-
-    #[test]
-    fn tier_from_variant_id_rejects_unknown_variant() {
-        let _env = set_variant_env();
-        assert_eq!(tier_from_variant_id("999"), None);
-    }
-
-    #[test]
-    fn tier_from_variant_id_returns_none_when_env_unconfigured() {
-        // Fail closed: with no LS_VARIANT_* configured, no id — not even the empty
-        // string that an unset var would `Some(variant_id) == None`-compare against —
-        // resolves to a paid tier. Guards the gate that keeps team features locked
-        // until subscriptions are wired up.
-        let _env = clear_variant_env();
-        assert_eq!(tier_from_variant_id("101"), None);
-        assert_eq!(tier_from_variant_id("201"), None);
-        assert_eq!(tier_from_variant_id(""), None);
-    }
-
-    #[test]
-    fn business_tier_is_granted_only_by_its_own_configured_variant() {
-        // Business became self-serve, so variant mapping may now grant it — but only
-        // via LS_VARIANT_BUSINESS_*. No pro/teams/unknown variant may ever reach it,
-        // which is the half of the old invariant still worth locking.
-        let _env = set_variant_env();
-        for id in ["101", "102", "201", "202", "999", ""] {
-            assert_ne!(
-                tier_from_variant_id(id),
-                Some("business"),
-                "variant {id} must not map to business",
-            );
-        }
-        std::env::set_var("LS_VARIANT_BUSINESS_MONTHLY", "301");
-        assert_eq!(tier_from_variant_id("301"), Some("business"));
-        assert_ne!(tier_from_variant_id("999"), Some("business"));
-        std::env::remove_var("LS_VARIANT_BUSINESS_MONTHLY");
-    }
-
-    #[test]
-    fn tier_from_variant_id_prefers_pro_when_variant_is_both_pro_and_teams() {
-        // Pro is checked before teams, so a misconfiguration mapping one id to both a
-        // pro and a teams variant resolves deterministically to pro (never teams).
-        let _guard = crate::test_support::env_lock();
-        std::env::set_var("LS_VARIANT_PRO_MONTHLY", "777");
-        std::env::set_var("LS_VARIANT_PRO_YEARLY", "888");
-        std::env::set_var("LS_VARIANT_TEAMS_MONTHLY", "777");
-        std::env::set_var("LS_VARIANT_TEAMS_YEARLY", "888");
-        assert_eq!(tier_from_variant_id("777"), Some("pro"));
-        assert_eq!(tier_from_variant_id("888"), Some("pro"));
     }
 
     #[tokio::test]
@@ -759,70 +514,6 @@ mod tests {
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json, serde_json::json!({ "error": "EMAIL_NOT_VERIFIED" }));
-    }
-
-    #[test]
-    fn parse_ls_subscription_maps_on_trial_to_trialing() {
-        let body = serde_json::json!({"data": {"id": "sub_1", "attributes": {"status": "on_trial"}}});
-        let state = parse_ls_subscription(&body).unwrap();
-        assert_eq!(state.status.as_deref(), Some("trialing"));
-    }
-
-    #[test]
-    fn parse_ls_subscription_extracts_lifecycle_fields() {
-        let _env = set_variant_env();
-        let body = serde_json::json!({
-            "data": {
-                "id": "sub_123",
-                "attributes": {
-                    "customer_id": 55,
-                    "variant_id": 101,
-                    "status": "cancelled",
-                    "cancelled": true,
-                    "renews_at": "2026-06-01T00:00:00.000000Z",
-                    "ends_at": "2026-06-01T00:00:00.000000Z",
-                    "first_subscription_item": { "quantity": 1 },
-                    "urls": {
-                        "customer_portal": "https://example.test/billing",
-                        "update_payment_method": "https://example.test/payment"
-                    }
-                },
-                "relationships": {
-                    "customer": { "data": { "id": "cus_123" } }
-                }
-            }
-        });
-
-        let parsed = parse_ls_subscription(&body).expect("subscription parses");
-        assert_eq!(parsed.subscription_id, "sub_123");
-        assert_eq!(parsed.customer_id.as_deref(), Some("cus_123"));
-        assert_eq!(parsed.variant_id.as_deref(), Some("101"));
-        assert_eq!(parsed.tier, Some("pro"));
-        assert_eq!(parsed.status.as_deref(), Some("cancelled"));
-        assert!(parsed.cancelled);
-        assert_eq!(parsed.renews_at.unwrap().timestamp(), 1_780_272_000);
-        assert_eq!(parsed.ends_at.unwrap().timestamp(), 1_780_272_000);
-        assert_eq!(parsed.seat_count, Some(1));
-    }
-
-    #[test]
-    fn persistence_rejects_subscription_state_without_known_tier() {
-        let state = LemonSubscriptionState {
-            subscription_id: "sub_123".to_string(),
-            customer_id: None,
-            variant_id: Some("999".to_string()),
-            tier: None,
-            status: Some("active".to_string()),
-            cancelled: false,
-            renews_at: None,
-            ends_at: None,
-            seat_count: Some(1),
-        };
-
-        assert_eq!(
-            subscription_tier_for_persistence(&state),
-            Err(StatusCode::BAD_GATEWAY)
-        );
     }
 
     #[test]
@@ -838,6 +529,8 @@ mod tests {
             used_seats: Some(2),
             trial_ends_at: Some(1_777_680_000),
             has_ls_subscription: true,
+            has_paid_subscription: true,
+            billing_provider: Some("stripe".to_string()),
         };
 
         let serialized = serde_json::to_value(response).expect("response serializes");
@@ -852,6 +545,285 @@ mod tests {
         assert_eq!(serialized["used_seats"], 2);
         assert_eq!(serialized["trial_ends_at"], 1_777_680_000);
         assert_eq!(serialized["has_ls_subscription"], true);
+        assert_eq!(serialized["has_paid_subscription"], true);
+        assert_eq!(serialized["billing_provider"], "stripe");
+    }
+
+    const SUB_JSON: &str = r#"{"id":"sub_1","customer":"cus_1","status":"active",
+        "cancel_at_period_end":CANCEL,"cancel_at":null,
+        "items":{"data":[{"id":"si_1","quantity":5,"current_period_end":1800000000,
+        "price":{"id":"price_x","product":"prod_x"}}]}}"#;
+
+    fn sub_json(cancel: bool) -> &'static str {
+        Box::leak(
+            SUB_JSON
+                .replace("CANCEL", &cancel.to_string())
+                .into_boxed_str(),
+        )
+    }
+
+    async fn error_parts(res: Response) -> (StatusCode, serde_json::Value) {
+        let status = res.status();
+        let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    async fn verified_user(pool: &PgPool) -> Uuid {
+        let user = seed_user(pool).await;
+        sqlx::query("UPDATE users SET email_verified = TRUE WHERE id = $1")
+            .bind(user)
+            .execute(pool)
+            .await
+            .unwrap();
+        user
+    }
+
+    async fn set_billing(pool: &PgPool, user: Uuid, provider: &str, status: &str, tier: &str) {
+        sqlx::query(
+            "UPDATE users SET billing_provider = $2, billing_subscription_id = 'sub_1',
+                billing_customer_id = 'cus_1', billing_subscription_status = $3,
+                subscription_tier = $4 WHERE id = $1",
+        )
+        .bind(user)
+        .bind(provider)
+        .bind(status)
+        .bind(tier)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    fn checkout_body(plan: &str, seats: Option<u32>) -> Json<CheckoutRequest> {
+        Json(CheckoutRequest {
+            plan: plan.to_string(),
+            seats,
+            interval: None,
+            billing_period: None,
+        })
+    }
+
+    fn set_prices() {
+        std::env::set_var("BILLING_PRICE_PRO_MONTHLY", "price_pm");
+        std::env::set_var("BILLING_PRICE_TEAMS_MONTHLY", "price_tm");
+    }
+
+    fn clear_env() {
+        std::env::remove_var("BILLING_PRICE_PRO_MONTHLY");
+        std::env::remove_var("BILLING_PRICE_TEAMS_MONTHLY");
+        std::env::remove_var("STRIPE_API_BASE");
+    }
+
+    #[tokio::test]
+    async fn checkout_refuses_when_live_subscription_exists() {
+        let pool = test_pool_or_skip!();
+        let _billing = BillingMode::hosted();
+        let (base, cap) = mock(200, r#"{"url":"u"}"#).await;
+        std::env::set_var("STRIPE_API_BASE", &base);
+        set_prices();
+        let user = verified_user(&pool).await;
+        set_billing(&pool, user, "stripe", "active", "pro").await;
+
+        let res = create_checkout(
+            State(pool),
+            Extension(AuthUser(user)),
+            checkout_body("pro", None),
+        )
+        .await;
+        clear_env();
+
+        let (status, json) = error_parts(res.err().expect("refused")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(json, serde_json::json!({ "error": "ALREADY_SUBSCRIBED" }));
+        assert!(cap.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn checkout_teams_below_three_seats_is_422() {
+        let pool = test_pool_or_skip!();
+        let _billing = BillingMode::hosted();
+        let (base, cap) = mock(200, r#"{"url":"u"}"#).await;
+        std::env::set_var("STRIPE_API_BASE", &base);
+        set_prices();
+        let user = verified_user(&pool).await;
+
+        let res = create_checkout(
+            State(pool),
+            Extension(AuthUser(user)),
+            checkout_body("teams", Some(2)),
+        )
+        .await;
+        clear_env();
+
+        assert_eq!(
+            res.err().expect("refused").status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert!(cap.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn checkout_pro_sends_quantity_one() {
+        let pool = test_pool_or_skip!();
+        let _billing = BillingMode::hosted();
+        let (base, cap) = mock(200, r#"{"url":"https://checkout.stripe.com/c/1"}"#).await;
+        std::env::set_var("STRIPE_API_BASE", &base);
+        set_prices();
+        let user = verified_user(&pool).await;
+
+        let res = create_checkout(
+            State(pool),
+            Extension(AuthUser(user)),
+            checkout_body("pro", Some(9)),
+        )
+        .await;
+        clear_env();
+
+        let url = res.expect("checkout url").0.checkout_url;
+        assert_eq!(url, "https://checkout.stripe.com/c/1");
+        let c = cap.lock().unwrap();
+        let f = form(&c[0].2);
+        assert!(has(&f, "line_items[0][quantity]", "1"));
+        assert!(has(&f, "line_items[0][price]", "price_pm"));
+        assert!(has(&f, "success_url", DEFAULT_RETURN_URL));
+    }
+
+    #[tokio::test]
+    async fn migration_pending_blocks_mutations() {
+        let pool = test_pool_or_skip!();
+        let _billing = BillingMode::hosted();
+        let (base, cap) = mock(200, sub_json(false)).await;
+        std::env::set_var("STRIPE_API_BASE", &base);
+        let user = verified_user(&pool).await;
+        set_billing(&pool, user, "lemonsqueezy", "active", "teams").await;
+        let auth = || Extension(AuthUser(user));
+
+        let portal = get_portal(State(pool.clone()), auth()).await.err();
+        let seats = update_seats(
+            State(pool.clone()),
+            auth(),
+            Json(UpdateSeatsRequest {
+                seats: 5,
+                invoice_immediately: None,
+            }),
+        )
+        .await
+        .err();
+        let cancel = cancel_subscription(State(pool.clone()), auth()).await.err();
+        let resume = resume_subscription(State(pool.clone()), auth()).await.err();
+        clear_env();
+
+        for res in [portal, seats, cancel, resume] {
+            let (status, json) = error_parts(res.expect("blocked")).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(
+                json,
+                serde_json::json!({ "error": "BILLING_MIGRATION_PENDING" })
+            );
+        }
+        assert!(cap.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn subscription_info_reports_paid_flags() {
+        let pool = test_pool_or_skip!();
+        let user = seed_user(&pool).await;
+        set_billing(&pool, user, "lemonsqueezy", "active", "pro").await;
+        sqlx::query(
+            "UPDATE users SET subscription_renews_at = to_timestamp(1800000000) WHERE id = $1",
+        )
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let info = get_subscription(State(pool), Extension(AuthUser(user)))
+            .await
+            .expect("info")
+            .0;
+
+        assert!(info.has_ls_subscription);
+        assert!(info.has_paid_subscription);
+        assert_eq!(info.billing_provider.as_deref(), Some("lemonsqueezy"));
+        assert_eq!(info.tier, "pro");
+        assert_eq!(info.renews_at, Some(1_800_000_000));
+    }
+
+    #[tokio::test]
+    async fn seats_update_persists_optimistically_and_calls_stripe() {
+        let pool = test_pool_or_skip!();
+        let _billing = BillingMode::hosted();
+        let (base, cap) = mock(200, sub_json(false)).await;
+        std::env::set_var("STRIPE_API_BASE", &base);
+        let user = verified_user(&pool).await;
+        set_billing(&pool, user, "stripe", "active", "teams").await;
+
+        let res = update_seats(
+            State(pool.clone()),
+            Extension(AuthUser(user)),
+            Json(UpdateSeatsRequest {
+                seats: 7,
+                invoice_immediately: Some(true),
+            }),
+        )
+        .await;
+        clear_env();
+
+        assert_eq!(res.ok(), Some(StatusCode::NO_CONTENT));
+        let seats: Option<i32> = sqlx::query_scalar("SELECT seat_count FROM users WHERE id = $1")
+            .bind(user)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(seats, Some(7));
+        let c = cap.lock().unwrap();
+        assert_eq!(c[0].0, "/v1/subscriptions/sub_1");
+        let f = form(&c[1].2);
+        assert!(has(&f, "items[0][quantity]", "7"));
+        assert!(has(&f, "proration_behavior", "always_invoice"));
+    }
+
+    #[tokio::test]
+    async fn cancel_then_resume_round_trip() {
+        let pool = test_pool_or_skip!();
+        let _billing = BillingMode::hosted();
+        let user = verified_user(&pool).await;
+        set_billing(&pool, user, "stripe", "active", "pro").await;
+        let cancelled = |pool: PgPool| async move {
+            sqlx::query_scalar::<_, bool>("SELECT subscription_cancelled FROM users WHERE id = $1")
+                .bind(user)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+
+        let (base, cap) = mock(200, sub_json(true)).await;
+        std::env::set_var("STRIPE_API_BASE", &base);
+        let info = cancel_subscription(State(pool.clone()), Extension(AuthUser(user)))
+            .await
+            .expect("cancel")
+            .0;
+        assert!(info.cancelled);
+        assert!(cancelled(pool.clone()).await);
+        assert!(has(
+            &form(&cap.lock().unwrap()[0].2),
+            "cancel_at_period_end",
+            "true"
+        ));
+
+        let (base, cap) = mock(200, sub_json(false)).await;
+        std::env::set_var("STRIPE_API_BASE", &base);
+        let info = resume_subscription(State(pool.clone()), Extension(AuthUser(user)))
+            .await
+            .expect("resume")
+            .0;
+        clear_env();
+        assert!(!info.cancelled);
+        assert!(!cancelled(pool).await);
+        assert!(has(
+            &form(&cap.lock().unwrap()[0].2),
+            "cancel_at_period_end",
+            "false"
+        ));
     }
 }
 
@@ -862,7 +834,9 @@ mod tests {
 mod seat_reporting_tests {
     use super::*;
     use crate::test_pool_or_skip;
-    use crate::test_support::{seed_team, seed_user, set_user_seats, set_user_tier, set_user_trial};
+    use crate::test_support::{
+        seed_team, seed_user, set_user_seats, set_user_tier, set_user_trial,
+    };
     use axum::Extension;
 
     async fn subscription_for(owner: Uuid, pool: PgPool) -> SubscriptionInfoResponse {
@@ -883,7 +857,11 @@ mod seat_reporting_tests {
         let info = subscription_for(owner, pool.clone()).await;
 
         assert_eq!(info.seats, Some(25), "raw purchased seats stay on the wire");
-        assert_eq!(info.effective_seats, Some(10), "trial clamps the enforced cap");
+        assert_eq!(
+            info.effective_seats,
+            Some(10),
+            "trial clamps the enforced cap"
+        );
     }
 
     #[tokio::test]
@@ -964,7 +942,7 @@ mod seat_reporting_tests {
         )
         .await;
 
-        assert_eq!(res, Err(StatusCode::PAYMENT_REQUIRED));
+        assert_eq!(res.unwrap_err().status(), StatusCode::PAYMENT_REQUIRED);
     }
 
     #[tokio::test]

@@ -239,15 +239,15 @@ pub fn verify_signature(body: &[u8], header: &str, secret: &str, now: i64) -> bo
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::test_support::{env_lock, EnvLockGuard};
     use axum::{extract::State, http::HeaderMap, routing::any, Router};
     use std::sync::{Arc, Mutex};
 
-    type Captured = Arc<Mutex<Vec<(String, HeaderMap, String)>>>;
+    pub(crate) type Captured = Arc<Mutex<Vec<(String, HeaderMap, String)>>>;
 
-    async fn mock(status: u16, reply: &'static str) -> (String, Captured) {
+    pub(crate) async fn mock(status: u16, reply: &'static str) -> (String, Captured) {
         let cap: Captured = Arc::default();
         async fn h(
             State((cap, status, reply)): State<(Captured, u16, &'static str)>,
@@ -282,13 +282,13 @@ mod tests {
         std::env::remove_var("STRIPE_SECRET_KEY");
     }
 
-    fn form(body: &str) -> Vec<(String, String)> {
+    pub(crate) fn form(body: &str) -> Vec<(String, String)> {
         url::form_urlencoded::parse(body.as_bytes())
             .map(|(k, v)| (k.into_owned(), v.into_owned()))
             .collect()
     }
 
-    fn has(f: &[(String, String)], k: &str, v: &str) -> bool {
+    pub(crate) fn has(f: &[(String, String)], k: &str, v: &str) -> bool {
         f.iter().any(|(a, b)| a == k && b == v)
     }
 
