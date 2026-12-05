@@ -105,6 +105,15 @@ pub async fn get_subscription(id: &str) -> Result<Value, StripeError> {
     .await
 }
 
+pub async fn get_subscription_with_invoice(id: &str) -> Result<Value, StripeError> {
+    request(
+        reqwest::Method::GET,
+        &format!("/v1/subscriptions/{id}?expand%5B%5D=latest_invoice"),
+        None,
+    )
+    .await
+}
+
 fn ts(v: &Value) -> Option<DateTime<Utc>> {
     DateTime::from_timestamp(v.as_i64()?, 0)
 }
@@ -550,6 +559,26 @@ pub(crate) mod tests {
         );
         assert_eq!(c[0].1["stripe-version"], API_VERSION);
         assert_eq!(c.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn get_subscription_with_invoice_expands_latest_invoice() {
+        let _g = EnvLockGuard(env_lock());
+        let (base, cap) = mock_routes(vec![(
+            "/v1/subscriptions/sub_1".into(),
+            r#"{"id":"sub_1","latest_invoice":{"hosted_invoice_url":"https://pay"}}"#.into(),
+        )])
+        .await;
+        setup(&base);
+        let v = get_subscription_with_invoice("sub_1").await;
+        teardown();
+        assert_eq!(v.unwrap()["latest_invoice"]["hosted_invoice_url"], "https://pay");
+        let c = cap.lock().unwrap();
+        assert_eq!(
+            c[0].0,
+            "GET /v1/subscriptions/sub_1?expand%5B%5D=latest_invoice"
+        );
+        assert_eq!(c[0].1["stripe-version"], API_VERSION);
     }
 
     #[tokio::test]

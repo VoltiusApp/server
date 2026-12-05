@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::auth::AuthUser;
 use crate::billing::{
-    persist_for_user, price_id_for,
+    end_subscription, persist_for_user, price_id_for,
     stripe::{self, CheckoutParams},
     LinkMode, Plan,
 };
@@ -213,6 +213,61 @@ async fn require_per_seat_plan(pool: &PgPool, user_id: Uuid) -> Result<(), Statu
     }
 }
 
+enum Pending {
+    PayInvoice(String),
+    Live,
+    Expired,
+}
+
+/// A live row normally blocks checkout. A Stripe first payment still pending sends
+/// the user to its hosted invoice instead; the subscription is never cancelled
+/// (a SEPA debit may be in flight), and when unsure the answer stays `Live`.
+#[allow(clippy::result_large_err)]
+async fn pending_first_payment(
+    pool: &PgPool,
+    user_id: Uuid,
+    row: &BillingRow,
+) -> Result<Pending, Response> {
+    let (Some("stripe"), Some("incomplete"), Some(sub_id)) = (
+        row.provider.as_deref(),
+        row.status.as_deref(),
+        row.subscription_id.as_deref(),
+    ) else {
+        return Ok(Pending::Live);
+    };
+    let v = stripe::get_subscription_with_invoice(sub_id)
+        .await
+        .map_err(|e| status_response(e.into()))?;
+    if v["status"].as_str() == Some("incomplete") {
+        return Ok(v["latest_invoice"]["hosted_invoice_url"]
+            .as_str()
+            .map_or(Pending::Live, |u| Pending::PayInvoice(u.to_string())));
+    }
+    let state = stripe::parse_subscription(&v).ok_or_else(|| {
+        error!(subscription_id = sub_id, "Stripe response missing subscription data");
+        status_response(StatusCode::BAD_GATEWAY)
+    })?;
+    let db_err = |e: sqlx::Error| {
+        error!(error = %e, user_id = %user_id, "Failed to re-sync pending subscription");
+        status_response(StatusCode::INTERNAL_SERVER_ERROR)
+    };
+    if state.status == "expired" {
+        end_subscription(pool, sub_id, "subscription_expired")
+            .await
+            .map_err(db_err)?;
+        let row = fetch_billing_row(pool, user_id).await.map_err(status_response)?;
+        return Ok(if row.has_live_subscription() {
+            Pending::Live
+        } else {
+            Pending::Expired
+        });
+    }
+    persist_for_user(pool, user_id, &state, LinkMode::CurrentOnly)
+        .await
+        .map_err(db_err)?;
+    Ok(Pending::Live)
+}
+
 // `Response` in the Err slot is the point: these handlers answer with a typed
 // JSON error body, not a bare status. Boxing it, as the lint suggests, would
 // cost the `IntoResponse` impl axum requires of a handler's error type.
@@ -235,7 +290,11 @@ pub async fn create_checkout(
         .await
         .map_err(status_response)?;
     if row.has_live_subscription() {
-        return Err(coded_error(StatusCode::CONFLICT, "ALREADY_SUBSCRIBED"));
+        match pending_first_payment(&pool, auth.0, &row).await? {
+            Pending::PayInvoice(checkout_url) => return Ok(Json(CheckoutResponse { checkout_url })),
+            Pending::Live => return Err(coded_error(StatusCode::CONFLICT, "ALREADY_SUBSCRIBED")),
+            Pending::Expired => {}
+        }
     }
 
     let plan = Plan::parse(&body.plan).ok_or_else(|| status_response(StatusCode::BAD_REQUEST))?;
@@ -461,7 +520,7 @@ mod tests {
     use axum::{body::to_bytes, Extension};
 
     use super::*;
-    use crate::billing::stripe::tests::{form, has, mock};
+    use crate::billing::stripe::tests::{form, has, mock, mock_routes, Captured};
     use crate::test_pool_or_skip;
     use crate::test_support::{seed_user, BillingMode};
 
@@ -636,6 +695,138 @@ mod tests {
         let (status, json) = error_parts(res.err().expect("refused")).await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(json, serde_json::json!({ "error": "ALREADY_SUBSCRIBED" }));
+        assert!(cap.lock().unwrap().is_empty());
+    }
+
+    fn stripe_sub(status: &str, invoice: serde_json::Value) -> String {
+        serde_json::json!({"id": "sub_1", "customer": "cus_1", "status": status,
+            "cancel_at_period_end": false, "cancel_at": null, "ended_at": null,
+            "latest_invoice": invoice,
+            "items": {"data": [{"id": "si_1", "quantity": 1, "current_period_end": 1_800_000_000,
+                "price": {"id": "price_pm", "product": "prod_x"}}]}})
+        .to_string()
+    }
+
+    type CheckoutResult = Result<Json<CheckoutResponse>, Response>;
+
+    /// Checkout for a user whose stored first payment is pending.
+    async fn pending_checkout(pool: &PgPool, base: &str) -> (Uuid, CheckoutResult) {
+        std::env::set_var("STRIPE_API_BASE", base);
+        set_prices();
+        let user = verified_user(pool).await;
+        set_billing(pool, user, "stripe", "incomplete", "free").await;
+        let res = create_checkout(
+            State(pool.clone()),
+            Extension(AuthUser(user)),
+            checkout_body("pro", None),
+        )
+        .await;
+        clear_env();
+        (user, res)
+    }
+
+    async fn pending_mock(sub_reply: String) -> (String, Captured) {
+        mock_routes(vec![
+            ("/v1/subscriptions/sub_1".into(), sub_reply),
+            (
+                "/v1/checkout/sessions".into(),
+                r#"{"url":"https://checkout.stripe.com/c/new"}"#.into(),
+            ),
+        ])
+        .await
+    }
+
+    fn requests(cap: &Captured) -> Vec<String> {
+        cap.lock().unwrap().iter().map(|c| c.0.clone()).collect()
+    }
+
+    #[tokio::test]
+    async fn checkout_with_pending_payment_returns_the_invoice_url() {
+        let pool = test_pool_or_skip!();
+        let _billing = BillingMode::hosted();
+        let invoice = serde_json::json!({"id": "in_1", "hosted_invoice_url": "https://invoice.stripe.com/i/1"});
+        let (base, cap) = pending_mock(stripe_sub("incomplete", invoice)).await;
+        let (_, res) = pending_checkout(&pool, &base).await;
+        assert_eq!(
+            res.expect("200").0.checkout_url,
+            "https://invoice.stripe.com/i/1"
+        );
+        assert_eq!(
+            requests(&cap),
+            ["GET /v1/subscriptions/sub_1?expand%5B%5D=latest_invoice"]
+        );
+    }
+
+    #[tokio::test]
+    async fn checkout_with_pending_payment_now_active_is_409_and_resynced() {
+        let pool = test_pool_or_skip!();
+        let _billing = BillingMode::hosted();
+        let (base, cap) = pending_mock(stripe_sub("active", serde_json::json!("in_1"))).await;
+        let (user, res) = pending_checkout(&pool, &base).await;
+        let (status, json) = error_parts(res.err().expect("refused")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(json, serde_json::json!({ "error": "ALREADY_SUBSCRIBED" }));
+        assert!(!requests(&cap).iter().any(|r| r.contains("/v1/checkout/sessions")));
+        let stored: (Option<String>, String) = sqlx::query_as(
+            "SELECT billing_subscription_status, subscription_tier FROM users WHERE id = $1",
+        )
+        .bind(user)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, (Some("active".into()), "pro".into()));
+    }
+
+    #[tokio::test]
+    async fn checkout_with_expired_pending_payment_starts_a_new_checkout() {
+        let pool = test_pool_or_skip!();
+        let _billing = BillingMode::hosted();
+        let (base, cap) =
+            pending_mock(stripe_sub("incomplete_expired", serde_json::Value::Null)).await;
+        let (user, res) = pending_checkout(&pool, &base).await;
+        assert_eq!(
+            res.expect("new checkout").0.checkout_url,
+            "https://checkout.stripe.com/c/new"
+        );
+        assert!(requests(&cap).contains(&"POST /v1/checkout/sessions".to_string()));
+        let row: (Option<String>, String) = sqlx::query_as(
+            "SELECT billing_subscription_id, subscription_tier FROM users WHERE id = $1",
+        )
+        .bind(user)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row, (None, "free".into()));
+    }
+
+    #[tokio::test]
+    async fn checkout_with_pending_payment_and_stripe_down_is_502() {
+        let pool = test_pool_or_skip!();
+        let _billing = BillingMode::hosted();
+        let (_, res) = pending_checkout(&pool, "http://127.0.0.1:1").await;
+        assert_eq!(
+            res.err().expect("refused").status(),
+            StatusCode::BAD_GATEWAY
+        );
+    }
+
+    #[tokio::test]
+    async fn checkout_with_pending_lemonsqueezy_row_stays_409() {
+        let pool = test_pool_or_skip!();
+        let _billing = BillingMode::hosted();
+        let (base, cap) = mock(200, r#"{"url":"u"}"#).await;
+        std::env::set_var("STRIPE_API_BASE", &base);
+        set_prices();
+        let user = verified_user(&pool).await;
+        set_billing(&pool, user, "lemonsqueezy", "incomplete", "free").await;
+        let res = create_checkout(
+            State(pool),
+            Extension(AuthUser(user)),
+            checkout_body("pro", None),
+        )
+        .await;
+        clear_env();
+        assert_eq!(res.err().expect("refused").status(), StatusCode::CONFLICT);
         assert!(cap.lock().unwrap().is_empty());
     }
 
