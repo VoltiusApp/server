@@ -167,11 +167,20 @@ async fn revoke(
     event: &str,
     reason: &str,
 ) -> Result<Option<Uuid>, Failure> {
-    let Some(sub) = stripe::subscription_for_payment(obj).await? else {
+    let Some(payment) = stripe::subscription_for_payment(obj).await? else {
         let charge = obj["charge"].as_str().or(obj["id"].as_str());
         error!(event, charge = ?charge, reason, "Stripe webhook: cannot resolve the subscription to revoke, nothing changed");
         return Ok(None);
     };
+    let sub = payment.subscription_id;
+    let billing_reason = payment.billing_reason.as_deref();
+    if !matches!(
+        billing_reason,
+        Some("subscription_create" | "subscription_cycle")
+    ) {
+        warn!(subscription_id = %sub, billing_reason = ?billing_reason, reason, "Stripe webhook: not a subscription period charge, access kept");
+        return Ok(None);
+    }
     match stripe::cancel_now(&sub).await {
         Ok(()) => {}
         Err(StripeError::Http(s @ (400 | 404))) => {
@@ -457,6 +466,10 @@ mod tests {
     }
 
     fn refund_routes(sub: &str) -> Vec<(String, String)> {
+        refund_routes_for(sub, "subscription_create")
+    }
+
+    fn refund_routes_for(sub: &str, billing_reason: &str) -> Vec<(String, String)> {
         let inv = format!("in_{sub}");
         vec![
             (
@@ -465,7 +478,9 @@ mod tests {
             ),
             (
                 format!("/v1/invoices/{inv}"),
-                json!({"parent": {"subscription_details": {"subscription": sub}}}).to_string(),
+                json!({"billing_reason": billing_reason,
+                       "parent": {"subscription_details": {"subscription": sub}}})
+                .to_string(),
             ),
             (
                 format!("/v1/subscriptions/{sub}"),
@@ -862,6 +877,68 @@ mod tests {
         assert_eq!((r.0.as_str(), r.2), ("free", None));
         assert_eq!(churn(&pool, uid).await, vec!["refunded".to_string()]);
         assert!(requests(&cap).contains(&format!("DELETE /v1/subscriptions/{sub}")));
+    }
+
+    async fn full_refund(pool: &PgPool, billing_reason: &str) -> (Uuid, String, Captured) {
+        let seed = seed_user(pool).await;
+        let sub = format!("sub_rr_{}", seed.simple());
+        let uid = paying_user(pool, &sub).await;
+        let (base, cap) = mock_routes(refund_routes_for(&sub, billing_reason)).await;
+        std::env::set_var("STRIPE_API_BASE", &base);
+        let status = send(
+            pool,
+            "charge.refunded",
+            json!({"id": "ch_rr", "object": "charge", "amount": 1200, "amount_refunded": 1200,
+                   "refunded": true, "payment_intent": "pi_rr"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        (uid, sub, cap)
+    }
+
+    #[tokio::test]
+    async fn full_refund_of_a_proration_invoice_keeps_access() {
+        let pool = crate::test_pool_or_skip!();
+        let _env = Env::new(NOWHERE);
+        for reason in ["subscription_update", "manual"] {
+            let (uid, sub, cap) = full_refund(&pool, reason).await;
+            assert_eq!(row(&pool, uid).await, paid(&sub), "{reason}");
+            assert!(churn(&pool, uid).await.is_empty(), "{reason}");
+            assert!(
+                !requests(&cap).iter().any(|r| r.starts_with("DELETE")),
+                "{reason}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn full_refund_of_a_renewal_ends_access() {
+        let pool = crate::test_pool_or_skip!();
+        let _env = Env::new(NOWHERE);
+        let (uid, sub, cap) = full_refund(&pool, "subscription_cycle").await;
+        assert_eq!(row(&pool, uid).await.0, "free");
+        assert_eq!(churn(&pool, uid).await, vec!["refunded".to_string()]);
+        assert!(requests(&cap).contains(&format!("DELETE /v1/subscriptions/{sub}")));
+    }
+
+    #[tokio::test]
+    async fn lost_dispute_on_a_proration_invoice_keeps_access() {
+        let pool = crate::test_pool_or_skip!();
+        let seed = seed_user(&pool).await;
+        let sub = format!("sub_dpu_{}", seed.simple());
+        let uid = paying_user(&pool, &sub).await;
+        let (base, cap) = mock_routes(refund_routes_for(&sub, "subscription_update")).await;
+        let _env = Env::new(&base);
+        let status = send(
+            &pool,
+            "charge.dispute.closed",
+            json!({"id": "dp_u", "object": "dispute", "status": "lost",
+                   "charge": "ch_u", "payment_intent": "pi_u"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(row(&pool, uid).await, paid(&sub));
+        assert!(!requests(&cap).iter().any(|r| r.starts_with("DELETE")));
     }
 
     #[tokio::test]

@@ -155,8 +155,15 @@ async fn invoice_for_payment_intent(pi: &str) -> Result<Option<String>, StripeEr
     Ok(v["data"][0]["invoice"].as_str().map(str::to_string))
 }
 
-/// Subscription id behind a charge or dispute object, via its invoice.
-pub async fn subscription_for_payment(obj: &Value) -> Result<Option<String>, StripeError> {
+pub struct PaymentSubscription {
+    pub subscription_id: String,
+    pub billing_reason: Option<String>,
+}
+
+/// Subscription behind a charge or dispute object, via its invoice.
+pub async fn subscription_for_payment(
+    obj: &Value,
+) -> Result<Option<PaymentSubscription>, StripeError> {
     let invoice = match (obj["invoice"].as_str(), obj["payment_intent"].as_str()) {
         (Some(inv), _) => Some(inv.to_string()),
         (None, Some(pi)) => invoice_for_payment_intent(pi).await?,
@@ -167,7 +174,10 @@ pub async fn subscription_for_payment(obj: &Value) -> Result<Option<String>, Str
     Ok(v["parent"]["subscription_details"]["subscription"]
         .as_str()
         .or_else(|| v["subscription"].as_str())
-        .map(str::to_string))
+        .map(|s| PaymentSubscription {
+            subscription_id: s.to_string(),
+            billing_reason: v["billing_reason"].as_str().map(str::to_string),
+        }))
 }
 
 pub async fn list_page(path: &str, query: &[(&str, String)]) -> Result<Value, StripeError> {
@@ -500,7 +510,7 @@ pub(crate) mod tests {
             ),
             (
                 "/v1/invoices/in_1".into(),
-                r#"{"parent":{"subscription_details":{"subscription":"sub_9"}}}"#.into(),
+                r#"{"billing_reason":"subscription_cycle","parent":{"subscription_details":{"subscription":"sub_9"}}}"#.into(),
             ),
             (
                 "/v1/invoices/in_2".into(),
@@ -513,9 +523,13 @@ pub(crate) mod tests {
         let via_invoice = subscription_for_payment(&serde_json::json!({"invoice": "in_2"})).await;
         let none = subscription_for_payment(&serde_json::json!({"id": "ch_1"})).await;
         teardown();
-        assert_eq!(via_pi.unwrap().as_deref(), Some("sub_9"));
-        assert_eq!(via_invoice.unwrap().as_deref(), Some("sub_8"));
-        assert_eq!(none.unwrap(), None);
+        let via_pi = via_pi.unwrap().unwrap();
+        assert_eq!(via_pi.subscription_id, "sub_9");
+        assert_eq!(via_pi.billing_reason.as_deref(), Some("subscription_cycle"));
+        let via_invoice = via_invoice.unwrap().unwrap();
+        assert_eq!(via_invoice.subscription_id, "sub_8");
+        assert_eq!(via_invoice.billing_reason, None);
+        assert!(none.unwrap().is_none());
         let c = cap.lock().unwrap();
         assert_eq!(
             c[0].0,
