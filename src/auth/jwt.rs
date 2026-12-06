@@ -170,6 +170,17 @@ pub fn validate_token(
     Ok(data.claims)
 }
 
+/// The `sub` of a token whose signature was not checked: for logs only, never for access.
+pub fn unverified_subject(token: &str) -> Option<Uuid> {
+    #[derive(Deserialize)]
+    struct Subject {
+        sub: Uuid,
+    }
+    jsonwebtoken::dangerous::insecure_decode_claims::<Subject>(token)
+        .ok()
+        .map(|claims| claims.sub)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -298,5 +309,13 @@ pub(crate) mod tests {
         assert_eq!(claims.billing_tier(), "free");
         assert_eq!(claims.seat_team, Some(seat));
         assert!(!claims.owns_teams_plan());
+    }
+
+    #[test]
+    fn unverified_subject_reads_any_signature() {
+        let user_id = Uuid::new_v4();
+        let token = legacy_token(user_id, "refresh", "some-other-secret");
+        assert_eq!(unverified_subject(&token), Some(user_id));
+        assert_eq!(unverified_subject("not.a.jwt"), None);
     }
 }
