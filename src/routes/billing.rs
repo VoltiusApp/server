@@ -386,6 +386,16 @@ pub async fn update_seats(
     if body.seats < MIN_SEATS {
         return Err(status_response(StatusCode::UNPROCESSABLE_ENTITY));
     }
+    let used = crate::routes::teams::owner_seats_used(&pool, auth.0)
+        .await
+        .map_err(status_response)?;
+    if i64::from(body.seats) < used {
+        return Err(crate::routes::coded_error_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "SEATS_BELOW_MEMBERS",
+            serde_json::json!({ "used": used }),
+        ));
+    }
 
     require_per_seat_plan(&pool, auth.0)
         .await
@@ -682,6 +692,69 @@ mod tests {
         std::env::remove_var("BILLING_PRICE_PRO_MONTHLY");
         std::env::remove_var("BILLING_PRICE_TEAMS_MONTHLY");
         std::env::remove_var("STRIPE_API_BASE");
+    }
+
+    async fn team_of_five(pool: &PgPool) -> Uuid {
+        let user = verified_user(pool).await;
+        set_billing(pool, user, "stripe", "active", "teams").await;
+        let team = crate::test_support::seed_team(pool, user).await;
+        for _ in 0..5 {
+            let member = seed_user(pool).await;
+            sqlx::query("INSERT INTO team_members (team_id, user_id) VALUES ($1, $2)")
+                .bind(team)
+                .bind(member)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        user
+    }
+
+    async fn set_seats(pool: &PgPool, user: Uuid, seats: u32) -> Result<StatusCode, Response> {
+        let res = update_seats(
+            State(pool.clone()),
+            Extension(AuthUser(user)),
+            Json(UpdateSeatsRequest {
+                seats,
+                invoice_immediately: None,
+            }),
+        )
+        .await;
+        clear_env();
+        res
+    }
+
+    #[tokio::test]
+    async fn seats_equal_to_members_is_allowed() {
+        let pool = test_pool_or_skip!();
+        let _billing = BillingMode::hosted();
+        let (base, cap) = mock(200, r#"{"id":"sub_1","items":{"data":[{"id":"si_1"}]}}"#).await;
+        std::env::set_var("STRIPE_API_BASE", &base);
+        let user = team_of_five(&pool).await;
+
+        let res = set_seats(&pool, user, 5).await;
+
+        assert_eq!(res.ok(), Some(StatusCode::NO_CONTENT));
+        assert!(!cap.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn seats_below_members_is_refused_before_stripe() {
+        let pool = test_pool_or_skip!();
+        let _billing = BillingMode::hosted();
+        let (base, cap) = mock(200, r#"{"id":"sub_1","items":{"data":[{"id":"si_1"}]}}"#).await;
+        std::env::set_var("STRIPE_API_BASE", &base);
+        let user = team_of_five(&pool).await;
+
+        let res = set_seats(&pool, user, 4).await;
+
+        let (status, json) = error_parts(res.expect_err("refused")).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            json,
+            serde_json::json!({"error": "SEATS_BELOW_MEMBERS", "used": 5})
+        );
+        assert!(cap.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

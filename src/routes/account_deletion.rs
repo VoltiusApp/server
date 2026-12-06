@@ -58,6 +58,7 @@ pub(crate) enum DeleteAccountError {
     OwnsTeamWithMembers(Vec<BlockingTeam>),
     SubscriptionCancelFailed,
     BillingMigrationPending,
+    PaymentPending,
     Internal,
 }
 
@@ -79,6 +80,9 @@ impl IntoResponse for DeleteAccountError {
             ),
             Self::BillingMigrationPending => {
                 return crate::routes::coded_error(StatusCode::CONFLICT, "BILLING_MIGRATION_PENDING");
+            }
+            Self::PaymentPending => {
+                return crate::routes::coded_error(StatusCode::CONFLICT, "PAYMENT_PENDING");
             }
             Self::Internal => (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -121,8 +125,10 @@ where
     let mut tx = pool.begin().await.map_err(|e| db_err(e, "begin", user_id))?;
 
     // Locks the row so a concurrent subscription webhook or second delete waits.
-    let (migration_pending, renewing_subscription): (bool, Option<String>) = sqlx::query_as(
+    let (migration_pending, payment_pending, renewing_subscription): (bool, bool, Option<String>) = sqlx::query_as(
         "SELECT billing_provider IS NOT DISTINCT FROM 'lemonsqueezy' AND billing_subscription_id IS NOT NULL,
+                billing_provider IS NOT DISTINCT FROM 'stripe'
+                  AND billing_subscription_status IS NOT DISTINCT FROM 'incomplete',
                 CASE WHEN billing_subscription_id IS NOT NULL
                        AND NOT subscription_cancelled
                        AND COALESCE(billing_subscription_status, '') NOT IN ('cancelled', 'expired')
@@ -138,6 +144,11 @@ where
     if migration_pending {
         info!(user_id = %user_id, "Account deletion refused: billing migration pending");
         return Err(DeleteAccountError::BillingMigrationPending);
+    }
+
+    if payment_pending {
+        info!(user_id = %user_id, "Account deletion refused: first payment pending");
+        return Err(DeleteAccountError::PaymentPending);
     }
 
     // FOR UPDATE on the team rows: a concurrent join takes a KEY SHARE lock on
@@ -606,6 +617,23 @@ mod tests {
         assert_eq!(err.into_response().status(), StatusCode::CONFLICT);
         assert!(user_exists(&pool, me).await);
         assert!(team_exists(&pool, team).await);
+    }
+
+    #[tokio::test]
+    async fn deletion_with_pending_first_payment_is_409() {
+        let pool = test_pool_or_skip!();
+        let me = seed_user(&pool).await;
+        set_subscription(&pool, me, "incomplete", false).await;
+
+        let err = delete_account_inner(&pool, me, no_ls).await.unwrap_err();
+
+        assert_eq!(err, DeleteAccountError::PaymentPending);
+        let res = err.into_response();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json, serde_json::json!({"error": "PAYMENT_PENDING"}));
+        assert!(user_exists(&pool, me).await);
     }
 
     #[tokio::test]
