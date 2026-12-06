@@ -25,3 +25,20 @@ refuses to start, because the alternative is two servers disagreeing in silence.
 
 State that is genuinely per-process and carries no correctness — a metrics handle, a cached
 compiled regex — is fine.
+
+## Migrations
+
+From 079 on, every migration must leave the database usable by the binary deployed before it:
+during a rolling deploy the new instance migrates while the old one is still serving, and a
+rollback reverts the binary, never the schema.
+
+- Expand first: nullable or defaulted columns, new tables, and any backfill in a later migration.
+- Contract later: a drop, rename, `NOT NULL` without a default or type change ships only in a
+  release after the one that stopped using the object has been deployed.
+- Build indexes with `CREATE INDEX CONCURRENTLY` in a migration marked `-- no-transaction`.
+
+The `migrations` workflow enforces this on every PR that touches `migrations/`: squawk lints the
+files from 079 on, and `schema-compat` runs `main`'s tests against the new schema; before a
+deploy, the same job is dispatched by hand for the deployed sha (see `docs/runbooks/deploy-server.md`). A
+deliberate contract migration disables the squawk rule inline and carries the
+`contract-migration` label, and its PR names the release that expanded the object.
