@@ -305,6 +305,7 @@ The alternative, changing the price now with `proration_behavior=none`, is rejec
   - Same billing interval; price from the configured prices for the target tier.
   - If a schedule already exists on the sub (`sub.schedule` non-null), it is released first (and the scheduled columns cleared at once, so a later failure leaves the DB matching Stripe) and a new one created. Changing the target is therefore "schedule again".
   - Schedule creation sends no Idempotency-Key. Stripe replays the first response stored for a key, even after that schedule was released, so a keyed re-schedule within 24 h would get a dead schedule back; the server never retries a call, so a key protects nothing here. A double submit is safe without it: the second request releases the first schedule and creates its own, leaving one live schedule.
+  - Both phases carry every key of the subscription's current `metadata` (`phases[i][metadata][k]`): phase metadata replaces the subscription's metadata when the phase starts, so empty phase metadata would wipe `user_id` at renewal.
   - If setting the phases fails after the schedule was created, the new schedule is released (best effort) and the route answers 502; a schedule with only its default phase is never left behind on purpose.
   - DB: new nullable columns `billing_scheduled_tier`, `billing_scheduled_seats` (null for a Pro target, `> 0` otherwise), `billing_scheduled_at` (the `current_period_end`). They are set by the route after Stripe succeeds.
   - Audit row `billing_downgrade_scheduled`.

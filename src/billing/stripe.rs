@@ -398,22 +398,37 @@ pub struct DowngradePhases<'a> {
     pub period_end: i64,
     pub target_price: &'a str,
     pub target_qty: u32,
+    /// The subscription's `metadata`: phase metadata replaces it when a phase starts.
+    pub metadata: &'a Value,
 }
 
 pub async fn set_downgrade_phases(p: &DowngradePhases<'_>) -> Result<Value, StripeError> {
-    let f = [
-        ("end_behavior", "release".to_string()),
-        ("proration_behavior", "none".into()),
-        ("phases[0][items][0][price]", p.current_price.into()),
-        ("phases[0][items][0][quantity]", p.current_qty.to_string()),
-        ("phases[0][start_date]", p.start_date.to_string()),
-        ("phases[0][end_date]", p.period_end.to_string()),
-        ("phases[0][proration_behavior]", "none".into()),
-        ("phases[1][items][0][price]", p.target_price.into()),
-        ("phases[1][items][0][quantity]", p.target_qty.to_string()),
-        ("phases[1][iterations]", "1".into()),
-        ("phases[1][proration_behavior]", "none".into()),
+    let mut f: Vec<(String, String)> = vec![
+        ("end_behavior".into(), "release".into()),
+        ("proration_behavior".into(), "none".into()),
+        ("phases[0][items][0][price]".into(), p.current_price.into()),
+        (
+            "phases[0][items][0][quantity]".into(),
+            p.current_qty.to_string(),
+        ),
+        ("phases[0][start_date]".into(), p.start_date.to_string()),
+        ("phases[0][end_date]".into(), p.period_end.to_string()),
+        ("phases[0][proration_behavior]".into(), "none".into()),
+        ("phases[1][items][0][price]".into(), p.target_price.into()),
+        (
+            "phases[1][items][0][quantity]".into(),
+            p.target_qty.to_string(),
+        ),
+        ("phases[1][iterations]".into(), "1".into()),
+        ("phases[1][proration_behavior]".into(), "none".into()),
     ];
+    for (k, v) in p.metadata.as_object().into_iter().flatten() {
+        let v = v.as_str().map_or_else(|| v.to_string(), str::to_string);
+        for phase in 0..2 {
+            f.push((format!("phases[{phase}][metadata][{k}]"), v.clone()));
+        }
+    }
+    let f: Vec<(&str, String)> = f.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
     request(
         reqwest::Method::POST,
         &format!("/v1/subscription_schedules/{}", p.schedule_id),
@@ -817,6 +832,7 @@ pub(crate) mod tests {
             period_end: 1799234776,
             target_price: "price_p",
             target_qty: 1,
+            metadata: &serde_json::json!({"user_id": "u-1", "t6_nudge": "x"}),
         })
         .await
         .unwrap();
@@ -853,7 +869,14 @@ pub(crate) mod tests {
         ] {
             assert!(has(&f, k, v), "missing {k}={v}");
         }
-        assert_eq!(f.len(), 11);
+        for k in [
+            "phases[0][metadata][user_id]",
+            "phases[1][metadata][user_id]",
+        ] {
+            assert!(has(&f, k, "u-1"), "missing {k}");
+        }
+        assert!(has(&f, "phases[1][metadata][t6_nudge]", "x"));
+        assert_eq!(f.len(), 15);
         assert!(!f.iter().any(|(k, _)| k.contains("duration")));
         assert!(c[1].1.get("idempotency-key").is_none());
     }

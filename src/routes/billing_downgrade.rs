@@ -145,6 +145,7 @@ pub async fn schedule_downgrade(
         period_end,
         target_price: &price_id,
         target_qty: quantity,
+        metadata: &sub["metadata"],
     };
     if let Err(e) = stripe::set_downgrade_phases(&phases).await {
         release_quietly(&schedule_id, &sub_id).await;
@@ -348,7 +349,7 @@ mod tests {
     fn sub(interval: &str, price: &str, quantity: u32, schedule: Option<&str>) -> Value {
         json!({"id": "sub_1", "customer": "cus_1", "status": "active", "currency": "usd",
             "cancel_at_period_end": false, "cancel_at": null, "ended_at": null,
-            "pending_update": null, "schedule": schedule,
+            "pending_update": null, "schedule": schedule, "metadata": {"user_id": "u-1"},
             "latest_invoice": {"id": "in_1", "status": "paid"},
             "items": {"data": [{"id": "si_1", "quantity": quantity, "current_period_end": PERIOD_END,
                 "price": {"id": price, "currency": "usd", "recurring": {"interval": interval}}}]}})
@@ -538,7 +539,9 @@ mod tests {
         assert_eq!(f, [("from_subscription".into(), "sub_1".into())]);
         let (_, f) = sent(&cap, "POST /v1/subscription_schedules/sub_sched_new");
         phases(&f, ("price_tm", "3"), ("price_pm", "1"));
-        assert_eq!(f.len(), 11);
+        assert!(has(&f, "phases[0][metadata][user_id]", "u-1"));
+        assert!(has(&f, "phases[1][metadata][user_id]", "u-1"));
+        assert_eq!(f.len(), 13);
 
         assert_eq!(
             scheduled(&pool, user).await,
