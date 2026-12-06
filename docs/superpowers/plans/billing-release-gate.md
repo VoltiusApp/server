@@ -59,3 +59,20 @@ Scripts are in `scripts/billing-test/`:
 1. **No plan change path.** A Pro → Teams/Business upgrade requires cancel, wait, then a new checkout, because the MP portal offers no plan switch. Option: a server-side upgrade endpoint that updates the subscription item price.
 2. **Seats can be reduced below the number of members** (6 members, 5 paid seats). Existing members keep access. This predates the migration: the LS code had the same gap.
 3. **Newly created teams show `seat_plan='free'`** until the next reconcile. `granular_locked` is correct. This predates the migration.
+
+## Plan 2 spike
+
+Run 2026-12-06 with `scripts/billing-test/upgrade-spike.sh` against sandbox Pro monthly sub `sub_1UjdaAEhMj99zb8wh8w7tCJ2` (item `si_Vl9txFlBfXMQLA`, price `price_1UjSr5EhMj99zb8wp0j4y2FT`), target Teams monthly `price_1UjSr6EhMj99zb8w4ophOHqy` x3. API version `2025-03-31.basil`. Raw JSON: `/tmp/spike-*.json`.
+
+| Fact | Result | Evidence / JSON paths |
+|---|---|---|
+| (a) `POST /v1/invoices/create_preview` with `subscription_details[items][0][id|price|quantity]` + `customer` + `subscription` | PASS | HTTP 200, `status: "draft"`, no error |
+| (b) `POST /v1/subscriptions/{id}` swap `items[0][id]`, `items[0][price]`, `items[0][quantity]` | PASS | `items.data[0].price.id` = Teams, `quantity` 3, `status: "active"`; invoice `latest_invoice` created and `paid` (5395) immediately; swap back to Pro x1 with `proration_behavior=none` also accepted |
+| (c) `proration_date` | PASS | accepted on preview (`subscription_details[proration_date]`) and on the update (`proration_date`); `proration_behavior=always_invoice` accepted on both |
+| (d) `payment_behavior=pending_if_incomplete` | PASS (accepted, success path); `error_if_incomplete` also accepted | no error, `pending_update: null`, `status: "active"` on a good card. Decline behaviour not observed, see (g) |
+| (e) preview shape | PASS | `amount_due` (5395), `subtotal` (4496, excl. tax), `total` (5395), `total_taxes[].amount` (899) with `tax_behavior: "exclusive"`; `tax` is null (basil uses `total_taxes`). Lines at `lines.data[]`: each has `amount` and `parent.type = "subscription_item_details"`, `parent.subscription_item_details.proration = true` (also `.proration_details.credited_items` on the credit line, `.subscription_item`, `.invoice_item`); there is no top-level `line.proration` (null). Credit line -899 ("Temps non utilise sur Pro"), debit line 5395 ("Temps restant sur 3 x Teams"); descriptions are localized (French) |
+| (f) where the card lives | `sub.default_payment_method` | sub = `pm_1Ujda7...`; `customer.invoice_settings.default_payment_method` = null. Updating `default_payment_method` on the sub is REFUSED under MP: "default_payment_method cannot be updated for Subscriptions created by Checkout Sessions with Managed Payments enabled." |
+| (g) decline / 3DS with `pending_if_incomplete` | NOT TESTED | `pm_card_chargeCustomerFail` (4000000000000341) attaches to the customer via API, but cannot be made the sub's default pm (see (f)), so the swap still charged the good card. Needs the owner to replace the card through the MP customer portal; then rerun the swap with `payment_behavior=pending_if_incomplete` and record `status`/`pending_update`/`latest_invoice.status`. The stray attached PM was detached |
+| (h) currency | PASS | all 6 sandbox subs (2 canceled) are `usd`: `currency` and `items.data[].price.currency`; customer currency `usd` |
+
+State left: sub_1UjdaA... is Pro monthly x1, active, default pm `pm_1Ujda7...`. Two extra paid proration invoices exist on its customer.
