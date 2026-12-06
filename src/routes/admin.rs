@@ -20,7 +20,7 @@ use crate::PresenceMap;
 
 // ─── Audit helper ─────────────────────────────────────────────────────────────
 
-async fn write_audit(
+pub(crate) async fn write_audit(
     pool: &PgPool,
     admin_email: &str,
     target_id: Option<Uuid>,
@@ -923,6 +923,199 @@ pub async fn clear_two_factor(
     Ok(StatusCode::NO_CONTENT)
 }
 
+// ─── Email delivery ───────────────────────────────────────────────────────────
+
+#[derive(Serialize, sqlx::FromRow)]
+pub struct UndeliverableRow {
+    id: Uuid,
+    email: String,
+    handle: String,
+    created_at: DateTime<Utc>,
+    email_undeliverable_at: DateTime<Utc>,
+}
+
+#[derive(Serialize)]
+pub struct UndeliverableResponse {
+    /// Whether this server can send email at all (EMAIL_PROVIDER, RESEND_API_KEY or SMTP_HOST).
+    delivery_configured: bool,
+    /// Unverified accounts whose address bounced (set by the Resend webhook), newest bounce first.
+    users: Vec<UndeliverableRow>,
+    /// All such accounts; more than `users.len()` past the limit of 500.
+    total: i64,
+}
+
+pub async fn list_undeliverable(
+    State(pool): State<PgPool>,
+) -> Result<Json<UndeliverableResponse>, StatusCode> {
+    let failed = |e: sqlx::Error| {
+        error!(error = %e, "Failed to list undeliverable addresses");
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    // verify_email does not clear the flag, so a later proof hides the row here.
+    const WHERE: &str =
+        "email_undeliverable_at IS NOT NULL AND email_proven_at IS NULL AND deleted_at IS NULL";
+    let users = sqlx::query_as::<_, UndeliverableRow>(&format!(
+        "SELECT id, email, handle, created_at, email_undeliverable_at
+         FROM users WHERE {WHERE}
+         ORDER BY email_undeliverable_at DESC
+         LIMIT 500"
+    ))
+    .fetch_all(&pool)
+    .await
+    .map_err(failed)?;
+    let total = sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM users WHERE {WHERE}"))
+        .fetch_one(&pool)
+        .await
+        .map_err(failed)?;
+    Ok(Json(UndeliverableResponse {
+        delivery_configured: crate::email::delivery_configured(),
+        users,
+        total,
+    }))
+}
+
+/// Sends a fresh verification link, as the user's own "resend" does, but
+/// without its rate limit and after clearing a bounce: an admin retries a
+/// delivery the user can't, e.g. after a temporary mailbox problem.
+/// `{"status":"sent"}`, or `{"status":"already_verified"}` with nothing sent;
+/// 409 when the server can't send email, 502 when sending failed.
+pub async fn resend_verification(
+    State(pool): State<PgPool>,
+    Extension(AdminEmail(admin_email)): Extension<AdminEmail>,
+    Path(user_id): Path<Uuid>,
+) -> Result<Json<Value>, StatusCode> {
+    let failed = |e: sqlx::Error| {
+        error!(error = %e, user = %user_id, "Verification resend query failed");
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    let mut tx = pool.begin().await.map_err(failed)?;
+    let (email, proven, bounced_at) = sqlx::query_as::<_, (String, bool, Option<DateTime<Utc>>)>(
+        "SELECT email, email_proven_at IS NOT NULL, email_undeliverable_at
+         FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+    )
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(failed)?
+    .ok_or(StatusCode::NOT_FOUND)?;
+
+    if proven {
+        return Ok(Json(json!({ "status": "already_verified" })));
+    }
+    if !crate::email::delivery_configured() {
+        return Err(StatusCode::CONFLICT);
+    }
+
+    sqlx::query("UPDATE users SET email_undeliverable_at = NULL WHERE id = $1")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
+    let token = crate::routes::auth::issue_verification_token(&mut tx, user_id).await?;
+    tx.commit().await.map_err(failed)?;
+
+    // Audited either way: the new token already replaced the user's older link.
+    let sent = crate::email::send_verification_email(&email, &token).await;
+    let outcome = if sent.is_ok() { "sent" } else { "send_failed" };
+    write_audit(
+        &pool,
+        &admin_email,
+        Some(user_id),
+        "resend_verification",
+        json!({ "email": email, "outcome": outcome }),
+    )
+    .await;
+    if let Err(e) = sent {
+        error!(error = %e, user = %user_id, "Admin verification resend failed");
+        // Nothing reached the user, so put the bounce back. COALESCE keeps a
+        // fresher one the webhook may have written since the clear.
+        if let Err(e) = sqlx::query(
+            "UPDATE users SET email_undeliverable_at = COALESCE(email_undeliverable_at, $2) WHERE id = $1",
+        )
+        .bind(user_id)
+        .bind(bounced_at)
+        .execute(&pool)
+        .await
+        {
+            error!(error = %e, user = %user_id, "Failed to restore the bounce flag");
+        }
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    info!(admin = %admin_email, user = %user_id, "Verification email resent by an admin");
+    Ok(Json(json!({ "status": "sent" })))
+}
+
+// ─── Login sessions ───────────────────────────────────────────────────────────
+
+async fn user_exists(pool: &PgPool, user_id: Uuid) -> Result<bool, StatusCode> {
+    sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM users WHERE id = $1)")
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| {
+            error!(error = %e, user = %user_id, "Failed to look up user");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
+}
+
+/// The user's live login sessions, one per signed-in device, newest activity
+/// first. `current` is always false here: the admin is not one of the sessions.
+pub async fn list_user_sessions(
+    State(pool): State<PgPool>,
+    Path(user_id): Path<Uuid>,
+) -> Result<Json<crate::routes::auth::SessionList>, StatusCode> {
+    if !user_exists(&pool, user_id).await? {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let sessions = crate::login_sessions::list(&pool, user_id, None)
+        .await
+        .map_err(|e| {
+            error!(error = %e, user = %user_id, "Failed to list login sessions");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    Ok(Json(crate::routes::auth::SessionList { sessions }))
+}
+
+/// Signs one device out, the same way the user's own "sign out" does.
+pub async fn end_user_session(
+    State(pool): State<PgPool>,
+    Extension(AdminEmail(admin_email)): Extension<AdminEmail>,
+    Extension(notifier): Extension<SyncNotifier>,
+    Path((user_id, session_id)): Path<(Uuid, Uuid)>,
+) -> Result<StatusCode, StatusCode> {
+    let ended = crate::login_sessions::end(&pool, user_id, session_id)
+        .await
+        .map_err(|e| {
+            error!(error = %e, user = %user_id, "Failed to end login session");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    if !ended {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    notifier.notify_login_sessions_ended(user_id, crate::sync_notifier::EndedSessions::One(session_id));
+    write_audit(&pool, &admin_email, Some(user_id), "end_session", json!({ "session_id": session_id })).await;
+    info!(admin = %admin_email, user = %user_id, session = %session_id, "Login session ended");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Signs every device out, including tokens from before login sessions existed:
+/// the token version moves on, so all refresh tokens stop working.
+pub async fn end_all_user_sessions(
+    State(pool): State<PgPool>,
+    Extension(AdminEmail(admin_email)): Extension<AdminEmail>,
+    Extension(notifier): Extension<SyncNotifier>,
+    Path(user_id): Path<Uuid>,
+) -> Result<StatusCode, StatusCode> {
+    if !user_exists(&pool, user_id).await? {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    crate::routes::auth::reset_sessions(&pool, user_id, crate::auth::CurrentSession(None)).await?;
+    notifier.notify_sessions_reset(user_id, None);
+    write_audit(&pool, &admin_email, Some(user_id), "end_all_sessions", json!({})).await;
+    info!(admin = %admin_email, user = %user_id, "All login sessions ended");
+    Ok(StatusCode::NO_CONTENT)
+}
+
 // ─── Handles ──────────────────────────────────────────────────────────────────
 
 #[derive(Deserialize)]
@@ -1419,6 +1612,15 @@ pub async fn list_user_churn(
 pub struct AuditQuery {
     target_id: Option<Uuid>,
     limit: Option<i64>,
+    /// Exact action name, e.g. `ban`.
+    action: Option<String>,
+    admin_email: Option<String>,
+    /// Inclusive lower and exclusive upper bound on `created_at`.
+    from: Option<DateTime<Utc>>,
+    to: Option<DateTime<Utc>>,
+    /// Keyset cursor: the `created_at` and `id` of the last row of the previous page.
+    before: Option<DateTime<Utc>>,
+    before_id: Option<Uuid>,
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -1431,22 +1633,38 @@ pub struct AuditRow {
     created_at: DateTime<Utc>,
 }
 
+/// Newest first. Every filter is optional; a page continues after `before`/`before_id`.
 pub async fn list_audit_log(
     State(pool): State<PgPool>,
     Query(params): Query<AuditQuery>,
 ) -> Result<Json<Vec<AuditRow>>, StatusCode> {
-    let limit = params.limit.unwrap_or(100).min(500);
+    let limit = params.limit.unwrap_or(100).clamp(1, 500);
 
+    // `id` breaks ties between rows written in the same instant, so paging never
+    // skips or repeats one. Without `before_id` the cursor is the time alone.
     let rows = sqlx::query_as::<_, AuditRow>(
         r#"
         SELECT id, admin_email, target_id, action, detail, created_at
         FROM admin_audit_log
         WHERE ($1::uuid IS NULL OR target_id = $1)
-        ORDER BY created_at DESC
-        LIMIT $2
+          AND ($2::text IS NULL OR action = $2)
+          AND ($3::text IS NULL OR admin_email = $3)
+          AND ($4::timestamptz IS NULL OR created_at >= $4)
+          AND ($5::timestamptz IS NULL OR created_at < $5)
+          AND ($6::timestamptz IS NULL
+               OR created_at < $6
+               OR ($7::uuid IS NOT NULL AND created_at = $6 AND id < $7))
+        ORDER BY created_at DESC, id DESC
+        LIMIT $8
         "#,
     )
     .bind(params.target_id)
+    .bind(params.action.as_deref().filter(|s| !s.is_empty()))
+    .bind(params.admin_email.as_deref().filter(|s| !s.is_empty()))
+    .bind(params.from)
+    .bind(params.to)
+    .bind(params.before)
+    .bind(params.before_id)
     .bind(limit)
     .fetch_all(&pool)
     .await
@@ -1456,6 +1674,33 @@ pub async fn list_audit_log(
     })?;
 
     Ok(Json(rows))
+}
+
+#[derive(Serialize)]
+pub struct AuditFacets {
+    actions: Vec<String>,
+    admins: Vec<String>,
+}
+
+/// The values the audit log can be filtered by, for the dashboard's pickers.
+pub async fn audit_log_facets(State(pool): State<PgPool>) -> Result<Json<AuditFacets>, StatusCode> {
+    let failed = |e: sqlx::Error| {
+        error!(error = %e, "Failed to list audit log facets");
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    let actions = sqlx::query_scalar::<_, String>(
+        "SELECT DISTINCT action FROM admin_audit_log ORDER BY action",
+    )
+    .fetch_all(&pool)
+    .await
+    .map_err(failed)?;
+    let admins = sqlx::query_scalar::<_, String>(
+        "SELECT DISTINCT admin_email FROM admin_audit_log ORDER BY admin_email",
+    )
+    .fetch_all(&pool)
+    .await
+    .map_err(failed)?;
+    Ok(Json(AuditFacets { actions, admins }))
 }
 
 // ─── Global churn ─────────────────────────────────────────────────────────────
@@ -3006,6 +3251,102 @@ mod admin_handler_tests {
             .unwrap()
     }
 
+    async fn flag_undeliverable(pool: &PgPool, user: Uuid) {
+        sqlx::query("UPDATE users SET email_undeliverable_at = now() WHERE id = $1")
+            .bind(user)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn undeliverable_list_shows_bounced_live_accounts_only() {
+        let pool = test_pool_or_skip!();
+        let (bounced, fine, deleted) = (seed_user(&pool).await, seed_user(&pool).await, seed_user(&pool).await);
+        flag_undeliverable(&pool, bounced).await;
+        flag_undeliverable(&pool, deleted).await;
+        sqlx::query("UPDATE users SET deleted_at = now() WHERE id = $1")
+            .bind(deleted)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let listed: Vec<Uuid> = list_undeliverable(State(pool.clone()))
+            .await
+            .unwrap()
+            .0
+            .users
+            .into_iter()
+            .map(|u| u.id)
+            .collect();
+        assert!(listed.contains(&bounced));
+        assert!(!listed.contains(&fine) && !listed.contains(&deleted));
+
+        // Proving the address later hides the row, although the flag stays.
+        sqlx::query("UPDATE users SET email_proven_at = now() WHERE id = $1")
+            .bind(bounced)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let after = list_undeliverable(State(pool.clone())).await.unwrap().0;
+        assert!(!after.users.iter().any(|u| u.id == bounced));
+    }
+
+    #[tokio::test]
+    async fn resend_verification_skips_verified_and_refuses_without_mail() {
+        let pool = test_pool_or_skip!();
+        let verified = seed_user(&pool).await;
+        sqlx::query("UPDATE users SET email_proven_at = now() WHERE id = $1")
+            .bind(verified)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let Json(body) = resend_verification(State(pool.clone()), admin(), Path(verified)).await.unwrap();
+        assert_eq!(body["status"], "already_verified");
+
+        assert_eq!(
+            resend_verification(State(pool.clone()), admin(), Path(Uuid::new_v4())).await.err(),
+            Some(StatusCode::NOT_FOUND)
+        );
+
+        // Without a mail transport (the test environment has none) nothing is
+        // sent, and the bounce flag stays so the list still shows the account.
+        if !crate::email::delivery_configured() {
+            let bounced = seed_user(&pool).await;
+            flag_undeliverable(&pool, bounced).await;
+            assert_eq!(
+                resend_verification(State(pool.clone()), admin(), Path(bounced)).await.err(),
+                Some(StatusCode::CONFLICT)
+            );
+            let still_flagged: bool =
+                sqlx::query_scalar("SELECT email_undeliverable_at IS NOT NULL FROM users WHERE id = $1")
+                    .bind(bounced)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert!(still_flagged);
+        }
+    }
+
+    async fn live_sessions(pool: &PgPool, user: Uuid) -> Vec<Uuid> {
+        list_user_sessions(State(pool.clone()), Path(user))
+            .await
+            .unwrap()
+            .0
+            .sessions
+            .into_iter()
+            .map(|s| s.id)
+            .collect()
+    }
+
+    async fn audit_actions_for(pool: &PgPool, user: Uuid) -> Vec<String> {
+        sqlx::query_scalar("SELECT action FROM admin_audit_log WHERE target_id = $1 ORDER BY created_at")
+            .bind(user)
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn patch_user_marks_and_unmarks_a_staff_account() {
         let pool = test_pool_or_skip!();
@@ -3027,5 +3368,246 @@ mod admin_handler_tests {
         .await
         .unwrap();
         assert_eq!(logged, [Some(true), None, Some(false)]);
+    }
+
+    #[tokio::test]
+    async fn admin_ends_one_session_and_audits_it() {
+        let pool = test_pool_or_skip!();
+        let user = seed_user(&pool).await;
+        let device = crate::login_sessions::Device::default();
+        let (a, b) = (
+            crate::login_sessions::open(&pool, user, &device).await.unwrap(),
+            crate::login_sessions::open(&pool, user, &device).await.unwrap(),
+        );
+        let mut live = live_sessions(&pool, user).await;
+        live.sort();
+        let mut both = vec![a, b];
+        both.sort();
+        assert_eq!(live, both);
+
+        let bus = SyncNotifier::new();
+        let mut events = bus.subscribe();
+        let status = end_user_session(State(pool.clone()), admin(), Extension(bus), Path((user, a)))
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(live_sessions(&pool, user).await, [b]);
+        // The event is what closes that device's open sync and terminal streams.
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|e| matches!(
+            e,
+            crate::sync_notifier::SyncEvent::LoginSessionsEnded {
+                user_id,
+                ended: crate::sync_notifier::EndedSessions::One(ended),
+            } if user_id == user && ended == a
+        )));
+        assert_eq!(audit_actions_for(&pool, user).await, ["end_session"]);
+
+        // Ending it again, or a session of someone else, is a 404 and writes nothing.
+        assert_eq!(
+            end_user_session(State(pool.clone()), admin(), notifier(), Path((user, a))).await,
+            Err(StatusCode::NOT_FOUND)
+        );
+        let other = seed_user(&pool).await;
+        assert_eq!(
+            end_user_session(State(pool.clone()), admin(), notifier(), Path((other, b))).await,
+            Err(StatusCode::NOT_FOUND)
+        );
+        assert_eq!(live_sessions(&pool, user).await, [b]);
+        assert_eq!(audit_actions_for(&pool, user).await, ["end_session"]);
+    }
+
+    #[tokio::test]
+    async fn admin_ends_all_sessions_by_moving_the_token_version() {
+        let pool = test_pool_or_skip!();
+        let user = seed_user(&pool).await;
+        let device = crate::login_sessions::Device::default();
+        crate::login_sessions::open(&pool, user, &device).await.unwrap();
+        crate::login_sessions::open(&pool, user, &device).await.unwrap();
+        let version = |pool: PgPool| async move {
+            sqlx::query_scalar::<_, i32>("SELECT token_version FROM users WHERE id = $1")
+                .bind(user)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+        let before = version(pool.clone()).await;
+
+        let bus = SyncNotifier::new();
+        let mut events = bus.subscribe();
+        let status = end_all_user_sessions(State(pool.clone()), admin(), Extension(bus), Path(user))
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(ends_every_login_session(&mut events, user));
+        assert!(live_sessions(&pool, user).await.is_empty());
+        assert_eq!(version(pool.clone()).await, before + 1, "older refresh tokens must stop working");
+        assert_eq!(audit_actions_for(&pool, user).await, ["end_all_sessions"]);
+
+        let stranger = Uuid::new_v4();
+        assert_eq!(
+            end_all_user_sessions(State(pool.clone()), admin(), notifier(), Path(stranger)).await,
+            Err(StatusCode::NOT_FOUND)
+        );
+        assert_eq!(
+            list_user_sessions(State(pool.clone()), Path(stranger)).await.err(),
+            Some(StatusCode::NOT_FOUND)
+        );
+    }
+
+    fn audit_query() -> AuditQuery {
+        AuditQuery {
+            target_id: None,
+            limit: None,
+            action: None,
+            admin_email: None,
+            from: None,
+            to: None,
+            before: None,
+            before_id: None,
+        }
+    }
+
+    /// Writes one audit row per (action, minutes ago) for `admin`. Times come from
+    /// this process's clock, the same one the filter bounds below use.
+    async fn seed_audit(pool: &PgPool, admin: &str, rows: &[(&str, i64)]) {
+        let now = Utc::now();
+        for (action, ago) in rows {
+            sqlx::query(
+                "INSERT INTO admin_audit_log (admin_email, action, created_at) VALUES ($1, $2, $3)",
+            )
+            .bind(admin)
+            .bind(action)
+            .bind(now - chrono::Duration::minutes(*ago))
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    }
+
+    async fn audit_actions(pool: &PgPool, q: AuditQuery) -> Vec<String> {
+        list_audit_log(State(pool.clone()), Query(q))
+            .await
+            .unwrap()
+            .0
+            .into_iter()
+            .map(|r| r.action)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn audit_log_filters_by_action_admin_and_time() {
+        let pool = test_pool_or_skip!();
+        let admin = format!("auditor-{}@test.local", Uuid::new_v4());
+        seed_audit(
+            &pool,
+            &admin,
+            &[("ban", 50), ("unban", 40), ("ban", 30), ("patch_user", 5)],
+        )
+        .await;
+
+        let mine = || AuditQuery {
+            admin_email: Some(admin.clone()),
+            ..audit_query()
+        };
+        assert_eq!(
+            audit_actions(&pool, mine()).await,
+            ["patch_user", "ban", "unban", "ban"]
+        );
+        assert_eq!(
+            audit_actions(
+                &pool,
+                AuditQuery {
+                    action: Some("ban".into()),
+                    ..mine()
+                }
+            )
+            .await,
+            ["ban", "ban"]
+        );
+        // `from` is inclusive, `to` exclusive: 45 to 10 minutes ago holds the middle two.
+        let now = Utc::now();
+        assert_eq!(
+            audit_actions(
+                &pool,
+                AuditQuery {
+                    from: Some(now - chrono::Duration::minutes(45)),
+                    to: Some(now - chrono::Duration::minutes(10)),
+                    ..mine()
+                }
+            )
+            .await,
+            ["ban", "unban"]
+        );
+        // An empty filter value means no filter, as a form with an untouched picker sends it.
+        assert_eq!(
+            audit_actions(
+                &pool,
+                AuditQuery {
+                    action: Some(String::new()),
+                    ..mine()
+                }
+            )
+            .await
+            .len(),
+            4
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_log_pages_without_gaps_or_repeats() {
+        let pool = test_pool_or_skip!();
+        let admin = format!("auditor-{}@test.local", Uuid::new_v4());
+        // Three rows share one instant, so the cursor has to break the tie on id.
+        let at = Utc::now() - chrono::Duration::minutes(3);
+        for _ in 0..3 {
+            sqlx::query("INSERT INTO admin_audit_log (admin_email, action, created_at) VALUES ($1, 'tie', $2)")
+                .bind(&admin)
+                .bind(at)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        seed_audit(&pool, &admin, &[("old", 60), ("new", 1)]).await;
+
+        let mut seen = Vec::new();
+        let mut cursor: Option<(DateTime<Utc>, Uuid)> = None;
+        loop {
+            let page = list_audit_log(
+                State(pool.clone()),
+                Query(AuditQuery {
+                    admin_email: Some(admin.clone()),
+                    limit: Some(2),
+                    before: cursor.map(|c| c.0),
+                    before_id: cursor.map(|c| c.1),
+                    ..audit_query()
+                }),
+            )
+            .await
+            .unwrap()
+            .0;
+            if page.is_empty() {
+                break;
+            }
+            cursor = page.last().map(|r| (r.created_at, r.id));
+            seen.extend(page.into_iter().map(|r| (r.action, r.id)));
+        }
+        let actions: Vec<_> = seen.iter().map(|(a, _)| a.as_str()).collect();
+        assert_eq!(actions, ["new", "tie", "tie", "tie", "old"]);
+        let mut ids: Vec<_> = seen.iter().map(|(_, id)| *id).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 5, "a page repeated a row");
+    }
+
+    #[tokio::test]
+    async fn audit_log_facets_list_distinct_actions_and_admins() {
+        let pool = test_pool_or_skip!();
+        let admin = format!("auditor-{}@test.local", Uuid::new_v4());
+        let action = format!("facet_{}", Uuid::new_v4().simple());
+        seed_audit(&pool, &admin, &[(action.as_str(), 2), (action.as_str(), 1)]).await;
+
+        let facets = audit_log_facets(State(pool.clone())).await.unwrap().0;
+        assert_eq!(facets.actions.iter().filter(|a| **a == action).count(), 1);
+        assert_eq!(facets.admins.iter().filter(|a| **a == admin).count(), 1);
     }
 }

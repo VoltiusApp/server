@@ -70,6 +70,10 @@ fn secret() -> Vec<u8> {
         .into_bytes()
 }
 
+fn sign<T: Serialize>(claims: &T) -> Result<String, jsonwebtoken::errors::Error> {
+    encode(&Header::default(), claims, &EncodingKey::from_secret(&secret())?)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn create_access_token(
     user_id: Uuid,
@@ -99,11 +103,7 @@ pub fn create_access_token(
         seat_team: plan.seat_team,
         sid,
     };
-    encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(&secret()),
-    )
+    sign(&claims)
 }
 
 pub const PENDING_SECOND_FACTOR: &str = "2fa_pending";
@@ -135,11 +135,7 @@ fn bare_token(
         seat_team: None,
         sid,
     };
-    encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(&secret()),
-    )
+    sign(&claims)
 }
 
 pub fn create_refresh_token(
@@ -163,7 +159,7 @@ pub fn validate_token(
 ) -> Result<Claims, jsonwebtoken::errors::Error> {
     let data = decode::<Claims>(
         token,
-        &DecodingKey::from_secret(&secret()),
+        &DecodingKey::from_secret(&secret())?,
         &Validation::default(),
     )?;
     if data.claims.kind != expected_kind {
@@ -172,6 +168,17 @@ pub fn validate_token(
         ));
     }
     Ok(data.claims)
+}
+
+/// The `sub` of a token whose signature was not checked: for logs only, never for access.
+pub fn unverified_subject(token: &str) -> Option<Uuid> {
+    #[derive(Deserialize)]
+    struct Subject {
+        sub: Uuid,
+    }
+    jsonwebtoken::dangerous::insecure_decode_claims::<Subject>(token)
+        .ok()
+        .map(|claims| claims.sub)
 }
 
 #[cfg(test)]
@@ -207,7 +214,7 @@ pub(crate) mod tests {
                 is_admin: false,
                 is_banned: false,
             },
-            &EncodingKey::from_secret(secret.as_bytes()),
+            &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
         )
         .unwrap()
     }
@@ -302,5 +309,13 @@ pub(crate) mod tests {
         assert_eq!(claims.billing_tier(), "free");
         assert_eq!(claims.seat_team, Some(seat));
         assert!(!claims.owns_teams_plan());
+    }
+
+    #[test]
+    fn unverified_subject_reads_any_signature() {
+        let user_id = Uuid::new_v4();
+        let token = legacy_token(user_id, "refresh", "some-other-secret");
+        assert_eq!(unverified_subject(&token), Some(user_id));
+        assert_eq!(unverified_subject("not.a.jwt"), None);
     }
 }
