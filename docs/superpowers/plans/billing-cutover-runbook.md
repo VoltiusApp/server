@@ -11,7 +11,7 @@ Facts that drive the order:
 - Web and docs may follow the server. The app ships in its next release; old apps keep working (they read neutral routes and `has_ls_subscription`).
 - LS keeps processing until 2027-03-31 as long as step 5 has not run. Step 5 is the point of no return.
 - The server has no LS webhook route any more; LS events cannot touch a row.
-- SELF-HOST TRAP. The server runs in self-host mode (all billing gates open, billing routes answer 503 `BILLING_DISABLED`) whenever `STRIPE_SECRET_KEY` is empty. The production tree `~/fourretout/voltius-server` runs its own checked-out `compose.prod.yml`; on origin/main that file passes only `LEMONSQUEEZY_*` and `LS_VARIANT_*`, not the Stripe variables. So the new binary with an old compose file has no Stripe key and goes self-hosted; the old binary with a new compose file and no `LEMONSQUEEZY_API_KEY` does the same. The compose file and `SERVER_TAG` must always move together, in both directions.
+- SELF-HOST TRAP. The server runs in self-host mode (all billing gates open, billing routes answer 503 `BILLING_DISABLED`) whenever `STRIPE_SECRET_KEY` is empty (the gate is `block_when_self_hosted`, wrapped around the Stripe webhook and the billing mutation routes; the plain `GET /v1/billing/subscription` sits behind auth and is not a self-host detector). The production tree `~/fourretout/voltius-server` runs its own checked-out `compose.prod.yml`; on origin/main that file passes only `LEMONSQUEEZY_*` and `LS_VARIANT_*`, not the Stripe variables. So the new binary with an old compose file has no Stripe key and goes self-hosted; the old binary with a new compose file and no `LEMONSQUEEZY_API_KEY` does the same. The compose file and `SERVER_TAG` must always move together, in both directions.
 - The startup guard (`startup_misconfiguration` in `src/billing/config.rs`) refuses to start only when `LEMONSQUEEZY_API_KEY` is set AND `STRIPE_SECRET_KEY` is unset. It does not protect against the trap above inside the container; compose `:?` guards on the new file are the real protection.
 - Deploy mechanics are in `docs/runbooks/deploy-server.md`. Deploy `sha-<short>`, never `latest`.
 
@@ -19,7 +19,7 @@ Branches: server `feat/stripe-managed-payments`, admin-dashboard `feat/stripe-bi
 
 Plan 2 sandbox results: the "Plan 2 results" section of `docs/superpowers/plans/billing-release-gate.md` is added by plan-2 Task 5 (sandbox validation). Read it, plus "Plan 2 spike", before step 3.
 
-Shared check, called "NOT-SELF-HOSTED CHECK" below (run after EVERY recreate, deploy or rollback):
+Shared check, called "NOT-SELF-HOSTED CHECK" below (run after EVERY recreate, deploy or rollback). The pass/fail test is the env test; the HTTP calls only show the server is up and the auth layer works:
 
 ```sh
 curl -fsS http://127.0.0.1:14372/health
@@ -27,7 +27,16 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:14372/v1/billing/subsc
 docker exec voltius-server sh -c 'test -n "$STRIPE_SECRET_KEY" && echo set'
 ```
 
-Health must be 200. The unauthenticated billing call must be 401 (401 = route registered, secrets loaded; 503 `BILLING_DISABLED` = SELF-HOSTED, roll back immediately; 404 = route missing from the image; 500 = a blank secret). The last command must print `set` after the cutover deploy. After a rollback to the old binary it prints nothing and instead `LEMONSQUEEZY_API_KEY` must be set (check the same way with `LEMONSQUEEZY_API_KEY`), and the billing call must still be 401.
+Pass/fail: after the cutover deploy the `docker exec` line must print `set`. Add an unauthenticated, unsigned `curl -s -o /dev/null -w '%{http_code}
+' -X POST http://127.0.0.1:14372/v1/webhooks/stripe`: it must answer 4xx (bad or missing signature), NOT 503 (503 = self-hosted, roll back). The `/health` 200 and the 401 on `/v1/billing/subscription` only mean the server is up and auth works (404 = route missing from the image, 500 = a blank secret).
+
+After a rollback to the old binary, run the same checks with `LEMONSQUEEZY_API_KEY` in the env test and POST `/v1/webhooks/lemonsqueezy` (expect 4xx, not 503), PLUS an authenticated request that touches the database: the admin dashboard home loads, or `GET /v1/billing/subscription` with a real session returns 200. A 401 or health 200 alone proves nothing after a rollback (see step 3 rollback).
+
+Also check the product lists are non-empty without printing them:
+
+```sh
+docker exec voltius-server sh -c 'for v in BILLING_PRODUCT_PRO BILLING_PRODUCT_TEAMS BILLING_PRODUCT_BUSINESS; do eval "test -n \"\$$v\"" && echo "$v set" || echo "$v EMPTY"; done'
+```
 
 ## Step 0: Exit risk accepted [DONE]
 
@@ -57,7 +66,7 @@ Action: owner edits `.env.prod` himself (nobody else reads or prints it; edit in
 - `BILLING_PRICE_PRO_MONTHLY`, `BILLING_PRICE_PRO_YEARLY`, `BILLING_PRICE_TEAMS_MONTHLY`, `BILLING_PRICE_TEAMS_YEARLY`, `BILLING_PRICE_BUSINESS_MONTHLY`, `BILLING_PRICE_BUSINESS_YEARLY` (six live USD price ids, all `:?` guarded)
 - `BILLING_PRODUCT_PRO`, `BILLING_PRODUCT_TEAMS`, `BILLING_PRODUCT_BUSINESS`: the Toolkit copied the catalog with one Stripe product per LS variant (6 products, see "Catalog facts" in `billing-release-gate.md`). Each variable lists that plan's monthly and yearly product ids, comma-separated.
 - `BILLING_RETURN_URL` (default `https://app.voltius.app/account`)
-- KEEP every `LEMONSQUEEZY_*` and `LS_VARIANT_*` value in `.env.prod`. They are harmless to the new binary (it only refuses to start when the LS key is set and `STRIPE_SECRET_KEY` is unset) and are needed for a rollback.
+- KEEP every `LEMONSQUEEZY_*` and `LS_VARIANT_*` value in `.env.prod`. The new compose file does not pass them to the container, so they have no effect on the new binary; they are kept only so the rollback (step 3) can start the old binary.
 - `SERVER_TAG` is set at step 3.
 
 Verify: owner reads each id against the live dashboard: right plan and interval, USD, live mode (not sandbox ids from `acct_1UjIWQEhMj99zb8w`); for each `BILLING_PRODUCT_*` both live product ids of the plan are listed.
@@ -80,7 +89,7 @@ Rollback: nothing is deployed yet; production is unchanged.
 
 - [ ] GO (owner)
 
-Pre-checks (read-only): `git -C <server clone> diff --stat <deployed-sha>..sha-<short>` and confirm new migrations are forward-compatible with the previous binary (they run at startup and a rollback does not undo them). Record the current `SERVER_TAG` and the deployed commit of the deployment tree (`git -C ~/fourretout/voltius-server rev-parse HEAD`).
+Pre-checks (read-only): `git -C <server clone> diff --stat <deployed-git-sha>..<new-git-sha>` (git shas, not image tags). Migration 077 renames `ls_*` columns to `billing_*`: it is NOT forward-compatible with the old binary. Once it has run, the old binary (origin/main) fails every authenticated request (`src/routes/auth.rs:201`, `src/entitlement.rs:34` query `ls_subscription_id`) even though `db.rs` sets `set_ignore_missing(true)` so it starts and `/health` returns 200. Record the current `SERVER_TAG` and the deployed commit of the deployment tree (`git -C ~/fourretout/voltius-server rev-parse HEAD`). Take a DB dump right before the deploy with the owner's usual DB backup (no command is documented in the repo; do not improvise a container name) and keep it as the rollback reference.
 
 Action (owner's usual deploy, `docs/runbooks/deploy-server.md`, with the extra compose step):
 1. Bring the deployment tree's tracked files to the deployed commit (owner's usual git pull of main in `~/fourretout/voltius-server`), so `compose.prod.yml` is the new one. Confirm the Stripe variables resolve, printing names only:
@@ -94,13 +103,28 @@ Action (owner's usual deploy, `docs/runbooks/deploy-server.md`, with the extra c
 2. Pull, set `SERVER_TAG=sha-<short>` in `.env.prod`, recreate with `--env-file .env.prod`, wait for health.
 
 Verify:
-- NOT-SELF-HOSTED CHECK (shared check above): health 200, unauthenticated billing 401, `set` printed.
+- NOT-SELF-HOSTED CHECK (shared check above): the `docker exec` env test prints `set`, the unsigned Stripe webhook POST answers 4xx not 503, health 200, unauthenticated billing 401, `BILLING_PRODUCT_*` all set.
 - `docker inspect voltius-server --format '{{.Image}}'` matches the manifest digest; if a migration shipped, the `_sqlx_migrations` query from `deploy-server.md` shows `success`.
 - Read-only look at the customer: admin dashboard user page, or `SELECT subscription_tier, billing_provider, subscription_renews_at FROM users WHERE email = '<customer email>'` shows pro, `lemonsqueezy`, renewal 2027-12-05.
 - Stripe dashboard test event: reachability only.
 - Re-pack the secrets bundle (`bootstrap-host.md`, "The secrets bundle") once the checks pass: it carries `.env.prod`, and `ansible/migrate.yml` refuses a host whose bundle disagrees with the running image.
 
-Rollback: revert the tree's `compose.prod.yml` to the previous commit AND set `SERVER_TAG` back to the old tag together, then recreate; run the NOT-SELF-HOSTED CHECK in its post-rollback form (401 and the LS key present); re-pack the secrets bundle. The LS values kept in `.env.prod` make this work. LS still processes until 2027-03-31 as long as step 5 has not run. Migrations stay applied.
+Rollback (only while no Stripe subscription exists, i.e. before step 5; afterwards it needs a manual owner decision, because the down migration cannot keep `billing_provider='stripe'` rows: `DROP COLUMN billing_provider` loses them). A rollback must revert the schema too, or every user is locked out. In order:
+1. Stop the new server container.
+2. Revert 077 (its down section is commented out in `migrations/077_billing_provider_neutral.sql`; run exactly this, paused to past_due is not reverted):
+   ```sql
+   UPDATE users SET billing_subscription_status = 'on_trial' WHERE billing_subscription_status = 'trialing';
+   ALTER TABLE users DROP COLUMN billing_provider;
+   ALTER TABLE users RENAME COLUMN billing_price_id TO ls_variant_id;
+   ALTER TABLE users RENAME COLUMN billing_subscription_status TO ls_subscription_status;
+   ALTER TABLE users RENAME COLUMN billing_subscription_id TO ls_subscription_id;
+   ALTER TABLE users RENAME COLUMN billing_customer_id TO ls_customer_id;
+   DELETE FROM _sqlx_migrations WHERE version = 77;
+   ```
+   Any later migration shipped in the same release must be reverted the same way; the pre-deploy dump is the reference. If in doubt, restore the dump instead.
+3. Revert the tree's `compose.prod.yml` to the previous commit AND set `SERVER_TAG` back to the old tag together, then recreate. The kept `LEMONSQUEEZY_*` values are what let the old binary start in billing mode.
+4. NOT-SELF-HOSTED CHECK in its post-rollback form (including the authenticated request); re-pack the secrets bundle.
+LS still processes until 2027-03-31 as long as step 5 has not run. Note: `docs/runbooks/deploy-server.md` ("A rollback reverts the binary, never the schema", lines 116-118) does not hold for this release.
 
 ## Step 4: Other deploys
 
