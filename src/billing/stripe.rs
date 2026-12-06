@@ -278,6 +278,120 @@ pub async fn update_quantity(
     .await
 }
 
+#[allow(dead_code)]
+pub struct UpgradeParams<'a> {
+    pub sub_id: &'a str,
+    pub item_id: &'a str,
+    pub price_id: &'a str,
+    pub quantity: u32,
+    pub proration_date: i64,
+}
+
+#[allow(dead_code)]
+pub struct Card {
+    pub brand: String,
+    pub last4: String,
+}
+
+#[allow(dead_code)]
+pub async fn preview_upgrade(p: &UpgradeParams<'_>) -> Result<Value, StripeError> {
+    let f = [
+        ("subscription", p.sub_id.to_string()),
+        ("subscription_details[items][0][id]", p.item_id.to_string()),
+        (
+            "subscription_details[items][0][price]",
+            p.price_id.to_string(),
+        ),
+        (
+            "subscription_details[items][0][quantity]",
+            p.quantity.to_string(),
+        ),
+        (
+            "subscription_details[proration_behavior]",
+            "always_invoice".into(),
+        ),
+        (
+            "subscription_details[proration_date]",
+            p.proration_date.to_string(),
+        ),
+    ];
+    request(
+        reqwest::Method::POST,
+        "/v1/invoices/create_preview",
+        Some(&f),
+    )
+    .await
+}
+
+#[allow(dead_code)]
+pub async fn apply_upgrade(p: &UpgradeParams<'_>) -> Result<Value, StripeError> {
+    let f = [
+        ("items[0][id]", p.item_id.to_string()),
+        ("items[0][price]", p.price_id.to_string()),
+        ("items[0][quantity]", p.quantity.to_string()),
+        ("proration_behavior", "always_invoice".into()),
+        ("proration_date", p.proration_date.to_string()),
+        ("payment_behavior", "pending_if_incomplete".into()),
+        ("expand[]", "latest_invoice".into()),
+    ];
+    request(
+        reqwest::Method::POST,
+        &format!("/v1/subscriptions/{}", p.sub_id),
+        Some(&f),
+    )
+    .await
+}
+
+#[allow(dead_code)]
+pub async fn get_price(id: &str) -> Result<Value, StripeError> {
+    request(reqwest::Method::GET, &format!("/v1/prices/{id}"), None).await
+}
+
+#[allow(dead_code)]
+fn card_of(pm: &Value) -> Option<Card> {
+    Some(Card {
+        brand: pm["card"]["brand"].as_str()?.to_string(),
+        last4: pm["card"]["last4"].as_str()?.to_string(),
+    })
+}
+
+#[allow(dead_code)]
+async fn resolve_card(pm: &Value) -> Result<Option<Card>, StripeError> {
+    match pm {
+        Value::String(id) => {
+            let v = request(
+                reqwest::Method::GET,
+                &format!("/v1/payment_methods/{id}"),
+                None,
+            )
+            .await?;
+            Ok(card_of(&v))
+        }
+        Value::Object(_) => Ok(card_of(pm)),
+        _ => Ok(None),
+    }
+}
+
+#[allow(dead_code)]
+pub async fn card_on_file(sub: &Value) -> Result<Option<Card>, StripeError> {
+    if let Some(card) = resolve_card(&sub["default_payment_method"]).await? {
+        return Ok(Some(card));
+    }
+    let Some(customer) = sub["customer"]
+        .as_str()
+        .or_else(|| sub["customer"]["id"].as_str())
+    else {
+        return Ok(None);
+    };
+    let c = request(
+        reqwest::Method::GET,
+        &format!("/v1/customers/{customer}"),
+        None,
+    )
+    .await?;
+    resolve_card(&c["invoice_settings"]["default_payment_method"]).await
+}
+
 pub async fn set_cancel_at_period_end(sub_id: &str, cancel: bool) -> Result<Value, StripeError> {
     let f = [("cancel_at_period_end", cancel.to_string())];
     request(
@@ -519,6 +633,131 @@ pub(crate) mod tests {
         let b = form(&c[3].2);
         assert!(has(&b, "items[0][quantity]", "2"));
         assert!(has(&b, "proration_behavior", "create_prorations"));
+    }
+
+    fn upgrade<'a>() -> UpgradeParams<'a> {
+        UpgradeParams {
+            sub_id: "sub_1",
+            item_id: "si_1",
+            price_id: "price_t",
+            quantity: 3,
+            proration_date: 1800000000,
+        }
+    }
+
+    #[tokio::test]
+    async fn preview_upgrade_posts_subscription_details() {
+        let _g = EnvLockGuard(env_lock());
+        let (base, cap) = mock(200, r#"{"amount_due":5395}"#).await;
+        setup(&base);
+        let v = preview_upgrade(&upgrade()).await.unwrap();
+        teardown();
+        assert_eq!(v["amount_due"], 5395);
+        let c = cap.lock().unwrap();
+        assert_eq!(c[0].0, "/v1/invoices/create_preview");
+        let f = form(&c[0].2);
+        for (k, v) in [
+            ("subscription", "sub_1"),
+            ("subscription_details[items][0][id]", "si_1"),
+            ("subscription_details[items][0][price]", "price_t"),
+            ("subscription_details[items][0][quantity]", "3"),
+            ("subscription_details[proration_behavior]", "always_invoice"),
+            ("subscription_details[proration_date]", "1800000000"),
+        ] {
+            assert!(has(&f, k, v), "missing {k}={v}");
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_upgrade_swaps_price_and_invoices_now() {
+        let _g = EnvLockGuard(env_lock());
+        let (base, cap) = mock(200, r#"{"id":"sub_1"}"#).await;
+        setup(&base);
+        apply_upgrade(&upgrade()).await.unwrap();
+        teardown();
+        let c = cap.lock().unwrap();
+        assert_eq!(c[0].0, "/v1/subscriptions/sub_1");
+        let f = form(&c[0].2);
+        for (k, v) in [
+            ("items[0][id]", "si_1"),
+            ("items[0][price]", "price_t"),
+            ("items[0][quantity]", "3"),
+            ("proration_behavior", "always_invoice"),
+            ("proration_date", "1800000000"),
+            ("payment_behavior", "pending_if_incomplete"),
+            ("expand[]", "latest_invoice"),
+        ] {
+            assert!(has(&f, k, v), "missing {k}={v}");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_price_fetches_price() {
+        let _g = EnvLockGuard(env_lock());
+        let (base, cap) = mock(200, r#"{"id":"price_t","currency":"usd"}"#).await;
+        setup(&base);
+        let v = get_price("price_t").await.unwrap();
+        teardown();
+        assert_eq!(v["currency"], "usd");
+        assert_eq!(cap.lock().unwrap()[0].0, "/v1/prices/price_t");
+    }
+
+    const PM_VISA: &str = r#"{"id":"pm_1","card":{"brand":"visa","last4":"4242"}}"#;
+
+    #[tokio::test]
+    async fn card_on_file_prefers_subscription_default() {
+        let _g = EnvLockGuard(env_lock());
+        let (base, cap) =
+            mock_routes(vec![("/v1/payment_methods/pm_1".into(), PM_VISA.into())]).await;
+        setup(&base);
+        let sub = serde_json::json!({"customer":"cus_1","default_payment_method":"pm_1"});
+        let card = card_on_file(&sub).await.unwrap().unwrap();
+        let expanded = serde_json::json!({"default_payment_method":
+            {"id":"pm_2","card":{"brand":"mastercard","last4":"4444"}}});
+        let card2 = card_on_file(&expanded).await.unwrap().unwrap();
+        teardown();
+        assert_eq!((card.brand.as_str(), card.last4.as_str()), ("visa", "4242"));
+        assert_eq!(card2.last4, "4444");
+        let c = cap.lock().unwrap();
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].0, "GET /v1/payment_methods/pm_1");
+    }
+
+    #[tokio::test]
+    async fn card_on_file_falls_back_to_customer() {
+        let _g = EnvLockGuard(env_lock());
+        let (base, cap) = mock_routes(vec![
+            (
+                "/v1/customers/cus_1".into(),
+                r#"{"invoice_settings":{"default_payment_method":"pm_1"}}"#.into(),
+            ),
+            ("/v1/payment_methods/pm_1".into(), PM_VISA.into()),
+        ])
+        .await;
+        setup(&base);
+        let sub = serde_json::json!({"customer":"cus_1","default_payment_method":null});
+        let card = card_on_file(&sub).await;
+        teardown();
+        assert_eq!(card.unwrap().unwrap().last4, "4242");
+        let c = cap.lock().unwrap();
+        assert_eq!(c[0].0, "GET /v1/customers/cus_1");
+        assert_eq!(c[1].0, "GET /v1/payment_methods/pm_1");
+    }
+
+    #[tokio::test]
+    async fn card_on_file_none_when_absent() {
+        let _g = EnvLockGuard(env_lock());
+        let (base, _) = mock_routes(vec![(
+            "/v1/customers/cus_1".into(),
+            r#"{"invoice_settings":{"default_payment_method":null}}"#.into(),
+        )])
+        .await;
+        setup(&base);
+        let with_customer = card_on_file(&serde_json::json!({"customer":"cus_1"})).await;
+        let bare = card_on_file(&serde_json::json!({})).await;
+        teardown();
+        assert!(with_customer.unwrap().is_none());
+        assert!(bare.unwrap().is_none());
     }
 
     #[tokio::test]
