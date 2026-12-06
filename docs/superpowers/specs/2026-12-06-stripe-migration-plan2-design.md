@@ -268,10 +268,11 @@ for the owner's go:
   USD; the spike records the currency of a Toolkit-migrated sub and whether MP
   checkout ever bills in another currency. A sub whose currency has no
   configured price → 409 `UNSUPPORTED_CURRENCY` (no Stripe call).
-- **Stripe trial.** Our checkout never creates trials; Stripe `trialing` can
-  only come from a migrated LS trial (none exist today). Upgrade during a
-  Stripe trial → 409 `TRIAL_ACTIVE` ("upgrade when your trial ends or contact
-  us"). The card-free app-side Teams trial has no Stripe sub and keeps using
+- **Stripe trial.** Our checkout never creates trials, but a migrated paying
+  LS subscription may show as Stripe `trialing` until its next renewal (the
+  Toolkit carries the renewal date as a trial period, plan-1 spec §5). Upgrade
+  during a Stripe trial → 409 `TRIAL_ACTIVE`; the copy is neutral ("Plan
+  changes open after your next renewal, or contact us."). The card-free app-side Teams trial has no Stripe sub and keeps using
   checkout.
 - **Business is per seat** (`PER_SEAT_PLANS` = teams, business; floor 3): the
   seat stepper and both floors apply to Business; Teams → Business keeps the

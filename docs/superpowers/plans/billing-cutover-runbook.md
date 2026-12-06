@@ -11,7 +11,7 @@ Facts that drive the order:
 - Web and docs may follow the server. The app ships in its next release; old apps keep working (they read neutral routes and `has_ls_subscription`).
 - LS keeps processing until 2027-03-31 as long as step 5 has not run. Step 5 is the point of no return.
 - The server has no LS webhook route any more; LS events cannot touch a row.
-- SELF-HOST TRAP. The server runs in self-host mode (all billing gates open, billing routes answer 503 `BILLING_DISABLED`) whenever `STRIPE_SECRET_KEY` is empty (the gate is `block_when_self_hosted`, wrapped around the Stripe webhook and the billing mutation routes; the plain `GET /v1/billing/subscription` sits behind auth and is not a self-host detector). The production tree `~/fourretout/voltius-server` runs its own checked-out `compose.prod.yml`; on origin/main that file passes only `LEMONSQUEEZY_*` and `LS_VARIANT_*`, not the Stripe variables. So the new binary with an old compose file has no Stripe key and goes self-hosted; the old binary with a new compose file and no `LEMONSQUEEZY_API_KEY` does the same. The compose file and `SERVER_TAG` must always move together, in both directions.
+- SELF-HOST TRAP. The server runs in self-host mode (all billing gates open, billing routes answer 503 with body `{"error":"BILLING_DISABLED","self_hosted":true}`) whenever `STRIPE_SECRET_KEY` is empty (the gate is `block_when_self_hosted`, wrapped around the Stripe webhook and the billing mutation routes; the plain `GET /v1/billing/subscription` sits behind auth and is not a self-host detector). The production tree `~/fourretout/voltius-server` runs its own checked-out `compose.prod.yml`; on origin/main that file passes only `LEMONSQUEEZY_*` and `LS_VARIANT_*`, not the Stripe variables. So the new binary with an old compose file has no Stripe key and goes self-hosted; the old binary with a new compose file and no `LEMONSQUEEZY_API_KEY` does the same. The compose file and `SERVER_TAG` must always move together, in both directions.
 - The startup guard (`startup_misconfiguration` in `src/billing/config.rs`) refuses to start only when `LEMONSQUEEZY_API_KEY` is set AND `STRIPE_SECRET_KEY` is unset. It does not protect against the trap above inside the container; compose `:?` guards on the new file are the real protection.
 - Deploy mechanics are in `docs/runbooks/deploy-server.md`. Deploy `sha-<short>`, never `latest`.
 
@@ -141,6 +141,7 @@ LS still processes until 2027-03-31 as long as step 5 has not run. Note: `docs/r
 ## Step 4: Other deploys
 
 - [ ] GO (owner) 4a: admin dashboard, immediately after step 3 (same sitting)
+- [ ] PRE-CHECK (must pass before 4b GO): confirm the merchant-of-record entity named on the privacy page ("Stripe Payments Europe, Ltd.") against Stripe's Managed Payments terms; fix the page if it differs.
 - [ ] GO (owner) 4b: web (`feat/stripe-billing`) and docs (`docs/stripe-billing`)
 - [ ] GO (owner) 4c: send the 14-day customer notice; record the date sent: ____ (earliest step 5b date = this date + 14 days: ____). The owner's personal email (previously step 8) can serve as this notice so the customer receives one message: it says payments move to Stripe, same plan and price, same renewal date 2027-12-05, nothing to do. Send it only after 4a and 4b are live.
 
@@ -204,8 +205,8 @@ Verify: the key no longer authenticates; the account is gone. Rollback: none (sa
 - [ ] GO (owner)
 
 - First live fees: check the 1.5 % Managed Payments promo is applied (undocumented); if not, contact Stripe support.
-- From the plan-2 Task 7 review: confirm the merchant-of-record entity named on the privacy page ("Stripe Payments Europe, Ltd.") against Stripe's Managed Payments terms; fix the page if it differs.
-- Confirm no dev or staging DB applied the old migration 077.
+- Confirm no dev or staging DB applied the old migration 077, nor a pre-`billing_interval` version of migration 078 (078 was edited on the branch); reset or recreate any such DB before running this branch. Prod never ran either. This is a pre-deploy concern: check it before step 3.
+- Watch a customer cancelling via the Managed Payments portal while a downgrade schedule is active: check the schedule is released or cancelled consistently and the webhook cleared `billing_scheduled_*` in the DB; if not, fix by hand in Stripe.
 - Watch the first real scheduled downgrade (the sandbox cannot simulate the renewal). Before its `effective_at` (admin user page "Scheduled", or `billing_scheduled_at`): the Stripe subscription has a schedule with two phases, phase 0 the current price and quantity ending at the period end, phase 1 the lower price, `iterations` 1, both `proration_behavior` none, `end_behavior` release. After the renewal: the renewal invoice amount equals the lower price (times the scheduled seats, plus tax) with no proration line and no credit; the `customer.subscription.updated` webhook moved `subscription_tier` to the scheduled tier and cleared `billing_scheduled_*`; the payment method carried over (invoice paid); a Pro target's team members lost access as for any tier drop. If the invoice or tier is wrong, fix the subscription in Stripe by hand before the customer notices, and stop offering self-serve downgrades until understood.
 
 ## Remaining items from plan 1 relevant to cutover
@@ -213,8 +214,8 @@ Verify: the key no longer authenticates; the account is gone. Rollback: none (sa
 - Compose `:?` guards on the new file, not the binary, are the prod guard for missing Stripe variables (see the self-host trap).
 - After the Toolkit run, count `lemonsqueezy` rows with a subscription id = 0 (step 6) and relink leftovers by hand.
 - Live endpoint pinned to `2025-03-31.basil` (step 1).
-- Deleting an account during an incomplete payment may return 502 (Stripe refuses `cancel_at_period_end` on incomplete); not reachable through Checkout.
+- Deleting an account during an incomplete or pending payment answers 409 `PAYMENT_PENDING` (account deletion guard).
 - Unknown: how long SEPA stays `incomplete`; if days, `effective_tier` treats any linked sub as paid and must be fixed.
 - No plan-change portal under MP: upgrades use the new upgrade endpoint; downgrades are scheduled at renewal by `POST /v1/billing/downgrade` (subscription schedule; never `/cancel` a schedule, it cancels the subscription).
-- Seats can be reduced below member count and new teams show `seat_plan='free'` until reconcile (both pre-existing).
+- Seat decrease below the member count is refused with 422 `SEATS_BELOW_MEMBERS` (body carries `used`); new teams still show `seat_plan='free'` until reconcile (pre-existing).
 - Cosmetic and race items (sync_subscription last-writer-wins, admin counts include incomplete, repo-wide `cargo fmt` PR) are not cutover blockers.
