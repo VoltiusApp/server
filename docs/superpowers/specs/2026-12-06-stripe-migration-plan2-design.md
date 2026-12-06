@@ -282,6 +282,61 @@ for the owner's go:
   charge (double-charge guard), and in Stripe that one subscription exists.
 - **Exit risk — decided (owner, 2026-12-06).** Stripe's support assistant, citing the docs, confirmed: no automatic conversion of MP subscriptions to plain Billing (customer must reconfirm the payment method in the portal), and Link-saved credentials are excluded from PAN exports. The owner keeps Managed Payments anyway: no tax/VAT paperwork is worth more than card portability. Exit path if ever needed: each subscriber reconfirms their card, renewal date kept. Runbook step 0 becomes "decision recorded" (done), no longer blocking. The 1.5 % promo is not documented: check the first live fees.
 
+### 8. Downgrade at renewal (added 2026-12-06, owner GO)
+
+The owner asked for self-serve plan downgrades. The common SaaS form is used: the customer keeps what they paid for until the end of the current period, then the subscription continues on the lower plan at the lower price. Nothing is refunded and no credit is issued. Cancelling remains the existing "Cancel subscription" (access until the period end, then Free).
+
+**Mechanism (spike "Plan 2 spike: downgrade at renewal", commit 6bf4a24).** MP accepts Subscription Schedules:
+1. `POST /v1/subscription_schedules` with `from_subscription=<sub>`.
+2. `POST /v1/subscription_schedules/{id}` with two phases:
+   - phase 0: the current item (same price, same quantity), `end_date=<items.data[0].current_period_end>`, `proration_behavior=none`;
+   - phase 1: the target price, quantity (1 for Pro, chosen seats for Teams/Business), `iterations=1`, `proration_behavior=none`;
+   - `end_behavior=release`.
+3. Cancelling the scheduled change is `POST /v1/subscription_schedules/{id}/release`. Never call `/cancel` on a schedule: it cancels the subscription.
+
+The alternative, changing the price now with `proration_behavior=none`, is rejected: it takes the paid seats/tier away immediately.
+
+**Server.**
+- `POST /v1/billing/downgrade` with body `{plan: "pro"|"teams", seats?: u32}`:
+  - Same eligibility chain as the upgrade routes: self-hosted, LS row, `PLAN_MANAGED`, `NO_SUBSCRIPTION`, `PAYMENT_PENDING`, `RESUME_FIRST`, `TRIAL_ACTIVE`, `UNSUPPORTED_CURRENCY`.
+  - Target must be strictly below the stored tier, otherwise 422 `NOT_A_DOWNGRADE`. Free is not a target: that is cancellation.
+  - Per-seat target: seats default to the current quantity. They must be `MIN_SEATS..=MAX_SEATS` and `>= owner_seats_used`, otherwise 422 `SEATS_BELOW_MEMBERS {used}`.
+  - Pro target with team members: allowed. The response carries `members_losing_access: n`, which the UI shows before confirming. What happens to members at renewal is the existing behaviour when an owner's tier drops; it is not changed here.
+  - Same billing interval; price from the configured prices for the target tier.
+  - If a schedule already exists on the sub (`sub.schedule` non-null), it is released first and a new one created. Changing the target is therefore "schedule again".
+  - DB: new nullable columns `billing_scheduled_tier`, `billing_scheduled_seats`, `billing_scheduled_at` (the `current_period_end`). They are set by the route after Stripe succeeds.
+  - Audit row `billing_downgrade_scheduled`.
+  - Response: the `get_subscription` output.
+- `DELETE /v1/billing/downgrade` releases the schedule, clears the columns, writes audit `billing_downgrade_cancelled`, and returns 200 with `get_subscription`. When nothing is scheduled it returns 404 `NO_SCHEDULED_CHANGE`.
+- `get_subscription` gains `scheduled_change: {plan, seats, effective_at} | null`, read from the columns.
+- Webhooks:
+  - `customer.subscription.updated` already maps the new price to a tier at renewal. When the stored tier equals `billing_scheduled_tier` after persisting, clear the scheduled columns.
+  - `subscription_schedule.released`, `.canceled` and `.completed` (add to the endpoint's event list and the runbook) clear the columns when the schedule id matches the sub. The sub's `schedule` field being null after a `customer.subscription.updated` also clears them.
+  - `customer.subscription.deleted` clears them.
+- Interactions:
+  - Upgrade preview/apply while a change is scheduled → 409 `DOWNGRADE_SCHEDULED`. The UI offers "Cancel the scheduled change".
+  - `update_seats` while scheduled → 409 `DOWNGRADE_SCHEDULED`. This avoids the spike's phase-desync (a seat change rewrites phase 0 only).
+  - `stop_renewal` (cancel) releases the schedule first, then sets `cancel_at_period_end`, and clears the columns.
+  - Resume does nothing special.
+- Not verifiable in the sandbox: the actual switch at renewal. Test clocks cannot attach to existing subs, and MP forbids API-created subs. The runbook gets a step to watch the first real scheduled downgrade: the invoice amount equals the lower price, and the tier changes at the renewal webhook.
+
+**Portal.**
+- On a paid account, a lower paid plan's card shows "Switch to ‹Plan›" in place of "Contact us to switch". It opens a dialog in the same style as the upgrade dialog:
+  - title "Switch to ‹Plan›";
+  - text "You keep ‹Current› until ‹date›. From then on you pay $X + tax per ‹interval›. No refund for the current period.";
+  - a seat stepper for a per-seat target (min max(3, used));
+  - for Pro with members: "‹n› members will lose access to your team on ‹date›.";
+  - buttons "Cancel" / "Schedule switch".
+- While a change is scheduled, a banner on the current-plan card reads "Switching to ‹Plan› on ‹date›" with a "Keep ‹Current›" button (DELETE).
+- Upgrade cards and the seats "Update" show the `DOWNGRADE_SCHEDULED` copy: "You have a plan change scheduled. Cancel it before making other changes." with the same Keep button.
+- Free card: unchanged ("Cancel subscription").
+
+**App.** No change in this round. The app's account page links to the portal.
+
+**Docs.** In billing.md, replace "downgrades by contacting contact@voltius.app" with the schedule behaviour.
+
+**Admin dashboard.** User detail shows "Scheduled: ‹plan› on ‹date›" when set (read from the user detail fields `billing_scheduled_tier` / `billing_scheduled_at`, added to the admin API).
+
 ## Left to the builder
 
 - Exact Rust module layout for the upgrade routes (inside

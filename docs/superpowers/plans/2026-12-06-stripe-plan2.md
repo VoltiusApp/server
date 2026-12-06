@@ -268,3 +268,62 @@ Apply: `proration_date` missing → 400; `now − proration_date > 600` or `> no
 
 - [ ] **Step 1:** Write the runbook with, per step: action (exact command or dashboard click path), verification, rollback, and a "GO (owner)" checkbox. Steps 0–10 exactly as spec §6 including 0 (Stripe support written answer), 5b (LS sub 2726018 migrated/cancelled, one Stripe sub), and these ordering facts: server and admin dashboard deploy back to back (the server already renamed `ls_customer_id` → `billing_customer_id` in admin responses, so the old dashboard breaks on user pages); web/docs can follow; the app ships in its next release (old apps keep working: they read neutral routes and `has_ls_subscription`). Env var list = names only, never values. Rollback for step 3: redeploy previous image tag; LS still processes until 2027-03-31 as long as step 5 has not run.
 - [ ] **Step 2:** Commit `docs(billing): cutover runbook`.
+
+## Addendum (2026-12-06): downgrade at renewal (spec §8)
+
+### Task 12: Server — scheduled downgrade routes, columns, webhooks
+
+**Files:**
+- Create: `migrations/078_billing_scheduled_change.sql`, `src/routes/billing_downgrade.rs`
+- Modify: `src/billing/stripe.rs` (schedule helpers), `src/routes/billing.rs` (`get_subscription` field `scheduled_change`, `update_seats` 409, `stop_renewal` releases), `src/routes/billing_upgrade.rs` (409 `DOWNGRADE_SCHEDULED`), `src/routes/webhooks.rs` (schedule events and clearing), `src/routes/admin.rs` (user detail fields), `src/main.rs` (routes), `docs/superpowers/plans/billing-cutover-runbook.md` (webhook events list; step to watch the first real downgrade)
+
+**Interfaces:**
+- stripe.rs:
+  - `create_schedule_from(sub_id) -> Value`
+  - `set_downgrade_phases(schedule_id, current_price, current_qty, period_end, target_price, target_qty) -> Value`
+  - `release_schedule(schedule_id) -> Value`
+  - Form fields exactly as in spec §8 and the spike section of billing-release-gate.md.
+- Routes: `POST /v1/billing/downgrade` `{plan, seats?}`, `DELETE /v1/billing/downgrade`.
+- Error codes:
+  - `NOT_A_DOWNGRADE` (422)
+  - `DOWNGRADE_SCHEDULED` (409)
+  - `NO_SCHEDULED_CHANGE` (404)
+  - plus the upgrade chain codes.
+- `get_subscription.scheduled_change: {plan, seats, effective_at (unix)} | null`.
+
+- [ ] **Step 1:** Failing tests (mocked Stripe, as in billing_upgrade tests):
+  - Schedule Teams→Pro: create + phases requests with the exact fields, then DB columns set and audit written.
+  - Business→Teams with seats; seats below members → 422 with `{used}`.
+  - Target ≥ current → `NOT_A_DOWNGRADE`.
+  - Existing schedule → release then create.
+  - `admin_override` → `PLAN_MANAGED` with no Stripe call.
+  - DELETE releases and clears; DELETE with nothing → 404.
+  - Upgrade preview while scheduled → 409 `DOWNGRADE_SCHEDULED` with no Stripe call.
+  - `update_seats` while scheduled → 409.
+  - `stop_renewal` with a schedule releases it before `cancel_at_period_end`.
+  - Webhooks: `customer.subscription.updated` whose new tier equals the scheduled tier clears the columns; `subscription_schedule.released` clears; sub `schedule` null clears; `deleted` clears.
+  - Pro target response contains `members_losing_access`.
+- [ ] **Step 2:** Implement. Run focused tests, then the full suite in background, then clippy `-D warnings`.
+- [ ] **Step 3:** Commit `feat(billing): schedule plan downgrades at renewal`.
+
+### Task 13: Sandbox validation of the downgrade routes
+
+- [ ] Using the Task 5 stack on `sub_1UjdaAEhMj99zb8wh8w7tCJ2`:
+  - upgrade it to Teams ×3;
+  - schedule Teams→Pro through the route: Stripe shows a schedule with 2 phases and next invoice 1080, and the DB has the scheduled columns;
+  - DELETE: the schedule is released and the columns cleared;
+  - schedule again, then cancel via stop_renewal: released, then cancel_at_period_end;
+  - resume.
+- [ ] End with the sub at Pro ×1 and no schedule.
+- [ ] Record a "Plan 2 results: downgrade" section and commit.
+
+### Task 14: Portal — switch dialog, scheduled banner, codes
+
+- Files: `web/portal/app/account/DowngradeModal.tsx` (new), `page.tsx`, `lib/api.ts`.
+- Copy exactly as spec §8.
+- Screenshots go to the owner for OK.
+
+### Task 15: Docs and admin
+
+- docs `teams/billing.md` downgrade text.
+- admin-dashboard user detail "Scheduled: ‹plan› on ‹date›".
