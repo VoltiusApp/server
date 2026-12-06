@@ -97,3 +97,42 @@ Fact (g), decline card 4000000000000341 as `sub.default_payment_method` (visa 03
 - Conclusion: with a failing card Stripe does not 402; the call returns 200 with `pending_update` and an open invoice. Task 3 detects decline via `pending_update != null` / `latest_invoice.status == "open"` and returns `PAYMENT_REQUIRED` with `hosted_invoice_url`. Note `amount_due` (5391) differed slightly from the preview (5395).
 
 State left: sub_1UjdaAEhMj99zb8wh8w7tCJ2 is Pro x1 active, default pm = decline card (visa 0341), with an open pending_update and an open unpaid invoice in_1UjeayEhMj99zb8whOToFqQO (expires ~23 h). Nothing to swap back.
+
+## Plan 2 results
+
+Run 2026-12-06 against the same sandbox, branch at `96143c2` (fresh `cargo build`). Same setup as the plan-1 gate: `run.sh start`, a fresh `voltius_t10` database seeded with `seed.sql`, `stripe listen` forwarding the six events (all 200). Calls went through `api.sh`.
+
+Linking: the sandbox subs were linked to the fresh DB through the real webhook path. A no-op metadata update (`metadata[t5_nudge]=1`, then cleared) on each sub fired `customer.subscription.updated`:
+- `sub_1UjdaAEhMj99zb8wh8w7tCJ2` (metadata `user_id` …27) linked to user 27 (Pro monthly x1, card visa 4242);
+- `sub_1UjdYLEhMj99zb8w4Mrjt6wt` (no metadata, per-sub price `price_1UjdYKEhMj99zb8whg6VdVCT` on the Pro yearly product) relinked by email to user 01 (`billing_relinked` audit row, previous `ls_fake_1`).
+
+| Check | Expected | Observed | Status |
+|---|---|---|---|
+| 1. Pro → Teams x3 preview | 200, amounts | `amount_due` 5384, subtotal 4486, tax 898, credit 897, card visa 4242, `proration_date` 1796564855 | PASS |
+| 1. Apply with that `proration_date` | 200, tier teams | 200, `tier=teams`, `seats=3` | PASS |
+| 1. Money: preview vs paid invoice | equal | invoice `in_1UjfmvEhMj99zb8wy0RmxFvj` (`subscription_update`, paid): `total` 5384, `amount_paid` 5384 = preview 5384 | PASS |
+| 1. Same sub, same period | id and `current_period_end` kept | `sub_1UjdaA…`, item `si_Vl9txFlBfXMQLA`, price Teams monthly x3, `current_period_end` 1799234776 before and after, `pending_update` null | PASS |
+| 1. DB | tier teams | `teams`, `seat_count` 3, `billing_price_id` Teams monthly; audit `billing_upgraded` | PASS |
+| 2. Teams → Business, default seats, team of 4 members, 3 paid seats | 422 `SEATS_BELOW_MEMBERS` | 422 `{"error":"SEATS_BELOW_MEMBERS","used":4}` | PASS |
+| 2. Same with `seats: 3` | 422 `SEATS_BELOW_MEMBERS` | 422, `used` 4 | PASS |
+| 2. `seats: 2` | 422 (floor 3) | 422 | PASS |
+| 2. `POST /v1/billing/seats` 3 with 4 members | 422 `SEATS_BELOW_MEMBERS` | 422, `used` 4 | PASS |
+| 2. Preview `pro` / `teams` from Teams | 422 `NOT_AN_UPGRADE` | 422 `NOT_AN_UPGRADE` both | PASS |
+| 2. Apply with a 700 s old `proration_date` | 409 `PREVIEW_EXPIRED` | 409 `PREVIEW_EXPIRED`; future date (+120 s) also 409; Stripe sub unchanged | PASS |
+| 2. Teams → Business, default seats, 3 members | seats = current (3) | preview `amount_due` 4305 (credit 5383, tax 717), `next_renewal_amount` 9000 (3 x 3000); apply 200, `tier=business`, `seats=3` | PASS |
+| 2. Money | equal | invoice `in_1UjfnPEhMj99zb8woEDpi4wD` paid: `total` 4305, `amount_paid` 4305 = preview 4305 | PASS |
+| 2. Same sub, same period, DB | kept; business | `sub_1UjdaA…`, Business monthly x3, `current_period_end` 1799234776; DB `business`, 3; webhook converged to the same values | PASS |
+| 2. Replay of the same apply | no second charge | 422 `NOT_AN_UPGRADE`, no new invoice | PASS |
+| 2. Decline card → 402 with invoice URL, tier unchanged | 402 `PAYMENT_REQUIRED` | Not run live: switching the card back to the decline card needs the owner in the portal. Covered by spike fact (g) (raw API: 200 with `pending_update` and open invoice) and the route test `upgrade_pending_update_keeps_tier` (mocked Stripe: 402 `PAYMENT_REQUIRED` with `invoice_url`, tier stays pro) | COVERED-ELSEWHERE |
+| 3. Relinked metadata-less sub, cancelled | 409 `RESUME_FIRST` | 409 `RESUME_FIRST`; resumed through `POST /v1/billing/subscription/resume` (200) | PASS |
+| 3. Preview Pro yearly (per-sub price, 6900) → Teams x3 | configured yearly price | `amount_due` 47087, credit 6898, tax 0, `interval` year, `next_renewal_amount` 54000 | PASS |
+| 3. Apply | configured price, tier from the new product | 200 `tier=teams`; Stripe item price `price_1UjSr5EhMj99zb8wmxnZXrI4` (configured Teams yearly), product `ls-1357592-…` (in `BILLING_PRODUCT_TEAMS`), x3; DB `teams`, 3 | PASS |
+| 3. Money, same sub and period | equal; kept | invoice `in_1UjfoAEhMj99zb8w5GeLjah4` paid: `total` 47087, `amount_paid` 47087 = preview; `current_period_end` 1828092264 kept | PASS |
+
+Note for check 3: this sub had no card on the sub or the customer (preview showed `card: null`). Before the apply, the customer's attached card `pm_1UjdYJEhMj99zb8wjb62WF8R` (visa 4242) was set as `invoice_settings.default_payment_method`, then cleared again afterwards. Without it, the apply would have taken the decline path. A preview with `card: null` is a hint the client can show.
+
+### Sandbox state left
+
+- `sub_1UjdaAEhMj99zb8wh8w7tCJ2` (`cus_Vl9tWXktvhxuqy`): swapped back to Pro monthly x1 with `proration_behavior=none`, active, not cancelled, no `pending_update`, `current_period_end` 1799234776, card visa 4242. Two new paid upgrade invoices on the customer (above).
+- `sub_1UjdYLEhMj99zb8w4Mrjt6wt` (`cus_Vl9s1J1dnsv6JO`): swapped back to `price_1UjdYKEhMj99zb8whg6VdVCT` x1 with `proration_behavior=none`, `cancel_at_period_end=true` again, customer default payment method cleared. One new paid upgrade invoice.
+- Stack stopped (`run.sh stop`), database `voltius_t10` dropped.
