@@ -765,6 +765,8 @@ pub async fn create_session(
             // client never learned its id to end it itself. Only drop the
             // in-memory entry once the row is confirmed ended — otherwise the
             // session would be both still-counted AND unreachable.
+            // Not mark_session_ended + announce: nobody was told about this
+            // session yet, so there is nothing to fan out.
             match sqlx::query("UPDATE terminal_sessions SET ended_at = now(), session_key_bytes = NULL WHERE id = $1")
                 .bind(session_id)
                 .execute(&pool)
@@ -1257,27 +1259,57 @@ pub async fn end_session(
     Path(session_id): Path<Uuid>,
 ) -> Result<StatusCode, StatusCode> {
     require_active_session_host(&pool, session_id, auth.0).await?;
-
-    sqlx::query("UPDATE terminal_sessions SET ended_at = now(), session_key_bytes = NULL WHERE id = $1")
-        .bind(session_id)
-        .execute(&pool)
-        .await
-        .map_err(|e| {
-            error!(error = %e, "Failed to end session in DB");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-
-    {
-        let mut sessions = manager.sessions.lock().await;
-        if let Some(state) = sessions.remove(&session_id) {
-            let _ = state.tx.send(r#"{"type":"session_ended"}"#.to_string());
-        }
-    }
-
-    fan_out_session_ended(&pool, &notifier, session_id, auth.0).await;
-
+    end_active_session(&pool, &manager, &notifier, session_id, auth.0).await?;
     info!(session_id = %session_id, "Terminal session ended");
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Marks a running session ended and drops a public session's key bytes.
+/// Returns false when it had already ended, so two enders racing (host
+/// disconnect against an explicit end) announce it once.
+async fn mark_session_ended(pool: &PgPool, session_id: Uuid) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query(
+        "UPDATE terminal_sessions SET ended_at = now(), session_key_bytes = NULL \
+         WHERE id = $1 AND ended_at IS NULL",
+    )
+    .bind(session_id)
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// Drops the session's live state (attached sockets get `session_ended`) and
+/// tells everyone who could see it.
+async fn announce_session_ended(
+    pool: &PgPool,
+    manager: &TerminalManager,
+    notifier: &crate::sync_notifier::SyncNotifier,
+    session_id: Uuid,
+    host_user_id: Uuid,
+) {
+    if let Some(state) = manager.sessions.lock().await.remove(&session_id) {
+        let _ = state.tx.send(r#"{"type":"session_ended"}"#.to_string());
+    }
+    fan_out_session_ended(pool, notifier, session_id, host_user_id).await;
+}
+
+/// Ends a running session; the caller checks who may. The host's end and the
+/// admin API go through here. Returns false when the session had already ended.
+pub(crate) async fn end_active_session(
+    pool: &PgPool,
+    manager: &TerminalManager,
+    notifier: &crate::sync_notifier::SyncNotifier,
+    session_id: Uuid,
+    host_user_id: Uuid,
+) -> Result<bool, StatusCode> {
+    let ended = mark_session_ended(pool, session_id).await.map_err(|e| {
+        error!(error = %e, "Failed to end session in DB");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    if ended {
+        announce_session_ended(pool, manager, notifier, session_id, host_user_id).await;
+    }
+    Ok(ended)
 }
 
 // ─── Invite a teammate directly ────────────────────────────────────────────────
@@ -1940,25 +1972,13 @@ async fn cleanup_participant(
     };
 
     if is_host {
-        // Host disconnected: end the session entirely
-        if let Err(e) = sqlx::query(
-            "UPDATE terminal_sessions SET ended_at = now(), session_key_bytes = NULL \
-             WHERE id = $1 AND ended_at IS NULL",
-        )
-        .bind(session_id)
-        .execute(pool)
-        .await
-        {
+        // Host disconnected: end the session entirely. Unlike an explicit end,
+        // a failed UPDATE is logged and the live state still goes: the host's
+        // socket is gone, so nobody can keep using it.
+        if let Err(e) = mark_session_ended(pool, session_id).await {
             error!(error = %e, session_id = %session_id, "Failed to mark session ended on host disconnect");
         }
-
-        let mut sessions = manager.sessions.lock().await;
-        if let Some(state) = sessions.remove(&session_id) {
-            let _ = state.tx.send(r#"{"type":"session_ended"}"#.to_string());
-        }
-        drop(sessions);
-
-        fan_out_session_ended(pool, notifier, session_id, user_id).await;
+        announce_session_ended(pool, manager, notifier, session_id, user_id).await;
 
         info!(session_id = %session_id, "Session ended: host disconnected");
     } else {

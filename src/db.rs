@@ -141,6 +141,12 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "schema-compat CI job only"]
+    async fn apply_migrations_to_test_database() {
+        let _pool = test_pool_or_skip!();
+    }
+
+    #[tokio::test]
     async fn migrator_boots_past_versions_this_build_lacks() {
         let pool = test_pool_or_skip!();
         let mut tx = pool.begin().await.unwrap();

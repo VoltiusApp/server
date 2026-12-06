@@ -12,8 +12,8 @@ use uuid::Uuid;
 
 use crate::auth::{
     jwt::{
-        create_access_token, create_pending_token, create_refresh_token, validate_token, PlanClaims,
-        SeatTeamClaim, PENDING_SECOND_FACTOR,
+        create_access_token, create_pending_token, create_refresh_token, unverified_subject,
+        validate_token, PlanClaims, SeatTeamClaim, PENDING_SECOND_FACTOR,
     },
     password::{hash_auth_key, verify_auth_key},
     AuthUser, CurrentSession,
@@ -105,7 +105,8 @@ async fn open_session(pool: &PgPool, user_id: Uuid, device: &Device) -> Result<U
 }
 
 /// Bumps the token version, ending every login session but the caller's.
-async fn reset_sessions(pool: &PgPool, user_id: Uuid, current: CurrentSession) -> Result<(), StatusCode> {
+/// The admin API uses it with no caller session to end all of them.
+pub(crate) async fn reset_sessions(pool: &PgPool, user_id: Uuid, current: CurrentSession) -> Result<(), StatusCode> {
     let mut tx = pool.begin().await.map_err(session_db_failure(user_id))?;
     sqlx::query("UPDATE users SET token_version = token_version + 1 WHERE id = $1")
         .bind(user_id)
@@ -815,8 +816,15 @@ pub async fn refresh(
     State(pool): State<PgPool>,
     Json(body): Json<RefreshRequest>,
 ) -> Result<Json<RefreshResponse>, StatusCode> {
-    let claims = validate_token(&body.refresh_token, "refresh").map_err(|_| {
-        warn!("Refresh failed: invalid refresh token");
+    let claims = validate_token(&body.refresh_token, "refresh").map_err(|e| {
+        let device = body.device.as_ref();
+        warn!(
+            reason = ?e.kind(),
+            claimed_user_id = ?unverified_subject(&body.refresh_token),
+            platform = ?device.and_then(|d| d.platform.as_deref()),
+            client = ?device.and_then(|d| d.client.as_deref()),
+            "Refresh failed: invalid refresh token"
+        );
         StatusCode::UNAUTHORIZED
     })?;
     let user_id = claims.sub;
