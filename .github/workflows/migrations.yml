@@ -3,9 +3,18 @@ name: migrations
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled]
+  workflow_dispatch:
+    inputs:
+      deployed:
+        description: Commit of the binary production runs now
+        required: true
+      target:
+        description: Commit about to be deployed
+        required: true
 
 jobs:
   changes:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     outputs:
       migrations: ${{ steps.diff.outputs.migrations }}
@@ -15,8 +24,10 @@ jobs:
           fetch-depth: 0
 
       - id: diff
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
-          if [ -n "$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" -- migrations/)" ]; then
+          if [ -n "$(git diff --name-only "origin/$BASE_REF...HEAD" -- migrations/)" ]; then
             echo "migrations=true" >> "$GITHUB_OUTPUT"
           else
             echo "migrations=false" >> "$GITHUB_OUTPUT"
@@ -47,7 +58,9 @@ jobs:
 
   schema-compat:
     needs: changes
-    if: needs.changes.outputs.migrations == 'true' && !contains(github.event.pull_request.labels.*.name, 'contract-migration')
+    if: >-
+      always() && (github.event_name == 'workflow_dispatch' ||
+      (needs.changes.outputs.migrations == 'true' && !contains(github.event.pull_request.labels.*.name, 'contract-migration')))
     runs-on: ubuntu-latest
 
     services:
@@ -74,20 +87,27 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
+          ref: ${{ inputs.target || github.sha }}
 
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Migrate with this branch's migrations
-        run: cargo test --bin voltius-server db::tests::apply_migrations_to_test_database -- --ignored --exact
-
-      - name: Check out the merge-base
+      - name: Migrate with the new code's migrations
+        shell: bash
         run: |
-          MB=$(git merge-base "origin/${{ github.base_ref }}" HEAD)
-          git worktree add "$RUNNER_TEMP/base" "$MB"
+          cargo test --bin voltius-server db::tests::apply_migrations_to_test_database -- --ignored --exact | tee "$RUNNER_TEMP/migrate.log"
+          grep -q "test result: ok. 1 passed" "$RUNNER_TEMP/migrate.log"
 
-      # The base's strict migrator meets this branch's versions before its own fake one.
-      - name: Run the merge-base's tests against the new schema
+      - name: Check out the old code
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          DEPLOYED: ${{ inputs.deployed }}
+        run: |
+          OLD=${DEPLOYED:-$(git merge-base "origin/$BASE_REF" HEAD)}
+          git worktree add "$RUNNER_TEMP/base" "$OLD"
+
+      # The old strict migrator meets the new versions before its own fake one.
+      - name: Run the old code's tests against the new schema
         working-directory: ${{ runner.temp }}/base
         run: cargo test --all-targets -- --skip migrator_boots_past_versions_this_build_lacks

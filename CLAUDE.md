@@ -38,6 +38,7 @@ rollback reverts the binary, never the schema.
 - Build indexes with `CREATE INDEX CONCURRENTLY` in a migration marked `-- no-transaction`.
 
 The `migrations` workflow enforces this on every PR that touches `migrations/`: squawk lints the
-files from 079 on, and `schema-compat` runs `main`'s tests against the new schema. A
+files from 079 on, and `schema-compat` runs `main`'s tests against the new schema; before a
+deploy, the same job is dispatched by hand for the deployed sha (see `docs/runbooks/deploy-server.md`). A
 deliberate contract migration disables the squawk rule inline and carries the
 `contract-migration` label, and its PR names the release that expanded the object.
