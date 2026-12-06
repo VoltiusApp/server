@@ -76,8 +76,8 @@ impl CheckoutRequest {
 }
 
 /// Plans billed per seat, and the seat floor they share.
-const PER_SEAT_PLANS: [&str; 2] = ["teams", "business"];
-const MIN_SEATS: u32 = 3;
+pub(crate) const PER_SEAT_PLANS: [&str; 2] = ["teams", "business"];
+pub(crate) const MIN_SEATS: u32 = 3;
 const DEFAULT_RETURN_URL: &str = "https://app.voltius.app/account";
 const LIVE_STATUSES: [&str; 6] = [
     "active",
@@ -93,11 +93,11 @@ pub struct CheckoutResponse {
     pub checkout_url: String,
 }
 
-fn status_response(status: StatusCode) -> Response {
+pub(crate) fn status_response(status: StatusCode) -> Response {
     status.into_response()
 }
 
-fn migration_pending_response() -> Response {
+pub(crate) fn migration_pending_response() -> Response {
     coded_error(StatusCode::CONFLICT, "BILLING_MIGRATION_PENDING")
 }
 
@@ -109,15 +109,15 @@ fn return_url() -> String {
         .unwrap_or_else(|| DEFAULT_RETURN_URL.to_string())
 }
 
-struct BillingRow {
-    provider: Option<String>,
+pub(crate) struct BillingRow {
+    pub(crate) provider: Option<String>,
     customer_id: Option<String>,
-    subscription_id: Option<String>,
-    status: Option<String>,
+    pub(crate) subscription_id: Option<String>,
+    pub(crate) status: Option<String>,
 }
 
 impl BillingRow {
-    fn is_lemonsqueezy(&self) -> bool {
+    pub(crate) fn is_lemonsqueezy(&self) -> bool {
         self.provider.as_deref() == Some("lemonsqueezy")
     }
 
@@ -130,7 +130,10 @@ impl BillingRow {
     }
 }
 
-async fn fetch_billing_row(pool: &PgPool, user_id: Uuid) -> Result<BillingRow, StatusCode> {
+pub(crate) async fn fetch_billing_row(
+    pool: &PgPool,
+    user_id: Uuid,
+) -> Result<BillingRow, StatusCode> {
     let row = sqlx::query_as::<
         _,
         (

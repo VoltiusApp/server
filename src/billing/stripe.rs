@@ -278,7 +278,6 @@ pub async fn update_quantity(
     .await
 }
 
-#[allow(dead_code)]
 pub struct UpgradeParams<'a> {
     pub sub_id: &'a str,
     pub item_id: &'a str,
@@ -287,13 +286,11 @@ pub struct UpgradeParams<'a> {
     pub proration_date: i64,
 }
 
-#[allow(dead_code)]
 pub struct Card {
     pub brand: String,
     pub last4: String,
 }
 
-#[allow(dead_code)]
 pub async fn preview_upgrade(p: &UpgradeParams<'_>) -> Result<Value, StripeError> {
     let f = [
         ("subscription", p.sub_id.to_string()),
@@ -323,7 +320,6 @@ pub async fn preview_upgrade(p: &UpgradeParams<'_>) -> Result<Value, StripeError
     .await
 }
 
-#[allow(dead_code)]
 pub async fn apply_upgrade(p: &UpgradeParams<'_>) -> Result<Value, StripeError> {
     let f = [
         ("items[0][id]", p.item_id.to_string()),
@@ -342,12 +338,10 @@ pub async fn apply_upgrade(p: &UpgradeParams<'_>) -> Result<Value, StripeError> 
     .await
 }
 
-#[allow(dead_code)]
 pub async fn get_price(id: &str) -> Result<Value, StripeError> {
     request(reqwest::Method::GET, &format!("/v1/prices/{id}"), None).await
 }
 
-#[allow(dead_code)]
 fn card_of(pm: &Value) -> Option<Card> {
     Some(Card {
         brand: pm["card"]["brand"].as_str()?.to_string(),
@@ -355,7 +349,6 @@ fn card_of(pm: &Value) -> Option<Card> {
     })
 }
 
-#[allow(dead_code)]
 async fn resolve_card(pm: &Value) -> Result<Option<Card>, StripeError> {
     match pm {
         Value::String(id) => {
@@ -372,7 +365,6 @@ async fn resolve_card(pm: &Value) -> Result<Option<Card>, StripeError> {
     }
 }
 
-#[allow(dead_code)]
 pub async fn card_on_file(sub: &Value) -> Result<Option<Card>, StripeError> {
     if let Some(card) = resolve_card(&sub["default_payment_method"]).await? {
         return Ok(Some(card));

@@ -811,6 +811,14 @@ async fn main() {
         .route("/v1/billing/portal", post(routes::billing::get_portal))
         .route("/v1/billing/seats", post(routes::billing::update_seats))
         .route(
+            "/v1/billing/upgrade/preview",
+            post(routes::billing_upgrade::preview_upgrade),
+        )
+        .route(
+            "/v1/billing/upgrade",
+            post(routes::billing_upgrade::apply_upgrade),
+        )
+        .route(
             "/v1/billing/subscription",
             get(routes::billing::get_subscription),
         )
