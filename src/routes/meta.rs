@@ -2,7 +2,7 @@
 //!
 //! Lets clients (desktop, admin dashboard) discover server-wide flags
 //! without authenticating: whether the server is self-hosted (i.e. has no
-//! Lemon Squeezy configuration) and which operator switches are on.
+//! Stripe configuration) and which operator switches are on.
 
 use axum::{Extension, Json};
 use serde::Serialize;

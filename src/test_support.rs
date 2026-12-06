@@ -12,7 +12,7 @@ use sqlx::PgPool;
 use std::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
 
-/// Serializes tests that mutate process-global env vars (e.g. `LS_VARIANT_*`).
+/// Serializes tests that mutate process-global env vars (e.g. `BILLING_PRICE_*`).
 /// Without this, parallel tests race on shared env and fail intermittently.
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -41,7 +41,7 @@ impl BillingMode {
 
     fn set(key: Option<&str>) -> Self {
         let lock = env_lock();
-        let prev = swap_env("LEMONSQUEEZY_API_KEY", key);
+        let prev = swap_env("STRIPE_SECRET_KEY", key);
         let prev_mode = crate::self_host::set_test_billing_mode(Some(key.is_none()));
         BillingMode(lock, prev, prev_mode)
     }
@@ -49,7 +49,7 @@ impl BillingMode {
 
 impl Drop for BillingMode {
     fn drop(&mut self) {
-        swap_env("LEMONSQUEEZY_API_KEY", self.1.as_deref());
+        swap_env("STRIPE_SECRET_KEY", self.1.as_deref());
         crate::self_host::set_test_billing_mode(self.2);
     }
 }
@@ -426,13 +426,13 @@ pub async fn set_user_trial(pool: &PgPool, user: Uuid, days: i64) {
         .expect("set user trial");
 }
 
-pub async fn set_user_ls_status(pool: &PgPool, user: Uuid, status: &str) {
-    sqlx::query("UPDATE users SET ls_subscription_status = $1 WHERE id = $2")
+pub async fn set_user_billing_status(pool: &PgPool, user: Uuid, status: &str) {
+    sqlx::query("UPDATE users SET billing_subscription_status = $1 WHERE id = $2")
         .bind(status)
         .bind(user)
         .execute(pool)
         .await
-        .expect("set user ls status");
+        .expect("set user billing status");
 }
 
 /// Handles are unique and never recycled (that's the feature), so two test

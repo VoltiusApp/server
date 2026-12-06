@@ -1,6 +1,6 @@
 //! Self-hosted mode detection.
 //!
-//! The server runs in self-hosted mode whenever `LEMONSQUEEZY_API_KEY` is unset.
+//! The server runs in self-hosted mode whenever `STRIPE_SECRET_KEY` is unset.
 //! In that mode all tier gates are bypassed, no trial countdown runs, and the
 //! billing/webhook routes are inert. There is no separate `SELF_HOSTED` flag —
 //! the absence of paid-mode configuration *is* the signal.
@@ -27,7 +27,11 @@ pub fn is_self_hosted() -> bool {
     #[cfg(test)]
     return TEST_SELF_HOSTED.with(|c| c.get()).unwrap_or(true);
     #[cfg(not(test))]
-    std::env::var("LEMONSQUEEZY_API_KEY")
+    self_hosted_from_env()
+}
+
+pub fn self_hosted_from_env() -> bool {
+    std::env::var("STRIPE_SECRET_KEY")
         .map(|v| v.trim().is_empty())
         .unwrap_or(true)
 }

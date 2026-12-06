@@ -31,12 +31,12 @@ pub(crate) fn initial_plan(self_hosted: bool, trial_blocked: bool, supports_acti
 
 /// Relaunch statement; must stay identical to the UPDATE in migrations/075_trial_activation.sql.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const RELAUNCH_SQL: &str = "UPDATE users SET pro_trial_available = TRUE, teams_trial_available = TRUE WHERE deleted_at IS NULL AND is_banned = FALSE AND ls_subscription_id IS NULL AND admin_override = FALSE AND (subscription_tier = 'free' OR trial_ends_at IS NOT NULL)";
+pub(crate) const RELAUNCH_SQL: &str = "UPDATE users SET pro_trial_available = TRUE, teams_trial_available = TRUE WHERE deleted_at IS NULL AND is_banned = FALSE AND billing_subscription_id IS NULL AND admin_override = FALSE AND (subscription_tier = 'free' OR trial_ends_at IS NOT NULL)";
 
 /// Accounts that may still take a trial offer: not paying, not comped and not on a plan granted by hand.
 macro_rules! offer_eligible {
     () => {
-        "ls_subscription_id IS NULL AND admin_override = FALSE AND NOT (subscription_tier <> 'free' AND trial_ends_at IS NULL)"
+        "billing_subscription_id IS NULL AND admin_override = FALSE AND NOT (subscription_tier <> 'free' AND trial_ends_at IS NULL)"
     };
 }
 
@@ -84,7 +84,7 @@ pub async fn activate_trial(
     };
 
     let row: ActivationRow = sqlx::query_as(concat!(
-        "SELECT email_verified, subscription_tier, trial_ends_at, admin_override, ls_subscription_id IS NOT NULL, \
+        "SELECT email_verified, subscription_tier, trial_ends_at, admin_override, billing_subscription_id IS NOT NULL, \
          pro_trial_available AND ",
         offer_eligible!(),
         ", teams_trial_available AND ",
@@ -223,13 +223,13 @@ pub async fn get_promos(
         coded_error(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR")
     };
 
-    let (pro, teams, verified, ended_at, ended_kind, ls_status, renews): PromoUserRow = sqlx::query_as(concat!(
+    let (pro, teams, verified, ended_at, ended_kind, billing_status, renews): PromoUserRow = sqlx::query_as(concat!(
         "SELECT pro_trial_available AND ",
         offer_eligible!(),
         ", teams_trial_available AND ",
         offer_eligible!(),
         ", email_verified, last_plan_ended_at, last_plan_ended_kind, \
-         ls_subscription_status, subscription_renews_at FROM users WHERE id = $1 AND deleted_at IS NULL",
+         billing_subscription_status, subscription_renews_at FROM users WHERE id = $1 AND deleted_at IS NULL",
     ))
     .bind(auth.0)
     .fetch_one(&pool)
@@ -245,7 +245,7 @@ pub async fn get_promos(
     .map_err(internal)?;
 
     let owners: Vec<OwnerPlanRow> = sqlx::query_as(
-        "SELECT t.id, t.name, o.subscription_tier, o.trial_ends_at, o.admin_override, o.ls_subscription_id, o.last_plan_ended_at \
+        "SELECT t.id, t.name, o.subscription_tier, o.trial_ends_at, o.admin_override, o.billing_subscription_id, o.last_plan_ended_at \
          FROM team_members m JOIN teams t ON t.id = m.team_id JOIN users o ON o.id = t.owner_id \
          WHERE m.user_id = $1 AND t.owner_id <> $1 AND o.last_plan_ended_kind = 'teams_trial' AND o.last_plan_ended_at IS NOT NULL \
          ORDER BY o.last_plan_ended_at DESC",
@@ -266,7 +266,7 @@ pub async fn get_promos(
         (Some(at), Some(kind)) => Some(PlanEnded { kind, at: at.timestamp() }),
         _ => None,
     };
-    let payment_issue = ls_status
+    let payment_issue = billing_status
         .filter(|s| s == "past_due" || s == "unpaid")
         .map(|status| PaymentIssue { status, renews_at: renews.map(|r| r.timestamp()) });
 
@@ -335,7 +335,7 @@ pub async fn expire_lapsed_trials(pool: &PgPool) -> Result<u64, sqlx::Error> {
            WHERE subscription_tier <> 'free'
              AND trial_ends_at IS NOT NULL
              AND trial_ends_at <= now()
-             AND ls_subscription_id IS NULL
+             AND billing_subscription_id IS NULL
              AND admin_override = FALSE"#,
     )
     .execute(pool)
@@ -366,7 +366,7 @@ mod tests {
         let paid = seed_user(&pool).await;
         let admin = seed_user(&pool).await;
         let banned = seed_user(&pool).await;
-        sqlx::query("UPDATE users SET ls_subscription_id = 'sub_1' WHERE id = $1")
+        sqlx::query("UPDATE users SET billing_subscription_id = 'sub_1' WHERE id = $1")
             .bind(paid)
             .execute(&pool)
             .await
@@ -443,7 +443,8 @@ mod tests {
 
     #[test]
     fn relaunch_sql_matches_migration() {
-        assert!(include_str!("../migrations/075_trial_activation.sql").contains(RELAUNCH_SQL));
+        let renamed = RELAUNCH_SQL.replace("billing_subscription_id", "ls_subscription_id");
+        assert!(include_str!("../migrations/075_trial_activation.sql").contains(&renamed));
     }
 
     async fn verified_user(pool: &sqlx::PgPool) -> uuid::Uuid {
@@ -573,7 +574,7 @@ mod tests {
         let pool = crate::test_pool_or_skip!();
         let _billing = crate::test_support::BillingMode::hosted();
         let paid = verified_user(&pool).await;
-        sqlx::query("UPDATE users SET ls_subscription_id = 'sub_1' WHERE id = $1").bind(paid).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE users SET billing_subscription_id = 'sub_1' WHERE id = $1").bind(paid).execute(&pool).await.unwrap();
         let comped = verified_user(&pool).await;
         sqlx::query("UPDATE users SET admin_override = TRUE WHERE id = $1").bind(comped).execute(&pool).await.unwrap();
         for u in [paid, comped] {
@@ -680,7 +681,7 @@ mod tests {
         crate::test_support::set_user_tier(&pool, trialing, "pro").await;
         crate::test_support::set_user_trial(&pool, trialing, 7).await;
         let paid = verified_user(&pool).await;
-        sqlx::query("UPDATE users SET ls_subscription_id = $1 WHERE id = $2").bind(format!("sub_{paid}")).bind(paid).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE users SET billing_subscription_id = $1 WHERE id = $2").bind(format!("sub_{paid}")).bind(paid).execute(&pool).await.unwrap();
         let comped = verified_user(&pool).await;
         sqlx::query("UPDATE users SET admin_override = TRUE WHERE id = $1").bind(comped).execute(&pool).await.unwrap();
         let manual = verified_user(&pool).await;
@@ -808,10 +809,10 @@ mod tests {
     async fn payment_issue_reported_for_past_due() {
         let pool = crate::test_pool_or_skip!();
         let u = verified_user(&pool).await;
-        crate::test_support::set_user_ls_status(&pool, u, "past_due").await;
+        crate::test_support::set_user_billing_status(&pool, u, "past_due").await;
         let pi = promos(&pool, u).await.payment_issue.unwrap();
         assert_eq!(pi.status, "past_due");
-        crate::test_support::set_user_ls_status(&pool, u, "active").await;
+        crate::test_support::set_user_billing_status(&pool, u, "active").await;
         assert!(promos(&pool, u).await.payment_issue.is_none());
     }
 
@@ -866,7 +867,7 @@ mod tests {
         let pool = crate::test_pool_or_skip!();
         let ended = chrono::Utc::now() - chrono::Duration::days(2);
         let paid = seed_user(&pool).await;
-        sqlx::query("UPDATE users SET subscription_tier = 'pro', trial_ends_at = $1, ls_subscription_id = $2 WHERE id = $3")
+        sqlx::query("UPDATE users SET subscription_tier = 'pro', trial_ends_at = $1, billing_subscription_id = $2 WHERE id = $3")
             .bind(ended)
             .bind(format!("sub_{paid}"))
             .bind(paid)

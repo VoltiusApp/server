@@ -29,11 +29,11 @@ pub(crate) async fn team_owner(pool: &PgPool, team_id: Uuid) -> Result<Uuid, Sta
 }
 
 /// The owner's effective seat cap, or `None` when uncapped. A trial clamps it to 10;
-/// LemonSqueezy trials clear `trial_ends_at` and show only as `on_trial` status.
+/// Paid-provider trials clear `trial_ends_at` and show only as `trialing` status.
 pub(crate) async fn owner_seat_cap(pool: &PgPool, owner_id: Uuid) -> Result<Option<i64>, StatusCode> {
     let (seat_count, on_trial) = sqlx::query_as::<_, (Option<i32>, bool)>(
         "SELECT seat_count,
-                trial_ends_at IS NOT NULL OR ls_subscription_status IS NOT DISTINCT FROM 'on_trial'
+                trial_ends_at IS NOT NULL OR billing_subscription_status IS NOT DISTINCT FROM 'trialing'
          FROM users WHERE id = $1",
     )
     .bind(owner_id)
@@ -56,7 +56,7 @@ fn effective_seat_cap(seat_count: Option<i32>, on_trial: bool) -> Option<i64> {
 async fn owner_seats_for(pool: &PgPool, owners: &[Uuid]) -> Result<std::collections::HashMap<Uuid, OwnerSeats>, sqlx::Error> {
     let rows = sqlx::query_as::<_, (Uuid, Option<i32>, bool, i64)>(
         "SELECT u.id, u.seat_count,
-                u.trial_ends_at IS NOT NULL OR u.ls_subscription_status IS NOT DISTINCT FROM 'on_trial',
+                u.trial_ends_at IS NOT NULL OR u.billing_subscription_status IS NOT DISTINCT FROM 'trialing',
                 (SELECT COUNT(DISTINCT tm.user_id) FROM team_members tm JOIN teams t ON tm.team_id = t.id
                  WHERE t.owner_id = u.id)
          FROM users u WHERE u.id = ANY($1)",
@@ -271,7 +271,7 @@ async fn teams_for_user(
         subscription_tier: String,
         trial_ends_at: Option<chrono::DateTime<chrono::Utc>>,
         admin_override: bool,
-        ls_subscription_id: Option<String>,
+        billing_subscription_id: Option<String>,
     }
     // One row per (team, role), aggregated below.
     let rows = sqlx::query_as::<_, Row>(&format!(
@@ -308,7 +308,7 @@ async fn teams_for_user(
                     row.subscription_tier,
                     row.trial_ends_at,
                     row.admin_override,
-                    row.ls_subscription_id,
+                    row.billing_subscription_id,
                 ));
                 teams.push(TeamWithRole {
                     id: row.id,
@@ -1985,7 +1985,7 @@ mod authz_tests {
     use crate::test_pool_or_skip;
     use crate::test_support::{
         add_member as add_team_member, env_lock, inviter_with, member_with_role, seed_role, seed_team,
-        seed_team_with_roles, seed_user, set_user_ls_status, set_user_seats, set_user_tier, set_user_trial,
+        seed_team_with_roles, seed_user, set_user_billing_status, set_user_seats, set_user_tier, set_user_trial,
         unique_handle, BillingMode, EnvLockGuard,
     };
     use axum::extract::{Path, State};
@@ -2905,10 +2905,10 @@ mod authz_tests {
 
     #[tokio::test]
     async fn create_role_forbidden_without_manage_roles() {
-        // No LEMONSQUEEZY_API_KEY in test env → business gate is bypassed, so the
+        // No STRIPE_SECRET_KEY in test env → business gate is bypassed, so the
         // PERM_MANAGE_ROLES check is what rejects here. Hold the env lock (without
         // mutating anything) so this can't race against a concurrently-running
-        // BillingMode-holding test that sets LEMONSQUEEZY_API_KEY out from under us.
+        // BillingMode-holding test that sets STRIPE_SECRET_KEY out from under us.
         let _env = EnvLockGuard(env_lock());
         let pool = test_pool_or_skip!();
         let owner = seed_user(&pool).await;
@@ -2989,11 +2989,11 @@ mod authz_tests {
 
     #[tokio::test]
     async fn update_role_forbidden_without_manage_roles() {
-        // Same shape as create_role: no LEMONSQUEEZY_API_KEY → business gate
+        // Same shape as create_role: no STRIPE_SECRET_KEY → business gate
         // bypassed, so PERM_MANAGE_ROLES is what rejects. Both gates fire
         // before the role lookup, so a random role_id is fine. Hold the env
         // lock (without mutating anything) so this can't race a concurrently
-        // running BillingMode-holding test that sets LEMONSQUEEZY_API_KEY.
+        // running BillingMode-holding test that sets STRIPE_SECRET_KEY.
         let _env = EnvLockGuard(env_lock());
         let pool = test_pool_or_skip!();
         let owner = seed_user(&pool).await;
@@ -3184,12 +3184,12 @@ mod authz_tests {
     }
 
     #[tokio::test]
-    async fn lemonsqueezy_trial_clamps_seat_cap_without_trial_ends_at() {
+    async fn provider_trial_clamps_seat_cap_without_trial_ends_at() {
         let pool = test_pool_or_skip!();
-        for (status, expected) in [("on_trial", 10), ("active", 50)] {
+        for (status, expected) in [("trialing", 10), ("active", 50)] {
             let owner = seed_user(&pool).await;
             set_user_seats(&pool, owner, 50).await;
-            set_user_ls_status(&pool, owner, status).await;
+            set_user_billing_status(&pool, owner, status).await;
             assert_eq!(owner_seat_cap(&pool, owner).await.unwrap(), Some(expected), "{status}");
         }
     }

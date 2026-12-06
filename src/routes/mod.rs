@@ -3,6 +3,8 @@ pub mod admin;
 pub mod audit;
 pub mod auth;
 pub mod billing;
+pub mod billing_downgrade;
+pub mod billing_upgrade;
 pub mod client_version;
 pub mod health;
 pub mod invitations;
@@ -52,6 +54,16 @@ pub(crate) fn email_undeliverable_response() -> Response {
 
 pub(crate) fn coded_error(status: StatusCode, code: &'static str) -> Response {
     (status, Json(serde_json::json!({ "error": code }))).into_response()
+}
+
+pub fn coded_error_with(status: StatusCode, code: &str, extra: serde_json::Value) -> Response {
+    let mut body = serde_json::json!({ "error": code });
+    if let serde_json::Value::Object(fields) = extra {
+        for (k, v) in fields {
+            body[k] = v;
+        }
+    }
+    (status, Json(body)).into_response()
 }
 
 #[derive(Debug)]
