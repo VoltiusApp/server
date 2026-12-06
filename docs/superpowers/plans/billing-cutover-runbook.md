@@ -3,119 +3,156 @@
 Owner executes each step only after giving an explicit go. Tick "GO (owner)" before running it.
 Stakes: one paying customer (Pro yearly, LS sub 2726018, renews 2027-12-05) must notice nothing.
 
+Spec numbering (spec section 6) vs this runbook: spec 1 (env) is step 2 here and spec 2 (webhook) is step 1 here, so `.env.prod` is filled once, never half-filled. Spec 3 is "3-pre" plus step 3; spec 4 is 4a/4b; 4c (customer notice) is new; spec 5/5b, 6, 7, 8, 9, 10 keep their numbers.
+
 Facts that drive the order:
 
 - The server renamed `ls_customer_id` to `billing_customer_id` in admin responses, so the old admin dashboard breaks on user pages: deploy server and admin dashboard back to back (steps 3 and 4a).
 - Web and docs may follow the server. The app ships in its next release; old apps keep working (they read neutral routes and `has_ls_subscription`).
 - LS keeps processing until 2027-03-31 as long as step 5 has not run. Step 5 is the point of no return.
 - The server has no LS webhook route any more; LS events cannot touch a row.
-- Compose `:?` guards in `compose.prod.yml` are the real prod guard: the container refuses to start without the Stripe variables (the in-binary startup check is dead inside the container).
-- Deploy mechanics are in `docs/runbooks/deploy-server.md` (pull, set `SERVER_TAG`, recreate, health). That runbook assumes images are built from `main`; the server branch `feat/stripe-managed-payments` must be merged (or its CI image published) first. Deploy `sha-<short>`, never `latest`.
+- SELF-HOST TRAP. The server runs in self-host mode (all billing gates open, billing routes answer 503 `BILLING_DISABLED`) whenever `STRIPE_SECRET_KEY` is empty. The production tree `~/fourretout/voltius-server` runs its own checked-out `compose.prod.yml`; on origin/main that file passes only `LEMONSQUEEZY_*` and `LS_VARIANT_*`, not the Stripe variables. So the new binary with an old compose file has no Stripe key and goes self-hosted; the old binary with a new compose file and no `LEMONSQUEEZY_API_KEY` does the same. The compose file and `SERVER_TAG` must always move together, in both directions.
+- The startup guard (`startup_misconfiguration` in `src/billing/config.rs`) refuses to start only when `LEMONSQUEEZY_API_KEY` is set AND `STRIPE_SECRET_KEY` is unset. It does not protect against the trap above inside the container; compose `:?` guards on the new file are the real protection.
+- Deploy mechanics are in `docs/runbooks/deploy-server.md`. Deploy `sha-<short>`, never `latest`.
 
 Branches: server `feat/stripe-managed-payments`, admin-dashboard `feat/stripe-billing`, web `feat/stripe-billing`, docs `docs/stripe-billing`, app `feat/stripe-billing` (next release).
 
-Plan 2 sandbox results: see "Plan 2 results" in `docs/superpowers/plans/billing-release-gate.md` (Task 5), plus "Plan 2 spike" there. Read it before step 3.
+Plan 2 sandbox results: the "Plan 2 results" section of `docs/superpowers/plans/billing-release-gate.md` is added by plan-2 Task 5 (sandbox validation). Read it, plus "Plan 2 spike", before step 3.
+
+Shared check, called "NOT-SELF-HOSTED CHECK" below (run after EVERY recreate, deploy or rollback):
+
+```sh
+curl -fsS http://127.0.0.1:14372/health
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:14372/v1/billing/subscription
+docker exec voltius-server sh -c 'test -n "$STRIPE_SECRET_KEY" && echo set'
+```
+
+Health must be 200. The unauthenticated billing call must be 401 (401 = route registered, secrets loaded; 503 `BILLING_DISABLED` = SELF-HOSTED, roll back immediately; 404 = route missing from the image; 500 = a blank secret). The last command must print `set` after the cutover deploy. After a rollback to the old binary it prints nothing and instead `LEMONSQUEEZY_API_KEY` must be set (check the same way with `LEMONSQUEEZY_API_KEY`), and the billing call must still be 401.
 
 ## Step 0: Exit risk accepted [DONE]
 
 - [x] GO (owner): on 2026-12-06 the owner accepted the Managed Payments lock-in. Stripe support's assistant, citing the docs: no automatic conversion of MP subscriptions to plain Billing (the customer reconfirms the payment method in the portal); Link-saved credentials are excluded from PAN exports. Exit path if ever needed: each subscriber reconfirms their card, renewal date kept. Not blocking.
 
-## Step 1: Prod env with LIVE ids
-
-- [ ] GO (owner)
-
-Action: owner edits `.env.prod` himself (nobody else reads or prints it; edit in place, never rewrite the file). Variable names, values live only in Stripe/`.env.prod`:
-
-- `STRIPE_SECRET_KEY` (live key; compose refuses to start if unset)
-- `STRIPE_WEBHOOK_SECRET` (from step 2; so do step 2 first, or set it right after)
-- `BILLING_PRICE_PRO_MONTHLY`, `BILLING_PRICE_PRO_YEARLY`
-- `BILLING_PRICE_TEAMS_MONTHLY`, `BILLING_PRICE_TEAMS_YEARLY`
-- `BILLING_PRICE_BUSINESS_MONTHLY`, `BILLING_PRICE_BUSINESS_YEARLY` (all six: USD prices; the six are `:?` guarded)
-- `BILLING_PRODUCT_PRO`, `BILLING_PRODUCT_TEAMS`, `BILLING_PRODUCT_BUSINESS` (two Stripe products per plan from the LS copy; the products var carries the extra Toolkit-created product so relinking matches both)
-- `BILLING_RETURN_URL` (default `https://app.voltius.app/account`)
-- `SERVER_TAG` (set at step 3)
-- `LEMONSQUEEZY_API_KEY` must NOT be set alongside Stripe (the server refuses to start).
-
-Verify: owner reads each price id in the Stripe live dashboard and confirms it is the matching plan/interval, currency USD, live mode (not `price_` ids from the sandbox acct `acct_1UjIWQEhMj99zb8w`).
-Rollback: restore the previous `.env.prod` values (keep a copy of the old file made by the owner before editing).
-
-## Step 2: Live webhook endpoint
+## Step 1: Live webhook endpoint (spec step 2)
 
 - [ ] GO (owner)
 
 Action: Stripe dashboard (live mode) → Developers → Webhooks → Add endpoint.
-- URL: `https://<prod API host>/v1/webhooks/stripe` (the public server host the owner already uses)
+- URL: `https://api.voltius.app/v1/webhooks/stripe`
 - API version: pin to `2025-03-31.basil` (the sandbox CLI forwarded `2026-11-18.endive`; the live endpoint must be pinned, the server re-fetches with basil)
 - Events (exactly six): `checkout.session.completed`, `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, `charge.refunded`, `charge.dispute.closed`
-- Copy the signing secret into `STRIPE_WEBHOOK_SECRET` in `.env.prod`.
+- Keep the signing secret aside for step 2 (do not edit `.env.prod` yet).
 
-Verify: endpoint page shows the pinned API version and six events. After step 3, send a test event from the dashboard and check Stripe's delivery log for HTTP 200.
+Verify: endpoint page shows the pinned API version and six events. A dashboard test event after step 3 is a reachability check only (signature accepted); a non-2xx answer on a synthetic object is expected and is not a failure.
 Rollback: disable or delete the endpoint (no effect on LS).
 
-## Step 3: Deploy the server
+## Step 2: Prod env with LIVE ids (spec step 1)
 
 - [ ] GO (owner)
 
-Pre-checks (read-only): the CI image for the chosen commit exists for both architectures; the diff includes new migrations (they run at startup and are not undone by a rollback; confirm they are forward-compatible with the previous binary); previous `SERVER_TAG` noted.
+Action: owner edits `.env.prod` himself (nobody else reads or prints it; edit in place, never rewrite the file; keep a dated copy of the old file first). Variable names only, values live in Stripe and `.env.prod`:
 
-Action: owner's usual deploy, following `docs/runbooks/deploy-server.md`: pull `ghcr.io/voltiusapp/voltius-server:sha-<short>`, record the old `SERVER_TAG`, set the new one in `.env.prod`, then recreate with `--env-file .env.prod` and wait for health.
+- `STRIPE_SECRET_KEY` (live key)
+- `STRIPE_WEBHOOK_SECRET` (from step 1)
+- `BILLING_PRICE_PRO_MONTHLY`, `BILLING_PRICE_PRO_YEARLY`, `BILLING_PRICE_TEAMS_MONTHLY`, `BILLING_PRICE_TEAMS_YEARLY`, `BILLING_PRICE_BUSINESS_MONTHLY`, `BILLING_PRICE_BUSINESS_YEARLY` (six live USD price ids, all `:?` guarded)
+- `BILLING_PRODUCT_PRO`, `BILLING_PRODUCT_TEAMS`, `BILLING_PRODUCT_BUSINESS`: the Toolkit copied the catalog with one Stripe product per LS variant (6 products, see "Catalog facts" in `billing-release-gate.md`). Each variable lists that plan's monthly and yearly product ids, comma-separated.
+- `BILLING_RETURN_URL` (default `https://app.voltius.app/account`)
+- KEEP every `LEMONSQUEEZY_*` and `LS_VARIANT_*` value in `.env.prod`. They are harmless to the new binary (it only refuses to start when the LS key is set and `STRIPE_SECRET_KEY` is unset) and are needed for a rollback.
+- `SERVER_TAG` is set at step 3.
+
+Verify: owner reads each id against the live dashboard: right plan and interval, USD, live mode (not sandbox ids from `acct_1UjIWQEhMj99zb8w`); for each `BILLING_PRODUCT_*` both live product ids of the plan are listed.
+Rollback: restore the dated copy of `.env.prod`.
+
+## Step 3-pre: Build the image
+
+- [ ] GO (owner)
+
+Action: merge `feat/stripe-managed-payments` to `main` (owner's usual merge); wait for the CI image build to finish. Then confirm the image exists for both architectures:
+
+```sh
+docker buildx imagetools inspect ghcr.io/voltiusapp/voltius-server:sha-<short>
+```
+
+Verify: the manifest lists `linux/amd64` and `linux/arm64`.
+Rollback: nothing is deployed yet; production is unchanged.
+
+## Step 3: Deploy the server (spec step 3)
+
+- [ ] GO (owner)
+
+Pre-checks (read-only): `git -C <server clone> diff --stat <deployed-sha>..sha-<short>` and confirm new migrations are forward-compatible with the previous binary (they run at startup and a rollback does not undo them). Record the current `SERVER_TAG` and the deployed commit of the deployment tree (`git -C ~/fourretout/voltius-server rev-parse HEAD`).
+
+Action (owner's usual deploy, `docs/runbooks/deploy-server.md`, with the extra compose step):
+1. Bring the deployment tree's tracked files to the deployed commit (owner's usual git pull of main in `~/fourretout/voltius-server`), so `compose.prod.yml` is the new one. Confirm the Stripe variables resolve, printing names only:
+
+   ```sh
+   cd ~/fourretout/voltius-server
+   docker compose -p voltius -f compose.prod.yml --env-file .env.prod config | grep -oE '^ +(STRIPE_[A-Z_]+|BILLING_[A-Z_]+):' | sort -u
+   ```
+
+   Expect `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, the six `BILLING_PRICE_*`, the three `BILLING_PRODUCT_*`, `BILLING_RETURN_URL`. Never print values; if compose errors with a `:?` message, step 2 is incomplete.
+2. Pull, set `SERVER_TAG=sha-<short>` in `.env.prod`, recreate with `--env-file .env.prod`, wait for health.
 
 Verify:
-- container health `healthy`; logs show no "variable is not set".
-- Smoke test: log in as the LS customer, `GET /v1/billing/subscription` still returns Pro with `has_ls_subscription=true`, provider `lemonsqueezy`. Mutating routes for that user answer 409 `BILLING_MIGRATION_PENDING` (expected until step 5).
-- Stripe dashboard test event delivered with 200.
+- NOT-SELF-HOSTED CHECK (shared check above): health 200, unauthenticated billing 401, `set` printed.
+- `docker inspect voltius-server --format '{{.Image}}'` matches the manifest digest; if a migration shipped, the `_sqlx_migrations` query from `deploy-server.md` shows `success`.
+- Read-only look at the customer: admin dashboard user page, or `SELECT subscription_tier, billing_provider, subscription_renews_at FROM users WHERE email = '<customer email>'` shows pro, `lemonsqueezy`, renewal 2027-12-05.
+- Stripe dashboard test event: reachability only.
+- Re-pack the secrets bundle (`bootstrap-host.md`, "The secrets bundle") once the checks pass: it carries `.env.prod`, and `ansible/migrate.yml` refuses a host whose bundle disagrees with the running image.
 
-Rollback: set `SERVER_TAG` back to the old tag and recreate. LS still processes until 2027-03-31 as long as step 5 has not run. Migrations stay applied.
+Rollback: revert the tree's `compose.prod.yml` to the previous commit AND set `SERVER_TAG` back to the old tag together, then recreate; run the NOT-SELF-HOSTED CHECK in its post-rollback form (401 and the LS key present); re-pack the secrets bundle. The LS values kept in `.env.prod` make this work. LS still processes until 2027-03-31 as long as step 5 has not run. Migrations stay applied.
 
-## Step 4: Deploy admin dashboard, then web and docs
+## Step 4: Other deploys
 
 - [ ] GO (owner) 4a: admin dashboard, immediately after step 3 (same sitting)
 - [ ] GO (owner) 4b: web (`feat/stripe-billing`) and docs (`docs/stripe-billing`)
+- [ ] GO (owner) 4c: send the 14-day customer notice; record the date sent: ____ (earliest step 5b date = this date + 14 days: ____). The owner's personal email (previously step 8) can serve as this notice so the customer receives one message: it says payments move to Stripe, same plan and price, same renewal date 2027-12-05, nothing to do. Send it only after 4a and 4b are live.
 
-Action: owner's usual deploy for each repo (merge the branch named above, then the usual publish).
-Verify: 4a admin user detail page shows the billing customer id without errors. 4b web account page loads the plan, the fine print "Payments are processed by Stripe, our reseller and merchant of record." appears; docs billing pages render.
-Rollback: redeploy the previous version of that repo. Rolling back only the admin dashboard while the server stays on the new version breaks user pages, so roll them back together.
+Action: owner's usual deploy for each repo.
+Verify: 4a admin user detail page shows the billing customer id without errors. 4b web account page loads the plan and the fine print "Payments are processed by Stripe, our reseller and merchant of record."; docs billing pages render.
+Rollback: redeploy the previous version of that repo. Roll back server and admin dashboard together.
 
 ## Step 5: Lemon Squeezy Migration Toolkit (point of no return)
 
 - [ ] GO (owner) 5a: migrate customers
-- [ ] GO (owner) 5b: migrate subscriptions (after 5a done and the customer notice period for that batch respected)
+- [ ] GO (owner) 5b: migrate subscriptions. Only on or after the 4c notice date + 14 days.
 
-Action: Stripe dashboard → Lemon Squeezy Migration Toolkit app → "Migrate customers", then "Migrate subscriptions". Each batch needs a 14-day customer notice; send it before the batch (the single customer's email is step 8, but it must go out inside this notice window). Never run subscriptions before customers.
+Action: Stripe dashboard → Lemon Squeezy Migration Toolkit app → "Migrate customers" (5a), later "Migrate subscriptions" (5b). Never run subscriptions before customers.
 
-Step 5b verification (double-charge guard):
-- In LS, sub 2726018 is marked migrated or cancelled with no future LS charge.
-- In Stripe, exactly one subscription exists for that customer (no duplicate).
+Before 5b: in the Toolkit preview/settings check that the billing anchor for sub 2726018 is 2027-12-05 and that nothing will be charged now. If either is wrong, stop.
 
-Rollback: none once subscriptions are migrated. If duplicate or still billing on LS, stop, cancel the unwanted one by hand in its dashboard (keep the Stripe sub if its renewal date is 2027-12-05), and contact support if needed. Do not proceed to step 6 until 5b is clean.
+5b verification (double-charge guard):
+- In LS, sub 2726018 is marked migrated or cancelled with no future LS charge. If the Toolkit does not cancel the LS sub itself, cancelling it by hand in LS may send LS's own cancellation email to the customer: the owner decides whether to accept that.
+- In Stripe, exactly one subscription exists for that customer; it has no paid invoice (nothing charged at migration) and its next invoice date is 2027-12-05.
+
+Rollback: none once subscriptions are migrated. If two Stripe subscriptions exist, first run the step 6 SELECT form `SELECT billing_subscription_id FROM users WHERE email = '<customer email>'` and cancel only the OTHER one in Stripe. Cancelling the stored one fires `customer.subscription.deleted` and drops the customer to free. A cancel is not a refund; refund separately if a charge happened. If LS still bills, cancel it by hand (see the email caveat). Do not go to step 6 until 5b is clean.
 
 ## Step 6: Database check (read-only)
 
 - [ ] GO (owner)
 
-Action (owner runs against the prod DB in his usual way; this is a SELECT):
+Action (owner runs it in his usual way against the prod DB):
 
 ```sql
 SELECT count(*) FROM users
 WHERE billing_provider = 'lemonsqueezy' AND billing_subscription_id IS NOT NULL;
 ```
 
-Expected: 0. The webhook relink (by email, metadata-less subs) normally flips the row to `stripe` after the Toolkit creates the subscription. If not 0, list the rows, relink the leftovers by hand, and re-run. Note the 4 hand-comped business accounts must never be touched in bulk SQL.
-Rollback: none needed (read-only).
+Expected 0 (the webhook relinks by email and flips the row to `stripe`). If not 0, list the rows, relink leftovers by hand, re-run. Never touch the 4 hand-comped business accounts in bulk SQL.
+Rollback: none (read-only).
 
 ## Step 7: Check the customer's Stripe subscription
 
 - [ ] GO (owner)
 
-Verify: the Stripe sub has the same renewal date (2027-12-05), a card attached (`default_payment_method`), and the customer sees Pro in the app (provider now `stripe`). Customer portal link opens from the app.
-Rollback: if the renewal date differs or the card is missing, do not email yet; fix in Stripe (the Stripe sub's billing anchor/trial end must reproduce 2027-12-05) before telling the customer.
+Verify: the Stripe sub has renewal date 2027-12-05 and a card attached (`default_payment_method`); read-only `SELECT subscription_tier, billing_provider, subscription_renews_at FROM users WHERE email = '<customer email>'` (or the admin dashboard user page) shows pro, `stripe`, 2027-12-05.
+Rollback: if the date or card is wrong, fix it in Stripe before anything else; the customer already got the notice, so the owner may add a short follow-up.
 
-## Step 8: Customer email
+## Step 8: Customer follow-up email (optional)
 
 - [ ] GO (owner)
 
-Action: owner writes and sends a personal email: payments move to Stripe, same plan and price, same renewal date 2027-12-05, nothing to do. (If the 14-day notice of step 5 was not already sent, this is not it; send before 5.)
-Verify: sent. Rollback: n/a.
+If the 4c email already served as the notice, send nothing more unless step 7 turned up something to explain. Same renewal date 2027-12-05, no action needed.
 
 ## Step 9: Cleanups
 
@@ -130,17 +167,17 @@ Verify: the key no longer authenticates; the account is gone. Rollback: none (sa
 
 - [ ] GO (owner)
 
-- First live fees: check the 1.5 % Managed Payments promo is applied; if not, contact Stripe support. (Not documented; verify on real fees.)
-- Confirm the Managed Payments merchant-of-record entity name used on the privacy page, "Stripe Payments Europe, Ltd.", against Stripe's Managed Payments terms; fix the page if it differs.
+- First live fees: check the 1.5 % Managed Payments promo is applied (undocumented); if not, contact Stripe support.
+- From the plan-2 Task 7 review: confirm the merchant-of-record entity named on the privacy page ("Stripe Payments Europe, Ltd.") against Stripe's Managed Payments terms; fix the page if it differs.
 - Confirm no dev or staging DB applied the old migration 077.
 
 ## Remaining items from plan 1 relevant to cutover
 
-- Compose `:?` guards, not the binary, are the prod guard for missing Stripe variables.
+- Compose `:?` guards on the new file, not the binary, are the prod guard for missing Stripe variables (see the self-host trap).
 - After the Toolkit run, count `lemonsqueezy` rows with a subscription id = 0 (step 6) and relink leftovers by hand.
-- Live endpoint pinned to `2025-03-31.basil` (step 2).
-- Deleting an account during an incomplete payment may return 502 (Stripe refuses `cancel_at_period_end` on incomplete); not reachable through Checkout, unlikely for the migrated customer.
+- Live endpoint pinned to `2025-03-31.basil` (step 1).
+- Deleting an account during an incomplete payment may return 502 (Stripe refuses `cancel_at_period_end` on incomplete); not reachable through Checkout.
 - Unknown: how long SEPA stays `incomplete`; if days, `effective_tier` treats any linked sub as paid and must be fixed.
-- No plan-change portal under MP: upgrades go through the new upgrade endpoint, otherwise cancel then re-checkout.
-- Seats can be reduced below member count (pre-existing); newly created teams show `seat_plan='free'` until reconcile (pre-existing).
+- No plan-change portal under MP: upgrades use the new upgrade endpoint.
+- Seats can be reduced below member count and new teams show `seat_plan='free'` until reconcile (both pre-existing).
 - Cosmetic and race items (sync_subscription last-writer-wins, admin counts include incomplete, repo-wide `cargo fmt` PR) are not cutover blockers.
