@@ -130,6 +130,9 @@ pub async fn end_subscription(
             billing_price_id = NULL,
             subscription_cancelled = FALSE,
             subscription_renews_at = NULL,
+            billing_scheduled_tier = NULL,
+            billing_scheduled_seats = NULL,
+            billing_scheduled_at = NULL,
             subscription_ends_at = CASE WHEN old.unpaid THEN u.subscription_ends_at
                                         ELSE COALESCE(u.subscription_ends_at, NOW()) END,
             trial_used = u.trial_used OR NOT old.unpaid,

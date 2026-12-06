@@ -6,7 +6,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
-use tracing::error;
+use tracing::{error, info};
 use uuid::Uuid;
 
 use crate::auth::AuthUser;
@@ -39,6 +39,14 @@ pub struct SubscriptionInfoResponse {
     pub has_ls_subscription: bool,
     pub has_paid_subscription: bool,
     pub billing_provider: Option<String>,
+    pub scheduled_change: Option<ScheduledChange>,
+}
+
+#[derive(Serialize, Debug, PartialEq, Eq)]
+pub struct ScheduledChange {
+    pub plan: String,
+    pub seats: Option<i32>,
+    pub effective_at: i64,
 }
 
 #[derive(Serialize)]
@@ -114,6 +122,7 @@ pub(crate) struct BillingRow {
     customer_id: Option<String>,
     pub(crate) subscription_id: Option<String>,
     pub(crate) status: Option<String>,
+    pub(crate) scheduled: bool,
 }
 
 impl BillingRow {
@@ -141,10 +150,11 @@ pub(crate) async fn fetch_billing_row(
             Option<String>,
             Option<String>,
             Option<String>,
+            bool,
         ),
     >(
         "SELECT billing_provider, billing_customer_id, billing_subscription_id,
-                billing_subscription_status
+                billing_subscription_status, billing_scheduled_tier IS NOT NULL
          FROM users WHERE id = $1",
     )
     .bind(user_id)
@@ -159,6 +169,7 @@ pub(crate) async fn fetch_billing_row(
         customer_id: row.1,
         subscription_id: row.2,
         status: row.3,
+        scheduled: row.4,
     })
 }
 
@@ -176,9 +187,42 @@ async fn stripe_subscription_id(pool: &PgPool, user_id: Uuid) -> Result<String, 
         .ok_or_else(|| status_response(StatusCode::NOT_FOUND))
 }
 
+/// Releases the subscription's schedule, if any: a cancel must not leave a plan change behind.
+async fn release_attached_schedule(subscription_id: &str) -> Result<(), StatusCode> {
+    let sub = stripe::get_subscription(subscription_id)
+        .await
+        .map_err(StatusCode::from)?;
+    if let Some(schedule) = stripe::schedule_id(&sub) {
+        stripe::release_schedule(schedule)
+            .await
+            .map_err(StatusCode::from)?;
+        info!(
+            subscription_id,
+            schedule_id = schedule,
+            "Scheduled plan change released before cancelling"
+        );
+    }
+    Ok(())
+}
+
+pub(crate) async fn clear_scheduled_change<'e>(
+    exec: impl sqlx::PgExecutor<'e>,
+    user_id: Uuid,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE users SET billing_scheduled_tier = NULL, billing_scheduled_seats = NULL,
+            billing_scheduled_at = NULL WHERE id = $1",
+    )
+    .bind(user_id)
+    .execute(exec)
+    .await
+    .map(|_| ())
+}
+
 /// Stop a subscription from renewing: it runs to the end of the paid period.
 /// Account deletion calls this so a deleted account is never billed again.
 pub(crate) async fn stop_renewal(subscription_id: &str) -> Result<(), StatusCode> {
+    release_attached_schedule(subscription_id).await?;
     stripe::set_cancel_at_period_end(subscription_id, true)
         .await
         .map(|_| ())
@@ -191,6 +235,9 @@ async fn set_renewal(
     subscription_id: &str,
     cancel: bool,
 ) -> Result<(), StatusCode> {
+    if cancel {
+        release_attached_schedule(subscription_id).await?;
+    }
     let body = stripe::set_cancel_at_period_end(subscription_id, cancel)
         .await
         .map_err(StatusCode::from)?;
@@ -204,6 +251,12 @@ async fn set_renewal(
             error!(error = %e, user_id = %user_id, "Failed to persist subscription state");
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
+    if cancel {
+        clear_scheduled_change(pool, user_id).await.map_err(|e| {
+            error!(error = %e, user_id = %user_id, "Failed to clear the scheduled plan change");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    }
     Ok(())
 }
 
@@ -383,6 +436,9 @@ pub async fn update_seats(
     if row.is_lemonsqueezy() {
         return Err(migration_pending_response());
     }
+    if row.scheduled {
+        return Err(coded_error(StatusCode::CONFLICT, "DOWNGRADE_SCHEDULED"));
+    }
     if body.seats < MIN_SEATS {
         return Err(status_response(StatusCode::UNPROCESSABLE_ENTITY));
     }
@@ -477,11 +533,15 @@ pub async fn get_subscription(
             Option<chrono::DateTime<chrono::Utc>>,
             Option<chrono::DateTime<chrono::Utc>>,
             Option<String>,
+            Option<String>,
+            Option<i32>,
+            Option<chrono::DateTime<chrono::Utc>>,
         ),
     >(
         "SELECT subscription_tier, trial_ends_at, seat_count, billing_subscription_id,
                 billing_subscription_status, subscription_cancelled, subscription_renews_at,
-                subscription_ends_at, billing_provider
+                subscription_ends_at, billing_provider, billing_scheduled_tier,
+                billing_scheduled_seats, billing_scheduled_at
          FROM users WHERE id = $1",
     )
     .bind(auth.0)
@@ -521,6 +581,14 @@ pub async fn get_subscription(
         has_ls_subscription: paid,
         has_paid_subscription: paid,
         billing_provider: row.8,
+        scheduled_change: match (row.9, row.11) {
+            (Some(plan), Some(at)) => Some(ScheduledChange {
+                plan,
+                seats: row.10,
+                effective_at: at.timestamp(),
+            }),
+            _ => None,
+        },
     }))
 }
 
@@ -612,6 +680,7 @@ mod tests {
             has_ls_subscription: true,
             has_paid_subscription: true,
             billing_provider: Some("stripe".to_string()),
+            scheduled_change: None,
         };
 
         let serialized = serde_json::to_value(response).expect("response serializes");
@@ -1119,7 +1188,7 @@ mod tests {
         assert!(info.cancelled);
         assert!(cancelled(pool.clone()).await);
         assert!(has(
-            &form(&cap.lock().unwrap()[0].2),
+            &form(&cap.lock().unwrap().last().unwrap().2),
             "cancel_at_period_end",
             "true"
         ));
@@ -1138,6 +1207,135 @@ mod tests {
             "cancel_at_period_end",
             "false"
         ));
+    }
+
+    async fn schedule_teams_to_pro(pool: &PgPool, user: Uuid) {
+        sqlx::query(
+            "UPDATE users SET billing_scheduled_tier = 'pro', billing_scheduled_seats = NULL,
+                billing_scheduled_at = to_timestamp(1800000000) WHERE id = $1",
+        )
+        .bind(user)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn scheduled_tier(pool: &PgPool, user: Uuid) -> Option<String> {
+        sqlx::query_scalar("SELECT billing_scheduled_tier FROM users WHERE id = $1")
+            .bind(user)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    fn scheduled_sub_routes() -> Vec<(String, String)> {
+        let mut sub: serde_json::Value = serde_json::from_str(sub_json(true)).unwrap();
+        sub["schedule"] = serde_json::json!("sub_sched_1");
+        vec![
+            (
+                "/v1/subscription_schedules/sub_sched_1/release".into(),
+                r#"{"id":"sub_sched_1","status":"released"}"#.into(),
+            ),
+            ("/v1/subscriptions/sub_1".into(), sub.to_string()),
+        ]
+    }
+
+    #[tokio::test]
+    async fn seats_while_downgrade_scheduled_is_409_before_stripe() {
+        let pool = test_pool_or_skip!();
+        let _billing = BillingMode::hosted();
+        let (base, cap) = mock(200, sub_json(false)).await;
+        std::env::set_var("STRIPE_API_BASE", &base);
+        let user = verified_user(&pool).await;
+        set_billing(&pool, user, "stripe", "active", "teams").await;
+        schedule_teams_to_pro(&pool, user).await;
+
+        let res = set_seats(&pool, user, 7).await;
+
+        let (status, json) = error_parts(res.expect_err("refused")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(json, serde_json::json!({"error": "DOWNGRADE_SCHEDULED"}));
+        assert!(cap.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancel_releases_the_schedule_first_and_clears_it() {
+        let pool = test_pool_or_skip!();
+        let _billing = BillingMode::hosted();
+        let (base, cap) = mock_routes(scheduled_sub_routes()).await;
+        std::env::set_var("STRIPE_API_BASE", &base);
+        let user = verified_user(&pool).await;
+        set_billing(&pool, user, "stripe", "active", "teams").await;
+        schedule_teams_to_pro(&pool, user).await;
+
+        let info = cancel_subscription(State(pool.clone()), Extension(AuthUser(user)))
+            .await
+            .expect("cancel")
+            .0;
+        clear_env();
+
+        assert!(info.cancelled);
+        assert_eq!(info.scheduled_change, None);
+        assert_eq!(scheduled_tier(&pool, user).await, None);
+        assert_eq!(
+            requests(&cap),
+            [
+                "GET /v1/subscriptions/sub_1",
+                "POST /v1/subscription_schedules/sub_sched_1/release",
+                "POST /v1/subscriptions/sub_1",
+            ]
+        );
+        let c = cap.lock().unwrap();
+        assert!(has(&form(&c[2].2), "cancel_at_period_end", "true"));
+    }
+
+    #[tokio::test]
+    async fn stop_renewal_releases_the_schedule_first() {
+        let _billing = BillingMode::hosted();
+        let (base, cap) = mock_routes(scheduled_sub_routes()).await;
+        std::env::set_var("STRIPE_API_BASE", &base);
+        let res = stop_renewal("sub_1").await;
+        clear_env();
+        assert_eq!(res, Ok(()));
+        assert_eq!(
+            requests(&cap),
+            [
+                "GET /v1/subscriptions/sub_1",
+                "POST /v1/subscription_schedules/sub_sched_1/release",
+                "POST /v1/subscriptions/sub_1",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn subscription_info_reports_the_scheduled_change() {
+        let pool = test_pool_or_skip!();
+        let user = seed_user(&pool).await;
+        set_billing(&pool, user, "stripe", "active", "teams").await;
+        let info = get_subscription(State(pool.clone()), Extension(AuthUser(user)))
+            .await
+            .expect("info")
+            .0;
+        assert_eq!(info.scheduled_change, None);
+
+        schedule_teams_to_pro(&pool, user).await;
+        let info = get_subscription(State(pool), Extension(AuthUser(user)))
+            .await
+            .expect("info")
+            .0;
+        assert_eq!(
+            info.scheduled_change,
+            Some(ScheduledChange {
+                plan: "pro".into(),
+                seats: None,
+                effective_at: 1_800_000_000,
+            })
+        );
+        let v = serde_json::to_value(info).unwrap();
+        assert_eq!(
+            v["scheduled_change"],
+            serde_json::json!({"plan": "pro", "seats": null, "effective_at": 1_800_000_000})
+        );
     }
 }
 

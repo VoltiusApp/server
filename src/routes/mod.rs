@@ -3,6 +3,7 @@ pub mod admin;
 pub mod audit;
 pub mod auth;
 pub mod billing;
+pub mod billing_downgrade;
 pub mod billing_upgrade;
 pub mod client_version;
 pub mod health;

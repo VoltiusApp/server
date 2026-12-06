@@ -106,6 +106,9 @@ pub async fn stripe_webhook(
             Some(sub) => end(&pool, sub, "subscription_expired").await,
             None => Err(Failure::BadPayload("subscription id")),
         },
+        "subscription_schedule.released"
+        | "subscription_schedule.canceled"
+        | "subscription_schedule.completed" => schedule_ended(&pool, obj).await,
         "charge.refunded" => {
             if fully_refunded(obj) {
                 revoke(&pool, obj, kind, "refunded").await
@@ -189,6 +192,48 @@ async fn revoke(
         Err(e) => return Err(e.into()),
     }
     end(pool, &sub, reason).await
+}
+
+/// Clears the stored scheduled change once the subscription carries no other schedule.
+async fn schedule_ended(pool: &PgPool, obj: &Value) -> Result<Option<Uuid>, Failure> {
+    let schedule = obj["id"]
+        .as_str()
+        .ok_or(Failure::BadPayload("schedule id"))?;
+    let Some(sub) = obj["subscription"]
+        .as_str()
+        .or_else(|| obj["released_subscription"].as_str())
+    else {
+        info!(
+            schedule_id = schedule,
+            "Stripe webhook: schedule without subscription"
+        );
+        return Ok(None);
+    };
+    let current = match stripe::get_subscription(sub).await {
+        Ok(v) => stripe::schedule_id(&v).map(str::to_string),
+        Err(StripeError::Http(404)) => None,
+        Err(e) => return Err(e.into()),
+    };
+    if current.as_deref().is_some_and(|c| c != schedule) {
+        info!(subscription_id = sub, schedule_id = schedule, current = ?current, "Stripe webhook: a newer schedule is attached, scheduled change kept");
+        return Ok(None);
+    }
+    let cleared = sqlx::query(
+        "UPDATE users SET billing_scheduled_tier = NULL, billing_scheduled_seats = NULL,
+            billing_scheduled_at = NULL
+         WHERE billing_subscription_id = $1 AND billing_scheduled_tier IS NOT NULL",
+    )
+    .bind(sub)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    info!(
+        subscription_id = sub,
+        schedule_id = schedule,
+        cleared,
+        "Stripe webhook: schedule ended"
+    );
+    Ok(None)
 }
 
 struct Resolved {
@@ -315,6 +360,16 @@ async fn sync_subscription(
         }
         return Ok(None);
     };
+    sqlx::query(
+        "UPDATE users SET billing_scheduled_tier = NULL, billing_scheduled_seats = NULL,
+            billing_scheduled_at = NULL
+         WHERE id = $1 AND billing_scheduled_tier IS NOT NULL
+           AND ($2 OR billing_scheduled_tier = subscription_tier)",
+    )
+    .bind(uid)
+    .bind(stripe::schedule_id(&v).is_none())
+    .execute(&mut *tx)
+    .await?;
     if r.mode == LinkMode::MigrationRelink {
         sqlx::query(
             "INSERT INTO admin_audit_log (admin_email, target_id, action, detail)
@@ -1093,6 +1148,163 @@ mod tests {
                 Some(1)
             )
         );
+    }
+
+    async fn scheduled_teams_user(pool: &PgPool, sub: &str) -> Uuid {
+        let uid = paying_user(pool, sub).await;
+        sqlx::query(
+            "UPDATE users SET subscription_tier = 'teams', billing_scheduled_tier = 'pro',
+                billing_scheduled_seats = NULL, billing_scheduled_at = to_timestamp(1900000000)
+             WHERE id = $1",
+        )
+        .bind(uid)
+        .execute(pool)
+        .await
+        .unwrap();
+        uid
+    }
+
+    async fn scheduled(pool: &PgPool, uid: Uuid) -> (Option<String>, Option<i32>, bool) {
+        sqlx::query_as(
+            "SELECT billing_scheduled_tier, billing_scheduled_seats, billing_scheduled_at IS NOT NULL
+             FROM users WHERE id = $1",
+        )
+        .bind(uid)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    const CLEARED: (Option<String>, Option<i32>, bool) = (None, None, false);
+
+    fn kept() -> (Option<String>, Option<i32>, bool) {
+        (Some("pro".into()), None, true)
+    }
+
+    fn sub_with_schedule(sub: &str, uid: Uuid, price: &str, schedule: Option<&str>) -> String {
+        let mut v: Value = serde_json::from_str(&sub_json(
+            sub,
+            Some(uid),
+            "active",
+            price,
+            "prod_any",
+            "cus_s",
+        ))
+        .unwrap();
+        v["schedule"] = json!(schedule);
+        v.to_string()
+    }
+
+    async fn updated_with(
+        pool: &PgPool,
+        uid: Uuid,
+        sub: &str,
+        price: &str,
+        schedule: Option<&str>,
+    ) {
+        let (base, _cap) = mock_routes(vec![(
+            format!("/v1/subscriptions/{sub}"),
+            sub_with_schedule(sub, uid, price, schedule),
+        )])
+        .await;
+        std::env::set_var("STRIPE_API_BASE", &base);
+        let obj = json!({"id": sub, "object": "subscription"});
+        assert_eq!(
+            send(pool, "customer.subscription.updated", obj).await,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn renewal_to_the_scheduled_tier_clears_the_scheduled_change() {
+        let pool = crate::test_pool_or_skip!();
+        let _env = Env::new(NOWHERE);
+        let seed = seed_user(&pool).await;
+        let sub = format!("sub_sc1_{}", seed.simple());
+        let uid = scheduled_teams_user(&pool, &sub).await;
+
+        updated_with(&pool, uid, &sub, "price_wh_teams", Some("sub_sched_1")).await;
+        assert_eq!(scheduled(&pool, uid).await, kept());
+
+        updated_with(&pool, uid, &sub, "price_wh_pro", Some("sub_sched_1")).await;
+        assert_eq!(row(&pool, uid).await.0, "pro");
+        assert_eq!(scheduled(&pool, uid).await, CLEARED);
+    }
+
+    #[tokio::test]
+    async fn subscription_without_schedule_clears_the_scheduled_change() {
+        let pool = crate::test_pool_or_skip!();
+        let _env = Env::new(NOWHERE);
+        let seed = seed_user(&pool).await;
+        let sub = format!("sub_sc2_{}", seed.simple());
+        let uid = scheduled_teams_user(&pool, &sub).await;
+
+        updated_with(&pool, uid, &sub, "price_wh_teams", None).await;
+        assert_eq!(row(&pool, uid).await.0, "teams");
+        assert_eq!(scheduled(&pool, uid).await, CLEARED);
+    }
+
+    #[tokio::test]
+    async fn schedule_end_events_clear_the_scheduled_change() {
+        let pool = crate::test_pool_or_skip!();
+        let _env = Env::new(NOWHERE);
+        for (kind, field) in [
+            ("subscription_schedule.released", "released_subscription"),
+            ("subscription_schedule.canceled", "subscription"),
+            ("subscription_schedule.completed", "subscription"),
+        ] {
+            let seed = seed_user(&pool).await;
+            let sub = format!("sub_sc3_{}", seed.simple());
+            let uid = scheduled_teams_user(&pool, &sub).await;
+            let (base, cap) = mock_routes(vec![(
+                format!("/v1/subscriptions/{sub}"),
+                sub_with_schedule(&sub, uid, "price_wh_teams", None),
+            )])
+            .await;
+            std::env::set_var("STRIPE_API_BASE", &base);
+            let mut obj = json!({"id": "sub_sched_1", "object": "subscription_schedule",
+                "subscription": null, "released_subscription": null});
+            obj[field] = json!(sub);
+            assert_eq!(send(&pool, kind, obj).await, StatusCode::OK, "{kind}");
+            assert_eq!(scheduled(&pool, uid).await, CLEARED, "{kind}");
+            assert_eq!(row(&pool, uid).await.0, "teams", "{kind}");
+            assert_eq!(requests(&cap), [format!("GET /v1/subscriptions/{sub}")]);
+        }
+    }
+
+    #[tokio::test]
+    async fn release_of_an_older_schedule_keeps_the_new_one() {
+        let pool = crate::test_pool_or_skip!();
+        let _env = Env::new(NOWHERE);
+        let seed = seed_user(&pool).await;
+        let sub = format!("sub_sc4_{}", seed.simple());
+        let uid = scheduled_teams_user(&pool, &sub).await;
+        let (base, _cap) = mock_routes(vec![(
+            format!("/v1/subscriptions/{sub}"),
+            sub_with_schedule(&sub, uid, "price_wh_teams", Some("sub_sched_new")),
+        )])
+        .await;
+        std::env::set_var("STRIPE_API_BASE", &base);
+        let obj = json!({"id": "sub_sched_old", "object": "subscription_schedule",
+            "subscription": null, "released_subscription": sub});
+        assert_eq!(
+            send(&pool, "subscription_schedule.released", obj).await,
+            StatusCode::OK
+        );
+        assert_eq!(scheduled(&pool, uid).await, kept());
+    }
+
+    #[tokio::test]
+    async fn deleted_subscription_clears_the_scheduled_change() {
+        let pool = crate::test_pool_or_skip!();
+        let _env = Env::new(NOWHERE);
+        let seed = seed_user(&pool).await;
+        let sub = format!("sub_sc5_{}", seed.simple());
+        let uid = scheduled_teams_user(&pool, &sub).await;
+        let status = send(&pool, "customer.subscription.deleted", json!({"id": sub})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(row(&pool, uid).await.0, "free");
+        assert_eq!(scheduled(&pool, uid).await, CLEARED);
     }
 
     #[tokio::test]

@@ -624,6 +624,9 @@ pub struct UserDetail {
     billing_subscription_id: Option<String>,
     billing_provider: Option<String>,
     stripe_dashboard_url: Option<String>,
+    billing_scheduled_tier: Option<String>,
+    billing_scheduled_seats: Option<i32>,
+    billing_scheduled_at: Option<DateTime<Utc>>,
     admin_override: bool,
     created_at: DateTime<Utc>,
     seat_count: Option<i32>,
@@ -651,6 +654,7 @@ pub async fn get_user(
                is_banned, is_admin, ban_reason, banned_at, admin_notes, discount_pct,
                billing_customer_id, billing_subscription_id, admin_override, created_at, seat_count,
                billing_provider, {} AS stripe_dashboard_url,
+               billing_scheduled_tier, billing_scheduled_seats, billing_scheduled_at,
                last_seen_on, deleted_at, deletion_reason, deleted_by,
                email_verified, email_verified_at, email_undeliverable_at,
                pro_trial_available, teams_trial_available,
@@ -2705,6 +2709,27 @@ mod admin_handler_tests {
             .await
             .expect("current_date");
         assert_eq!(body["last_seen_on"].as_str(), Some(today.to_string().as_str()));
+    }
+
+    #[tokio::test]
+    async fn user_detail_exposes_the_scheduled_change() {
+        let pool = test_pool_or_skip!();
+        let user = seed_user(&pool).await;
+        let body = serde_json::to_value(get_user(State(pool.clone()), Path(user)).await.unwrap().0).unwrap();
+        assert!(body["billing_scheduled_tier"].is_null());
+        assert!(body["billing_scheduled_at"].is_null());
+        sqlx::query(
+            "UPDATE users SET billing_scheduled_tier = 'teams', billing_scheduled_seats = 4,
+                 billing_scheduled_at = to_timestamp(1800000000) WHERE id = $1",
+        )
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let body = serde_json::to_value(get_user(State(pool.clone()), Path(user)).await.unwrap().0).unwrap();
+        assert_eq!(body["billing_scheduled_tier"], "teams");
+        assert_eq!(body["billing_scheduled_seats"], 4);
+        assert_eq!(body["billing_scheduled_at"], "2027-01-15T08:00:00Z");
     }
 
     #[tokio::test]

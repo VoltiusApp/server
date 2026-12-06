@@ -54,10 +54,10 @@ docker exec voltius-server sh -c 'for v in BILLING_PRODUCT_PRO BILLING_PRODUCT_T
 Action: Stripe dashboard (live mode) → Developers → Webhooks → Add endpoint.
 - URL: `https://api.voltius.app/v1/webhooks/stripe`
 - API version: pin to `2025-03-31.basil` (the sandbox CLI forwarded `2026-11-18.endive`; the live endpoint must be pinned, the server re-fetches with basil)
-- Events (exactly six): `checkout.session.completed`, `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, `charge.refunded`, `charge.dispute.closed`
+- Events (exactly nine): `checkout.session.completed`, `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, `charge.refunded`, `charge.dispute.closed`, `subscription_schedule.released`, `subscription_schedule.canceled`, `subscription_schedule.completed`
 - Keep the signing secret aside for step 2 (do not edit `.env.prod` yet).
 
-Verify: endpoint page shows the pinned API version and six events. A dashboard test event after step 3 is a reachability check only (signature accepted); a non-2xx answer on a synthetic object is expected and is not a failure.
+Verify: endpoint page shows the pinned API version and nine events. A dashboard test event after step 3 is a reachability check only (signature accepted); a non-2xx answer on a synthetic object is expected and is not a failure.
 Rollback: disable or delete the endpoint (no effect on LS).
 
 ## Step 2: Prod env with LIVE ids (spec step 1)
@@ -116,9 +116,13 @@ Verify:
 
 Rollback gate: from step 3 on, live checkout can create Stripe subscriptions, so "before step 5" is not enough. Roll back only if BOTH hold: `SELECT count(*) FROM users WHERE billing_provider='stripe'` = 0, AND the live Stripe dashboard → Subscriptions shows zero (this catches a checkout whose webhook has not landed yet). The down migration cannot keep `billing_provider='stripe'` rows (`DROP COLUMN billing_provider` loses them). If either is non-zero, the owner decides case by case (for example refund and cancel in Stripe first); never roll back blindly. A rollback must revert the schema too, or every user is locked out. In order:
 1. Stop the new server container.
-2. Revert 077 (its down section is commented out in `migrations/077_billing_provider_neutral.sql`; run exactly this, paused to past_due is not reverted):
+2. Revert 078, then 077 (their down sections are commented out in `migrations/078_billing_scheduled_change.sql` and `migrations/077_billing_provider_neutral.sql`; run exactly this, paused to past_due is not reverted; 078's columns only hold scheduled downgrades, which the old binary does not know):
    ```sql
    BEGIN;
+   ALTER TABLE users DROP COLUMN billing_scheduled_at;
+   ALTER TABLE users DROP COLUMN billing_scheduled_seats;
+   ALTER TABLE users DROP COLUMN billing_scheduled_tier;
+   DELETE FROM _sqlx_migrations WHERE version = 78;
    UPDATE users SET billing_subscription_status = 'on_trial' WHERE billing_subscription_status = 'trialing';
    ALTER TABLE users DROP COLUMN billing_provider;
    ALTER TABLE users RENAME COLUMN billing_price_id TO ls_variant_id;
@@ -201,6 +205,7 @@ Verify: the key no longer authenticates; the account is gone. Rollback: none (sa
 - First live fees: check the 1.5 % Managed Payments promo is applied (undocumented); if not, contact Stripe support.
 - From the plan-2 Task 7 review: confirm the merchant-of-record entity named on the privacy page ("Stripe Payments Europe, Ltd.") against Stripe's Managed Payments terms; fix the page if it differs.
 - Confirm no dev or staging DB applied the old migration 077.
+- Watch the first real scheduled downgrade (the sandbox cannot simulate the renewal). Before its `effective_at` (admin user page "Scheduled", or `billing_scheduled_at`): the Stripe subscription has a schedule with two phases, phase 0 the current price and quantity ending at the period end, phase 1 the lower price, `iterations` 1, both `proration_behavior` none, `end_behavior` release. After the renewal: the renewal invoice amount equals the lower price (times the scheduled seats, plus tax) with no proration line and no credit; the `customer.subscription.updated` webhook moved `subscription_tier` to the scheduled tier and cleared `billing_scheduled_*`; the payment method carried over (invoice paid); a Pro target's team members lost access as for any tier drop. If the invoice or tier is wrong, fix the subscription in Stripe by hand before the customer notices, and stop offering self-serve downgrades until understood.
 
 ## Remaining items from plan 1 relevant to cutover
 
@@ -209,6 +214,6 @@ Verify: the key no longer authenticates; the account is gone. Rollback: none (sa
 - Live endpoint pinned to `2025-03-31.basil` (step 1).
 - Deleting an account during an incomplete payment may return 502 (Stripe refuses `cancel_at_period_end` on incomplete); not reachable through Checkout.
 - Unknown: how long SEPA stays `incomplete`; if days, `effective_tier` treats any linked sub as paid and must be fixed.
-- No plan-change portal under MP: upgrades use the new upgrade endpoint.
+- No plan-change portal under MP: upgrades use the new upgrade endpoint; downgrades are scheduled at renewal by `POST /v1/billing/downgrade` (subscription schedule; never `/cancel` a schedule, it cancels the subscription).
 - Seats can be reduced below member count and new teams show `seat_plan='free'` until reconcile (both pre-existing).
 - Cosmetic and race items (sync_subscription last-writer-wins, admin counts include incomplete, repo-wide `cargo fmt` PR) are not cutover blockers.

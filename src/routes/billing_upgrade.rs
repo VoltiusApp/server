@@ -84,7 +84,7 @@ impl Resolved {
     }
 }
 
-fn plan_rank(tier: &str) -> u8 {
+pub(crate) fn plan_rank(tier: &str) -> u8 {
     match tier {
         "pro" => 1,
         "teams" => 2,
@@ -93,12 +93,12 @@ fn plan_rank(tier: &str) -> u8 {
     }
 }
 
-fn stripe_error(e: StripeError) -> Response {
+pub(crate) fn stripe_error(e: StripeError) -> Response {
     status_response(e.into())
 }
 
-fn bad_gateway(what: &str) -> Response {
-    error!(field = what, "Stripe upgrade response missing a field");
+pub(crate) fn bad_gateway(what: &str) -> Response {
+    error!(field = what, "Stripe billing response missing a field");
     status_response(StatusCode::BAD_GATEWAY)
 }
 
@@ -116,8 +116,12 @@ fn no_subscription() -> Response {
     coded_error(StatusCode::NOT_FOUND, "NO_SUBSCRIPTION")
 }
 
+pub(crate) fn downgrade_scheduled() -> Response {
+    coded_error(StatusCode::CONFLICT, "DOWNGRADE_SCHEDULED")
+}
+
 #[allow(clippy::result_large_err)]
-fn check_seats(seats: u32, used: i64) -> Result<(), Response> {
+pub(crate) fn check_seats(seats: u32, used: i64) -> Result<(), Response> {
     if !(MIN_SEATS..=MAX_SEATS).contains(&seats) {
         return Err(status_response(StatusCode::UNPROCESSABLE_ENTITY));
     }
@@ -131,24 +135,15 @@ fn check_seats(seats: u32, used: i64) -> Result<(), Response> {
     Ok(())
 }
 
-/// Stored tier and `admin_override`.
-async fn plan_row(pool: &PgPool, user_id: Uuid) -> Result<(String, bool), StatusCode> {
-    sqlx::query_as("SELECT subscription_tier, admin_override FROM users WHERE id = $1")
-        .bind(user_id)
-        .fetch_one(pool)
-        .await
-        .map_err(|e| {
-            error!(error = %e, user_id = %user_id, "Failed to fetch tier for upgrade");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })
+/// The stored side of a plan change, checked before any Stripe call except a pending payment's invoice.
+pub(crate) struct Eligible {
+    pub(crate) sub_id: String,
+    pub(crate) from_tier: String,
+    pub(crate) scheduled: bool,
 }
 
 #[allow(clippy::result_large_err)]
-async fn resolve(
-    pool: &PgPool,
-    user_id: Uuid,
-    body: &UpgradeRequest,
-) -> Result<Resolved, Response> {
+pub(crate) async fn eligible(pool: &PgPool, user_id: Uuid) -> Result<Eligible, Response> {
     if self_host::is_self_hosted() {
         return Err(status_response(StatusCode::SERVICE_UNAVAILABLE));
     }
@@ -158,7 +153,15 @@ async fn resolve(
     if row.is_lemonsqueezy() {
         return Err(migration_pending_response());
     }
-    let (from_tier, admin_override) = plan_row(pool, user_id).await.map_err(status_response)?;
+    let (from_tier, admin_override): (String, bool) =
+        sqlx::query_as("SELECT subscription_tier, admin_override FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_one(pool)
+            .await
+            .map_err(|e| {
+                error!(error = %e, user_id = %user_id, "Failed to fetch tier for a plan change");
+                status_response(StatusCode::INTERNAL_SERVER_ERROR)
+            })?;
     if admin_override {
         return Err(coded_error(StatusCode::CONFLICT, "PLAN_MANAGED"));
     }
@@ -182,6 +185,80 @@ async fn resolve(
         Some("cancelled") => return Err(coded_error(StatusCode::CONFLICT, "RESUME_FIRST")),
         _ => return Err(no_subscription()),
     }
+    Ok(Eligible {
+        sub_id,
+        from_tier,
+        scheduled: row.scheduled,
+    })
+}
+
+#[allow(clippy::result_large_err)]
+pub(crate) async fn active_subscription(sub_id: &str) -> Result<Value, Response> {
+    let sub = stripe::get_subscription_with_invoice(sub_id)
+        .await
+        .map_err(stripe_error)?;
+    if !sub["pending_update"].is_null() {
+        return Err(payment_pending(&sub));
+    }
+    match sub["status"].as_str() {
+        Some("active") => {}
+        Some("trialing") => return Err(coded_error(StatusCode::CONFLICT, "TRIAL_ACTIVE")),
+        Some("incomplete" | "past_due" | "unpaid") => return Err(payment_pending(&sub)),
+        _ => return Err(no_subscription()),
+    }
+    if sub["cancel_at_period_end"].as_bool() == Some(true) {
+        return Err(coded_error(StatusCode::CONFLICT, "RESUME_FIRST"));
+    }
+    Ok(sub)
+}
+
+/// `items.data[0].id` and whether it bills yearly.
+#[allow(clippy::result_large_err)]
+pub(crate) fn item_interval(sub: &Value) -> Result<(String, bool), Response> {
+    let item = &sub["items"]["data"][0];
+    let item_id = item["id"]
+        .as_str()
+        .ok_or_else(|| bad_gateway("items.data[0].id"))?
+        .to_string();
+    let yearly = match item["price"]["recurring"]["interval"].as_str() {
+        Some("year") => true,
+        Some("month") => false,
+        _ => return Err(bad_gateway("items.data[0].price.recurring.interval")),
+    };
+    Ok((item_id, yearly))
+}
+
+/// The configured price of `plan` for the interval, in the subscription's currency.
+#[allow(clippy::result_large_err)]
+pub(crate) async fn target_price(
+    plan: Plan,
+    yearly: bool,
+    sub: &Value,
+) -> Result<(String, Value), Response> {
+    let price_id = price_id_for(plan, yearly)
+        .ok_or_else(|| status_response(StatusCode::SERVICE_UNAVAILABLE))?;
+    let price = stripe::get_price(&price_id).await.map_err(stripe_error)?;
+    let currency = price["currency"].as_str();
+    if currency.is_none() || currency != sub["currency"].as_str() {
+        return Err(coded_error(StatusCode::CONFLICT, "UNSUPPORTED_CURRENCY"));
+    }
+    Ok((price_id, price))
+}
+
+#[allow(clippy::result_large_err)]
+async fn resolve(
+    pool: &PgPool,
+    user_id: Uuid,
+    body: &UpgradeRequest,
+) -> Result<Resolved, Response> {
+    let Eligible {
+        sub_id,
+        from_tier,
+        scheduled,
+    } = eligible(pool, user_id).await?;
+    if scheduled {
+        return Err(downgrade_scheduled());
+    }
 
     let plan = Plan::parse(&body.plan).ok_or_else(|| status_response(StatusCode::BAD_REQUEST))?;
     if !plan.per_seat() || plan_rank(plan.as_tier()) <= plan_rank(&from_tier) {
@@ -197,32 +274,9 @@ async fn resolve(
         check_seats(seats, used)?;
     }
 
-    let sub = stripe::get_subscription_with_invoice(&sub_id)
-        .await
-        .map_err(stripe_error)?;
-    if !sub["pending_update"].is_null() {
-        return Err(payment_pending(&sub));
-    }
-    match sub["status"].as_str() {
-        Some("active") => {}
-        Some("trialing") => return Err(coded_error(StatusCode::CONFLICT, "TRIAL_ACTIVE")),
-        Some("incomplete" | "past_due" | "unpaid") => return Err(payment_pending(&sub)),
-        _ => return Err(no_subscription()),
-    }
-    if sub["cancel_at_period_end"].as_bool() == Some(true) {
-        return Err(coded_error(StatusCode::CONFLICT, "RESUME_FIRST"));
-    }
-
+    let sub = active_subscription(&sub_id).await?;
+    let (item_id, yearly) = item_interval(&sub)?;
     let item = &sub["items"]["data"][0];
-    let item_id = item["id"]
-        .as_str()
-        .ok_or_else(|| bad_gateway("items.data[0].id"))?
-        .to_string();
-    let yearly = match item["price"]["recurring"]["interval"].as_str() {
-        Some("year") => true,
-        Some("month") => false,
-        _ => return Err(bad_gateway("items.data[0].price.recurring.interval")),
-    };
     let quantity = match body.seats {
         Some(seats) => seats,
         None => {
@@ -236,13 +290,7 @@ async fn resolve(
         }
     };
 
-    let price_id = price_id_for(plan, yearly)
-        .ok_or_else(|| status_response(StatusCode::SERVICE_UNAVAILABLE))?;
-    let price = stripe::get_price(&price_id).await.map_err(stripe_error)?;
-    let currency = price["currency"].as_str();
-    if currency.is_none() || currency != sub["currency"].as_str() {
-        return Err(coded_error(StatusCode::CONFLICT, "UNSUPPORTED_CURRENCY"));
-    }
+    let (price_id, price) = target_price(plan, yearly, &sub).await?;
 
     Ok(Resolved {
         sub,
@@ -749,6 +797,41 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(json, json!({"error": "PLAN_MANAGED"}));
+        assert!(requests(&cap).is_empty());
+    }
+
+    #[tokio::test]
+    async fn upgrade_while_downgrade_scheduled_is_409() {
+        let pool = test_pool_or_skip!();
+        let (base, cap) = stripe_mock(pro_monthly(), None).await;
+        let _env = env(&base);
+        let user = user_with(&pool, "stripe", "active", "teams").await;
+        sqlx::query(
+            "UPDATE users SET billing_scheduled_tier = 'pro',
+                billing_scheduled_at = to_timestamp(1828483200) WHERE id = $1",
+        )
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (status, json) = parts(
+            preview(&pool, user, "business", Some(3))
+                .await
+                .err()
+                .expect("refused"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(json, json!({"error": "DOWNGRADE_SCHEDULED"}));
+        let (status, json) = parts(
+            apply(&pool, user, "business", Some(3), Some(now()))
+                .await
+                .err()
+                .expect("refused"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(json, json!({"error": "DOWNGRADE_SCHEDULED"}));
         assert!(requests(&cap).is_empty());
     }
 

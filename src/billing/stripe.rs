@@ -359,6 +359,69 @@ pub async fn get_price(id: &str) -> Result<Value, StripeError> {
     request(reqwest::Method::GET, &format!("/v1/prices/{id}"), None).await
 }
 
+/// The schedule attached to a subscription, whether expanded or not.
+pub fn schedule_id(sub: &Value) -> Option<&str> {
+    sub["schedule"]
+        .as_str()
+        .or_else(|| sub["schedule"]["id"].as_str())
+}
+
+pub async fn create_schedule_from(
+    sub_id: &str,
+    idempotency_key: Option<&str>,
+) -> Result<Value, StripeError> {
+    let f = [("from_subscription", sub_id.to_string())];
+    request_with_idempotency(
+        reqwest::Method::POST,
+        "/v1/subscription_schedules",
+        Some(&f),
+        idempotency_key,
+    )
+    .await
+}
+
+pub struct DowngradePhases<'a> {
+    pub schedule_id: &'a str,
+    pub start_date: i64,
+    pub current_price: &'a str,
+    pub current_qty: u32,
+    pub period_end: i64,
+    pub target_price: &'a str,
+    pub target_qty: u32,
+}
+
+pub async fn set_downgrade_phases(p: &DowngradePhases<'_>) -> Result<Value, StripeError> {
+    let f = [
+        ("end_behavior", "release".to_string()),
+        ("proration_behavior", "none".into()),
+        ("phases[0][items][0][price]", p.current_price.into()),
+        ("phases[0][items][0][quantity]", p.current_qty.to_string()),
+        ("phases[0][start_date]", p.start_date.to_string()),
+        ("phases[0][end_date]", p.period_end.to_string()),
+        ("phases[0][proration_behavior]", "none".into()),
+        ("phases[1][items][0][price]", p.target_price.into()),
+        ("phases[1][items][0][quantity]", p.target_qty.to_string()),
+        ("phases[1][iterations]", "1".into()),
+        ("phases[1][proration_behavior]", "none".into()),
+    ];
+    request(
+        reqwest::Method::POST,
+        &format!("/v1/subscription_schedules/{}", p.schedule_id),
+        Some(&f),
+    )
+    .await
+}
+
+/// Detaches the schedule and keeps the subscription. Never `/cancel`: it cancels the subscription.
+pub async fn release_schedule(schedule_id: &str) -> Result<Value, StripeError> {
+    request(
+        reqwest::Method::POST,
+        &format!("/v1/subscription_schedules/{schedule_id}/release"),
+        Some(&[]),
+    )
+    .await
+}
+
 fn card_of(pm: &Value) -> Option<Card> {
     Some(Card {
         brand: pm["card"]["brand"].as_str()?.to_string(),
@@ -714,6 +777,90 @@ pub(crate) mod tests {
         teardown();
         assert_eq!(v["currency"], "usd");
         assert_eq!(cap.lock().unwrap()[0].0, "/v1/prices/price_t");
+    }
+
+    #[tokio::test]
+    async fn schedule_helpers_post_spike_fields() {
+        let _g = EnvLockGuard(env_lock());
+        let (base, cap) = mock_routes(vec![
+            (
+                "/v1/subscription_schedules".into(),
+                r#"{"id":"sub_sched_1"}"#.into(),
+            ),
+            (
+                "/v1/subscription_schedules/sub_sched_1".into(),
+                r#"{"id":"sub_sched_1"}"#.into(),
+            ),
+            (
+                "/v1/subscription_schedules/sub_sched_1/release".into(),
+                r#"{"id":"sub_sched_1","status":"released"}"#.into(),
+            ),
+        ])
+        .await;
+        setup(&base);
+        create_schedule_from("sub_1", Some("downgrade-k"))
+            .await
+            .unwrap();
+        set_downgrade_phases(&DowngradePhases {
+            schedule_id: "sub_sched_1",
+            start_date: 1796556376,
+            current_price: "price_t",
+            current_qty: 3,
+            period_end: 1799234776,
+            target_price: "price_p",
+            target_qty: 1,
+        })
+        .await
+        .unwrap();
+        release_schedule("sub_sched_1").await.unwrap();
+        teardown();
+        let c = cap.lock().unwrap();
+        let paths: Vec<&str> = c.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "POST /v1/subscription_schedules",
+                "POST /v1/subscription_schedules/sub_sched_1",
+                "POST /v1/subscription_schedules/sub_sched_1/release",
+            ]
+        );
+        assert_eq!(c[0].1["idempotency-key"], "downgrade-k");
+        assert_eq!(
+            form(&c[0].2),
+            [("from_subscription".into(), "sub_1".into())]
+        );
+        let f = form(&c[1].2);
+        for (k, v) in [
+            ("end_behavior", "release"),
+            ("proration_behavior", "none"),
+            ("phases[0][items][0][price]", "price_t"),
+            ("phases[0][items][0][quantity]", "3"),
+            ("phases[0][start_date]", "1796556376"),
+            ("phases[0][end_date]", "1799234776"),
+            ("phases[0][proration_behavior]", "none"),
+            ("phases[1][items][0][price]", "price_p"),
+            ("phases[1][items][0][quantity]", "1"),
+            ("phases[1][iterations]", "1"),
+            ("phases[1][proration_behavior]", "none"),
+        ] {
+            assert!(has(&f, k, v), "missing {k}={v}");
+        }
+        assert_eq!(f.len(), 11);
+        assert!(!f.iter().any(|(k, _)| k.contains("duration")));
+        assert!(c[1].1.get("idempotency-key").is_none());
+    }
+
+    #[test]
+    fn schedule_id_reads_plain_or_expanded() {
+        assert_eq!(
+            schedule_id(&serde_json::json!({"schedule": "sub_sched_1"})),
+            Some("sub_sched_1")
+        );
+        assert_eq!(
+            schedule_id(&serde_json::json!({"schedule": {"id": "sub_sched_2"}})),
+            Some("sub_sched_2")
+        );
+        assert_eq!(schedule_id(&serde_json::json!({"schedule": null})), None);
     }
 
     const PM_VISA: &str = r#"{"id":"pm_1","card":{"brand":"visa","last4":"4242"}}"#;

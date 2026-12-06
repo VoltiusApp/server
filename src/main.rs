@@ -819,6 +819,11 @@ async fn main() {
             post(routes::billing_upgrade::apply_upgrade),
         )
         .route(
+            "/v1/billing/downgrade",
+            post(routes::billing_downgrade::schedule_downgrade)
+                .delete(routes::billing_downgrade::cancel_downgrade),
+        )
+        .route(
             "/v1/billing/subscription",
             get(routes::billing::get_subscription),
         )
