@@ -136,3 +136,32 @@ Note for check 3: this sub had no card on the sub or the customer (preview showe
 - `sub_1UjdaAEhMj99zb8wh8w7tCJ2` (`cus_Vl9tWXktvhxuqy`): swapped back to Pro monthly x1 with `proration_behavior=none`, active, not cancelled, no `pending_update`, `current_period_end` 1799234776, card visa 4242. Two new paid upgrade invoices on the customer (above).
 - `sub_1UjdYLEhMj99zb8w4Mrjt6wt` (`cus_Vl9s1J1dnsv6JO`): swapped back to `price_1UjdYKEhMj99zb8whg6VdVCT` x1 with `proration_behavior=none`, `cancel_at_period_end=true` again, customer default payment method cleared. One new paid upgrade invoice.
 - Stack stopped (`run.sh stop`), database `voltius_t10` dropped.
+
+## Plan 2 spike: downgrade at renewal
+
+Run 2026-12-06 with raw curl against the same sandbox, API version `2025-03-31.basil`, on `sub_1UjdaAEhMj99zb8wh8w7tCJ2` (`cus_Vl9tWXktvhxuqy`, item `si_Vl9txFlBfXMQLA`, card visa 4242). Monthly prices: Pro `price_1UjSr5EhMj99zb8wp0j4y2FT` (900), Teams `price_1UjSr6EhMj99zb8w4ophOHqy` (1800/seat), Business `price_1UjSr7EhMj99zb8wEXw9hNl4`. Period `1796556376`–`1799234776`. Tax 20 % exclusive (`txr_1UjdSPEhMj99zb8wLBHhsTyi`). `sub_1UjdYL…` was not touched.
+
+Verdict: Managed Payments accepts both mechanisms. A (subscription schedule) is the one that matches "change at renewal": nothing changes now, and Stripe switches the price at `current_period_end`. B applies at once.
+
+| # | Question | Request | Result | IDs |
+|---|---|---|---|---|
+| Setup | Pro x1 → Teams x3 | preview, then `POST /subscriptions/{id}` `items[0][price]=Teams`, `quantity=3`, `proration_behavior=always_invoice`, `payment_behavior=pending_if_incomplete`, same `proration_date` | 200; preview `amount_due` 5379 = invoice `total` 5379, paid | `in_1UjgGfEhMj99zb8wgVeaDI86` |
+| A1 | Create a schedule from the sub | `POST /subscription_schedules` `from_subscription=<sub>` | 200, `status=active`, `end_behavior=release`, one phase (Teams x3, start 1796556376, end 1799234776). Sub gets `schedule=<id>`, items unchanged. Events `subscription_schedule.created`, then `customer.subscription.updated` with `previous_attributes={"schedule":null}` | `sub_sched_1UjgGnEhMj99zb8wgGyaALbY` |
+| A2 | Add the downgrade phase | `POST /subscription_schedules/{id}` `end_behavior=release`, `proration_behavior=none`, `phases[0]` = start_date 1796556376, end_date 1799234776, Teams x3, `proration_behavior=none`; `phases[1]` = Pro x1, `iterations=1`, `proration_behavior=none` | 200. Phase 1 runs 1799234776–1801913176 with Pro x1. Sub unchanged now (Teams x3, `pending_update` null). Event `subscription_schedule.updated`. `phases[][duration]` is refused on basil (400 `parameter_unknown`): use `iterations` | same |
+| A3 | Next invoice preview | `POST /invoices/create_preview` `schedule=<id>`; also `customer`+`subscription` only | Both 200, the same: `amount_due` 1080 (one line, Pro x1, 900, `proration=false`, tax 180), no credit | same |
+| A4 | Cancel the scheduled change | `POST /subscription_schedules/{id}/release` (must be POST) | 200, `status=released`, `released_subscription=<sub>`. Sub: `schedule` null, Teams x3, same period; preview back to 6480 (3 x 1800 + tax). Events `customer.subscription.updated` (`previous_attributes={"schedule":"sub_sched_…"}`) and `subscription_schedule.released`. Never use `/cancel`: it cancels the subscription | same |
+| B1 | Immediate swap with no proration | preview with `subscription_details[proration_behavior]=none`, then `POST /subscriptions/{id}` `items[0][price]=Pro`, `quantity=1`, `proration_behavior=none` | 200. Applied at once: Pro x1, `billing_cycle_anchor` and `current_period_end` kept, no invoice, no credit. Next preview 1080. The customer loses the paid Teams seats for the rest of the period, so the server would have to keep the old tier until renewal itself | — |
+| B2 | Webhook that shows the change | `customer.subscription.updated` | `previous_attributes` keys `items`, `plan`, `quantity`; the old item price and quantity are in `previous_attributes.items.data[0]`, the new ones in `object.items.data[0]` | `evt_1UjgHlEhMj99zb8wa7yw1TH9` |
+| D1 | Per-seat: Teams x3 → Pro x1 | A2 | Phase 1 has Pro, `quantity` 1. Preview line quantity 1 | `sub_sched_1UjgGn…` |
+| D2 | Business x3 → Teams x3 | upgrade to Business x3 (as in Setup), then A1 + A2 with `phases[1]` Teams x3 | Upgrade invoice paid, `total` 9683. Phase 1 Teams x3; preview 6480 | `in_1UjgI9EhMj99zb8wuUqZGjrg`, `sub_sched_1UjgIDEhMj99zb8wZbYozdrC` |
+| D3 | Seat change while a schedule is attached | `POST /subscriptions/{id}` `items[0][quantity]=4`, `proration_behavior=none` | 200. Stripe rewrites the current phase (new `start_date` 1796566800, Business x4) but leaves phase 1 at Teams x3: the next preview still bills 3 seats. The server must update the schedule's next phase when seats change, or release and re-create it | same |
+| D4 | Phase defaults | read the schedule after A2/D2 | When a phase has no `proration_behavior`, it reads `create_prorations`. The top-level `proration_behavior=none` only governs that update call. Set it per phase | — |
+| C | Renewal simulation | — | Not possible on these subs. `test_clock` is null on the sub and the customer; a test clock can only be set when a customer is created, and MP forbids creating subs outside Checkout. A Checkout session for a test-clock customer was not tried | — |
+
+Not verified: the real transition at `current_period_end` under MP. That covers the renewal invoice amount, the `customer.subscription.updated` event at the phase change (items Teams → Pro), the schedule being released at the end of `iterations`, and whether the MP/Link payment method carries into the new phase. A2 phases inherit the sub's `default_payment_method` (phase `default_payment_method` null), and `automatic_tax.enabled=true` was copied into the phases.
+
+Note: a `customer.subscription.updated` with `metadata.t6_nudge` was seen on this sub about 10 minutes before the spike, from another actor.
+
+### Sandbox state left
+
+- `sub_1UjdaAEhMj99zb8wh8w7tCJ2`: Pro monthly x1 (restored with `proration_behavior=none`), active, `cancel_at_period_end=false`, `schedule` null, `pending_update` null, period 1796556376–1799234776, `default_payment_method` `pm_1Ujda7EhMj99zb8wqX6o2sud`. Next invoice preview 1080. Both schedules `released`. Two new paid upgrade invoices (5379, 9683).
