@@ -27,8 +27,14 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:14372/v1/billing/subsc
 docker exec voltius-server sh -c 'test -n "$STRIPE_SECRET_KEY" && echo set'
 ```
 
-Pass/fail: after the cutover deploy the `docker exec` line must print `set`. Add an unauthenticated, unsigned `curl -s -o /dev/null -w '%{http_code}
-' -X POST http://127.0.0.1:14372/v1/webhooks/stripe`: it must answer 4xx (bad or missing signature), NOT 503 (503 = self-hosted, roll back). The `/health` 200 and the 401 on `/v1/billing/subscription` only mean the server is up and auth works (404 = route missing from the image, 500 = a blank secret).
+Both checks below are mandatory, because `test -n` also passes on a whitespace-only value. After the cutover deploy the `docker exec` line must print `set`, and an unauthenticated, unsigned webhook POST must answer 4xx (bad or missing signature), NOT 503:
+
+```sh
+curl -s -o /dev/null -w '%{http_code}
+' -X POST http://127.0.0.1:14372/v1/webhooks/stripe
+```
+
+A 503 on the new binary means self-hosted (no usable `STRIPE_SECRET_KEY`) OR `STRIPE_WEBHOOK_SECRET` unset (`webhooks.rs:61-63`); both are failures, roll back or fix the env. The `/health` 200 and the 401 on `/v1/billing/subscription` only mean the server is up and auth works (404 = route missing from the image, 500 = a blank secret).
 
 After a rollback to the old binary, run the same checks with `LEMONSQUEEZY_API_KEY` in the env test and POST `/v1/webhooks/lemonsqueezy` (expect 4xx, not 503), PLUS an authenticated request that touches the database: the admin dashboard home loads, or `GET /v1/billing/subscription` with a real session returns 200. A 401 or health 200 alone proves nothing after a rollback (see step 3 rollback).
 
@@ -109,10 +115,11 @@ Verify:
 - Stripe dashboard test event: reachability only.
 - Re-pack the secrets bundle (`bootstrap-host.md`, "The secrets bundle") once the checks pass: it carries `.env.prod`, and `ansible/migrate.yml` refuses a host whose bundle disagrees with the running image.
 
-Rollback (only while no Stripe subscription exists, i.e. before step 5; afterwards it needs a manual owner decision, because the down migration cannot keep `billing_provider='stripe'` rows: `DROP COLUMN billing_provider` loses them). A rollback must revert the schema too, or every user is locked out. In order:
+Rollback gate: from step 3 on, live checkout can create Stripe subscriptions, so "before step 5" is not enough. Roll back only if BOTH hold: `SELECT count(*) FROM users WHERE billing_provider='stripe'` = 0, AND the live Stripe dashboard → Subscriptions shows zero (this catches a checkout whose webhook has not landed yet). The down migration cannot keep `billing_provider='stripe'` rows (`DROP COLUMN billing_provider` loses them). If either is non-zero, the owner decides case by case (for example refund and cancel in Stripe first); never roll back blindly. A rollback must revert the schema too, or every user is locked out. In order:
 1. Stop the new server container.
 2. Revert 077 (its down section is commented out in `migrations/077_billing_provider_neutral.sql`; run exactly this, paused to past_due is not reverted):
    ```sql
+   BEGIN;
    UPDATE users SET billing_subscription_status = 'on_trial' WHERE billing_subscription_status = 'trialing';
    ALTER TABLE users DROP COLUMN billing_provider;
    ALTER TABLE users RENAME COLUMN billing_price_id TO ls_variant_id;
@@ -120,6 +127,7 @@ Rollback (only while no Stripe subscription exists, i.e. before step 5; afterwar
    ALTER TABLE users RENAME COLUMN billing_subscription_id TO ls_subscription_id;
    ALTER TABLE users RENAME COLUMN billing_customer_id TO ls_customer_id;
    DELETE FROM _sqlx_migrations WHERE version = 77;
+   COMMIT;
    ```
    Any later migration shipped in the same release must be reverted the same way; the pre-deploy dump is the reference. If in doubt, restore the dump instead.
 3. Revert the tree's `compose.prod.yml` to the previous commit AND set `SERVER_TAG` back to the old tag together, then recreate. The kept `LEMONSQUEEZY_*` values are what let the old binary start in billing mode.
