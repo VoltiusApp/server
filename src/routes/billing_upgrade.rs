@@ -21,6 +21,7 @@ use crate::routes::{coded_error, coded_error_with};
 use crate::self_host;
 
 const PREVIEW_VALIDITY_SECS: i64 = 600;
+const MAX_SEATS: u32 = 1000;
 
 #[derive(Deserialize)]
 pub struct UpgradeRequest {
@@ -117,7 +118,7 @@ fn no_subscription() -> Response {
 
 #[allow(clippy::result_large_err)]
 fn check_seats(seats: u32, used: i64) -> Result<(), Response> {
-    if seats < MIN_SEATS {
+    if !(MIN_SEATS..=MAX_SEATS).contains(&seats) {
         return Err(status_response(StatusCode::UNPROCESSABLE_ENTITY));
     }
     if i64::from(seats) < used {
@@ -130,8 +131,9 @@ fn check_seats(seats: u32, used: i64) -> Result<(), Response> {
     Ok(())
 }
 
-async fn stored_tier(pool: &PgPool, user_id: Uuid) -> Result<String, StatusCode> {
-    sqlx::query_scalar("SELECT subscription_tier FROM users WHERE id = $1")
+/// Stored tier and `admin_override`.
+async fn plan_row(pool: &PgPool, user_id: Uuid) -> Result<(String, bool), StatusCode> {
+    sqlx::query_as("SELECT subscription_tier, admin_override FROM users WHERE id = $1")
         .bind(user_id)
         .fetch_one(pool)
         .await
@@ -156,6 +158,10 @@ async fn resolve(
     if row.is_lemonsqueezy() {
         return Err(migration_pending_response());
     }
+    let (from_tier, admin_override) = plan_row(pool, user_id).await.map_err(status_response)?;
+    if admin_override {
+        return Err(coded_error(StatusCode::CONFLICT, "PLAN_MANAGED"));
+    }
     let Some(sub_id) = row
         .subscription_id
         .filter(|_| row.provider.as_deref() == Some("stripe"))
@@ -165,17 +171,19 @@ async fn resolve(
     match row.status.as_deref() {
         Some("active") => {}
         Some("incomplete" | "past_due" | "unpaid") => {
-            let sub = stripe::get_subscription_with_invoice(&sub_id)
-                .await
-                .map_err(stripe_error)?;
-            return Err(payment_pending(&sub));
+            return Err(match stripe::get_subscription_with_invoice(&sub_id).await {
+                Ok(sub) => payment_pending(&sub),
+                Err(e) => {
+                    warn!(error = ?e, subscription_id = %sub_id, "Invoice URL unavailable for a pending payment");
+                    coded_error(StatusCode::CONFLICT, "PAYMENT_PENDING")
+                }
+            });
         }
         Some("cancelled") => return Err(coded_error(StatusCode::CONFLICT, "RESUME_FIRST")),
         _ => return Err(no_subscription()),
     }
 
     let plan = Plan::parse(&body.plan).ok_or_else(|| status_response(StatusCode::BAD_REQUEST))?;
-    let from_tier = stored_tier(pool, user_id).await.map_err(status_response)?;
     if !plan.per_seat() || plan_rank(plan.as_tier()) <= plan_rank(&from_tier) {
         return Err(coded_error(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -350,37 +358,39 @@ pub async fn apply_upgrade(
         ));
     }
     let state = stripe::parse_subscription(&updated).ok_or_else(|| bad_gateway("subscription"))?;
-    record_upgrade(&pool, auth.0, &r, &state, proration_date)
-        .await
-        .map_err(|e| {
+    match record_upgrade(&pool, auth.0, &r, &state, proration_date).await {
+        Ok(true) => {}
+        Ok(false) => {
+            error!(user_id = %auth.0, subscription_id = %r.sub_id, "Upgrade paid in Stripe but not applied (not current or admin_override): check by hand");
+            return Err(status_response(StatusCode::INTERNAL_SERVER_ERROR));
+        }
+        Err(e) => {
             error!(error = %e, user_id = %auth.0, subscription_id = %r.sub_id, "Upgrade paid in Stripe but not stored: the webhook will converge");
-            status_response(StatusCode::INTERNAL_SERVER_ERROR)
-        })?;
+            return Err(status_response(StatusCode::INTERNAL_SERVER_ERROR));
+        }
+    }
     get_subscription(State(pool), Extension(auth))
         .await
         .map_err(status_response)
 }
 
+/// `Ok(false)` when the row was not updated: Stripe charged, nothing stored.
 async fn record_upgrade(
     pool: &PgPool,
     user_id: Uuid,
     r: &Resolved,
     state: &SubscriptionState,
     proration_date: i64,
-) -> sqlx::Result<()> {
+) -> sqlx::Result<bool> {
+    let seats = i32::try_from(r.quantity).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
     let mut tx = pool.begin().await?;
     let PersistOutcome::Updated(uid) =
         persist_for_user(&mut *tx, user_id, state, LinkMode::CurrentOnly).await?
     else {
-        error!(
-            user_id = %user_id,
-            subscription_id = %r.sub_id,
-            "Upgrade paid but not applied (not current or admin_override): check by hand"
-        );
-        return Ok(());
+        return Ok(false);
     };
     sqlx::query("UPDATE users SET seat_count = $1 WHERE id = $2 AND admin_override = FALSE")
-        .bind(r.quantity as i32)
+        .bind(seats)
         .bind(uid)
         .execute(&mut *tx)
         .await?;
@@ -402,13 +412,15 @@ async fn record_upgrade(
     .await?;
     tx.commit().await?;
     info!(user_id = %uid, subscription_id = %r.sub_id, to_tier = r.plan.as_tier(), "Subscription upgraded");
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::billing::stripe::tests::{form, has, mock_routes, Captured};
+    use crate::billing::stripe::tests::{
+        form, has, mock_routes, mock_routes_with_status, Captured,
+    };
     use crate::test_pool_or_skip;
     use crate::test_support::{seed_team, seed_user, BillingMode};
     use axum::body::to_bytes;
@@ -709,6 +721,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn preview_admin_override_is_plan_managed() {
+        let pool = test_pool_or_skip!();
+        let (base, cap) = stripe_mock(pro_monthly(), None).await;
+        let _env = env(&base);
+        let user = user_with(&pool, "stripe", "active", "pro").await;
+        sqlx::query("UPDATE users SET admin_override = TRUE WHERE id = $1")
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (status, json) = parts(
+            preview(&pool, user, "teams", Some(3))
+                .await
+                .err()
+                .expect("refused"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(json, json!({"error": "PLAN_MANAGED"}));
+        let (status, json) = parts(
+            apply(&pool, user, "teams", Some(3), Some(now()))
+                .await
+                .err()
+                .expect("refused"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(json, json!({"error": "PLAN_MANAGED"}));
+        assert!(requests(&cap).is_empty());
+    }
+
+    #[tokio::test]
+    async fn preview_incomplete_with_stripe_down_is_payment_pending_without_url() {
+        let pool = test_pool_or_skip!();
+        let (base, cap) = mock_routes_with_status(vec![(
+            "/v1/subscriptions/sub_1".into(),
+            500,
+            r#"{"error":{}}"#.into(),
+        )])
+        .await;
+        let _env = env(&base);
+        let user = user_with(&pool, "stripe", "past_due", "pro").await;
+        let (status, json) = parts(
+            preview(&pool, user, "teams", Some(3))
+                .await
+                .err()
+                .expect("refused"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(json, json!({"error": "PAYMENT_PENDING"}));
+        assert_eq!(requests(&cap).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn preview_seats_over_cap_is_422() {
+        let pool = test_pool_or_skip!();
+        let (base, cap) = stripe_mock(pro_monthly(), None).await;
+        let _env = env(&base);
+        let user = user_with(&pool, "stripe", "active", "pro").await;
+        let res = preview(&pool, user, "teams", Some(1001)).await;
+        assert_eq!(
+            res.err().expect("refused").status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert!(requests(&cap).is_empty());
+
+        let (base, cap) =
+            stripe_mock(sub("active", "month", "price_tm", "prod_teams", 1001), None).await;
+        std::env::set_var("STRIPE_API_BASE", &base);
+        let teams = user_with(&pool, "stripe", "active", "teams").await;
+        let res = preview(&pool, teams, "business", None).await;
+        assert_eq!(
+            res.err().expect("refused").status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert!(!requests(&cap).iter().any(|r| r.contains("create_preview")));
+    }
+
+    #[tokio::test]
+    async fn apply_not_stored_is_500() {
+        let pool = test_pool_or_skip!();
+        let mut other = sub("active", "month", "price_tm", "prod_teams", 3);
+        other["id"] = json!("sub_other");
+        let (base, _cap) = stripe_mock(pro_monthly(), Some(other)).await;
+        let _env = env(&base);
+        let user = user_with(&pool, "stripe", "active", "pro").await;
+        let res = apply(&pool, user, "teams", Some(3), Some(now())).await;
+        assert_eq!(
+            res.err().expect("refused").status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(tier_and_seats(&pool, user).await, ("pro".into(), None));
+    }
+
+    #[tokio::test]
     async fn preview_teams_two_seats_is_422() {
         let pool = test_pool_or_skip!();
         let (base, cap) = stripe_mock(pro_monthly(), None).await;
@@ -813,6 +921,7 @@ mod tests {
             ("subscription_details[items][0][price]", "price_ty"),
             ("subscription_details[items][0][quantity]", "3"),
             ("subscription_details[proration_date]", pd.as_str()),
+            ("subscription_details[proration_behavior]", "always_invoice"),
         ] {
             assert!(has(&f, k, v), "missing {k}={v}");
         }
@@ -880,6 +989,8 @@ mod tests {
             ("items[0][price]", "price_tm"),
             ("items[0][quantity]", "3"),
             ("proration_date", pd.as_str()),
+            ("payment_behavior", "pending_if_incomplete"),
+            ("proration_behavior", "always_invoice"),
         ] {
             assert!(has(&f, k, v), "missing {k}={v}");
         }

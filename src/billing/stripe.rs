@@ -48,6 +48,15 @@ async fn request(
     path: &str,
     form: Option<&[(&str, String)]>,
 ) -> Result<Value, StripeError> {
+    request_with_idempotency(method, path, form, None).await
+}
+
+async fn request_with_idempotency(
+    method: reqwest::Method,
+    path: &str,
+    form: Option<&[(&str, String)]>,
+    idempotency_key: Option<&str>,
+) -> Result<Value, StripeError> {
     let key = stripe_secret_key().ok_or(StripeError::NotConfigured)?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
@@ -62,6 +71,9 @@ async fn request(
         .header("Stripe-Version", API_VERSION);
     if let Some(f) = form {
         req = req.form(f);
+    }
+    if let Some(k) = idempotency_key {
+        req = req.header("Idempotency-Key", k);
     }
     let resp = req.send().await.map_err(|e| {
         tracing::warn!(
@@ -330,10 +342,15 @@ pub async fn apply_upgrade(p: &UpgradeParams<'_>) -> Result<Value, StripeError> 
         ("payment_behavior", "pending_if_incomplete".into()),
         ("expand[]", "latest_invoice".into()),
     ];
-    request(
+    let key = format!(
+        "upgrade-{}-{}-{}-{}",
+        p.sub_id, p.price_id, p.quantity, p.proration_date
+    );
+    request_with_idempotency(
         reqwest::Method::POST,
         &format!("/v1/subscriptions/{}", p.sub_id),
         Some(&f),
+        Some(&key),
     )
     .await
 }
@@ -647,6 +664,7 @@ pub(crate) mod tests {
         assert_eq!(v["amount_due"], 5395);
         let c = cap.lock().unwrap();
         assert_eq!(c[0].0, "/v1/invoices/create_preview");
+        assert!(c[0].1.get("idempotency-key").is_none());
         let f = form(&c[0].2);
         for (k, v) in [
             ("subscription", "sub_1"),
@@ -669,6 +687,10 @@ pub(crate) mod tests {
         teardown();
         let c = cap.lock().unwrap();
         assert_eq!(c[0].0, "/v1/subscriptions/sub_1");
+        assert_eq!(
+            c[0].1["idempotency-key"],
+            "upgrade-sub_1-price_t-3-1800000000"
+        );
         let f = form(&c[0].2);
         for (k, v) in [
             ("items[0][id]", "si_1"),
