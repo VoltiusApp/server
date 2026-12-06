@@ -884,6 +884,7 @@ async fn main() {
             get(routes::admin::list_user_churn),
         )
         .route("/v1/admin/audit-log", get(routes::admin::list_audit_log))
+        .route("/v1/admin/audit-log/facets", get(routes::admin::audit_log_facets))
         .route("/v1/admin/teams", get(routes::admin_teams::list_teams))
         .route("/v1/admin/teams/:id", get(routes::admin_teams::get_team))
         .route("/v1/admin/users/:id/teams", get(routes::admin_teams::list_user_teams))

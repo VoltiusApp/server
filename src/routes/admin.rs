@@ -1410,6 +1410,15 @@ pub async fn list_user_churn(
 pub struct AuditQuery {
     target_id: Option<Uuid>,
     limit: Option<i64>,
+    /// Exact action name, e.g. `ban`.
+    action: Option<String>,
+    admin_email: Option<String>,
+    /// Inclusive lower and exclusive upper bound on `created_at`.
+    from: Option<DateTime<Utc>>,
+    to: Option<DateTime<Utc>>,
+    /// Keyset cursor: the `created_at` and `id` of the last row of the previous page.
+    before: Option<DateTime<Utc>>,
+    before_id: Option<Uuid>,
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -1422,22 +1431,38 @@ pub struct AuditRow {
     created_at: DateTime<Utc>,
 }
 
+/// Newest first. Every filter is optional; a page continues after `before`/`before_id`.
 pub async fn list_audit_log(
     State(pool): State<PgPool>,
     Query(params): Query<AuditQuery>,
 ) -> Result<Json<Vec<AuditRow>>, StatusCode> {
-    let limit = params.limit.unwrap_or(100).min(500);
+    let limit = params.limit.unwrap_or(100).clamp(1, 500);
 
+    // `id` breaks ties between rows written in the same instant, so paging never
+    // skips or repeats one. Without `before_id` the cursor is the time alone.
     let rows = sqlx::query_as::<_, AuditRow>(
         r#"
         SELECT id, admin_email, target_id, action, detail, created_at
         FROM admin_audit_log
         WHERE ($1::uuid IS NULL OR target_id = $1)
-        ORDER BY created_at DESC
-        LIMIT $2
+          AND ($2::text IS NULL OR action = $2)
+          AND ($3::text IS NULL OR admin_email = $3)
+          AND ($4::timestamptz IS NULL OR created_at >= $4)
+          AND ($5::timestamptz IS NULL OR created_at < $5)
+          AND ($6::timestamptz IS NULL
+               OR created_at < $6
+               OR ($7::uuid IS NOT NULL AND created_at = $6 AND id < $7))
+        ORDER BY created_at DESC, id DESC
+        LIMIT $8
         "#,
     )
     .bind(params.target_id)
+    .bind(params.action.as_deref().filter(|s| !s.is_empty()))
+    .bind(params.admin_email.as_deref().filter(|s| !s.is_empty()))
+    .bind(params.from)
+    .bind(params.to)
+    .bind(params.before)
+    .bind(params.before_id)
     .bind(limit)
     .fetch_all(&pool)
     .await
@@ -1447,6 +1472,33 @@ pub async fn list_audit_log(
     })?;
 
     Ok(Json(rows))
+}
+
+#[derive(Serialize)]
+pub struct AuditFacets {
+    actions: Vec<String>,
+    admins: Vec<String>,
+}
+
+/// The values the audit log can be filtered by, for the dashboard's pickers.
+pub async fn audit_log_facets(State(pool): State<PgPool>) -> Result<Json<AuditFacets>, StatusCode> {
+    let failed = |e: sqlx::Error| {
+        error!(error = %e, "Failed to list audit log facets");
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    let actions = sqlx::query_scalar::<_, String>(
+        "SELECT DISTINCT action FROM admin_audit_log ORDER BY action",
+    )
+    .fetch_all(&pool)
+    .await
+    .map_err(failed)?;
+    let admins = sqlx::query_scalar::<_, String>(
+        "SELECT DISTINCT admin_email FROM admin_audit_log ORDER BY admin_email",
+    )
+    .fetch_all(&pool)
+    .await
+    .map_err(failed)?;
+    Ok(Json(AuditFacets { actions, admins }))
 }
 
 // ─── Global churn ─────────────────────────────────────────────────────────────
@@ -2986,5 +3038,162 @@ mod admin_handler_tests {
 
         let after = get_overview(State(pool.clone())).await.unwrap().0;
         assert!(after.promo_funnel.iter().all(|r| r.source != src));
+    }
+
+    fn audit_query() -> AuditQuery {
+        AuditQuery {
+            target_id: None,
+            limit: None,
+            action: None,
+            admin_email: None,
+            from: None,
+            to: None,
+            before: None,
+            before_id: None,
+        }
+    }
+
+    /// Writes one audit row per (action, minutes ago) for `admin`. Times come from
+    /// this process's clock, the same one the filter bounds below use.
+    async fn seed_audit(pool: &PgPool, admin: &str, rows: &[(&str, i64)]) {
+        let now = Utc::now();
+        for (action, ago) in rows {
+            sqlx::query(
+                "INSERT INTO admin_audit_log (admin_email, action, created_at) VALUES ($1, $2, $3)",
+            )
+            .bind(admin)
+            .bind(action)
+            .bind(now - chrono::Duration::minutes(*ago))
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    }
+
+    async fn audit_actions(pool: &PgPool, q: AuditQuery) -> Vec<String> {
+        list_audit_log(State(pool.clone()), Query(q))
+            .await
+            .unwrap()
+            .0
+            .into_iter()
+            .map(|r| r.action)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn audit_log_filters_by_action_admin_and_time() {
+        let pool = test_pool_or_skip!();
+        let admin = format!("auditor-{}@test.local", Uuid::new_v4());
+        seed_audit(
+            &pool,
+            &admin,
+            &[("ban", 50), ("unban", 40), ("ban", 30), ("patch_user", 5)],
+        )
+        .await;
+
+        let mine = || AuditQuery {
+            admin_email: Some(admin.clone()),
+            ..audit_query()
+        };
+        assert_eq!(
+            audit_actions(&pool, mine()).await,
+            ["patch_user", "ban", "unban", "ban"]
+        );
+        assert_eq!(
+            audit_actions(
+                &pool,
+                AuditQuery {
+                    action: Some("ban".into()),
+                    ..mine()
+                }
+            )
+            .await,
+            ["ban", "ban"]
+        );
+        // `from` is inclusive, `to` exclusive: 45 to 10 minutes ago holds the middle two.
+        let now = Utc::now();
+        assert_eq!(
+            audit_actions(
+                &pool,
+                AuditQuery {
+                    from: Some(now - chrono::Duration::minutes(45)),
+                    to: Some(now - chrono::Duration::minutes(10)),
+                    ..mine()
+                }
+            )
+            .await,
+            ["ban", "unban"]
+        );
+        // An empty filter value means no filter, as a form with an untouched picker sends it.
+        assert_eq!(
+            audit_actions(
+                &pool,
+                AuditQuery {
+                    action: Some(String::new()),
+                    ..mine()
+                }
+            )
+            .await
+            .len(),
+            4
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_log_pages_without_gaps_or_repeats() {
+        let pool = test_pool_or_skip!();
+        let admin = format!("auditor-{}@test.local", Uuid::new_v4());
+        // Three rows share one instant, so the cursor has to break the tie on id.
+        let at = Utc::now() - chrono::Duration::minutes(3);
+        for _ in 0..3 {
+            sqlx::query("INSERT INTO admin_audit_log (admin_email, action, created_at) VALUES ($1, 'tie', $2)")
+                .bind(&admin)
+                .bind(at)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        seed_audit(&pool, &admin, &[("old", 60), ("new", 1)]).await;
+
+        let mut seen = Vec::new();
+        let mut cursor: Option<(DateTime<Utc>, Uuid)> = None;
+        loop {
+            let page = list_audit_log(
+                State(pool.clone()),
+                Query(AuditQuery {
+                    admin_email: Some(admin.clone()),
+                    limit: Some(2),
+                    before: cursor.map(|c| c.0),
+                    before_id: cursor.map(|c| c.1),
+                    ..audit_query()
+                }),
+            )
+            .await
+            .unwrap()
+            .0;
+            if page.is_empty() {
+                break;
+            }
+            cursor = page.last().map(|r| (r.created_at, r.id));
+            seen.extend(page.into_iter().map(|r| (r.action, r.id)));
+        }
+        let actions: Vec<_> = seen.iter().map(|(a, _)| a.as_str()).collect();
+        assert_eq!(actions, ["new", "tie", "tie", "tie", "old"]);
+        let mut ids: Vec<_> = seen.iter().map(|(_, id)| *id).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 5, "a page repeated a row");
+    }
+
+    #[tokio::test]
+    async fn audit_log_facets_list_distinct_actions_and_admins() {
+        let pool = test_pool_or_skip!();
+        let admin = format!("auditor-{}@test.local", Uuid::new_v4());
+        let action = format!("facet_{}", Uuid::new_v4().simple());
+        seed_audit(&pool, &admin, &[(action.as_str(), 2), (action.as_str(), 1)]).await;
+
+        let facets = audit_log_facets(State(pool.clone())).await.unwrap().0;
+        assert_eq!(facets.actions.iter().filter(|a| **a == action).count(), 1);
+        assert_eq!(facets.admins.iter().filter(|a| **a == admin).count(), 1);
     }
 }
