@@ -910,6 +910,7 @@ async fn main() {
             "/v1/admin/users/:id/resend-verification",
             post(routes::admin::resend_verification),
         )
+        .route("/v1/admin/users/:id/security", get(routes::admin::get_user_security))
         .route("/v1/admin/churn", get(routes::admin::list_churn))
         .route("/v1/admin/presence", get(routes::admin::get_presence))
         .layer(middleware::from_fn(terminal_manager::recheck_sessions_after_access_write))

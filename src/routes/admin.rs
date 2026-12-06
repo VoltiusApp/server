@@ -923,6 +923,63 @@ pub async fn clear_two_factor(
     Ok(StatusCode::NO_CONTENT)
 }
 
+// ─── Sign-in security ─────────────────────────────────────────────────────────
+
+#[derive(Serialize)]
+pub struct UserSecurity {
+    /// When the authenticator app was set up; None without one.
+    totp_enabled_at: Option<DateTime<Utc>>,
+    /// Set only while too many wrong codes keep the account from signing in;
+    /// the stored timestamp outlives the lock, so a past one reads as None.
+    totp_locked_until: Option<DateTime<Utc>>,
+    /// Wrong second-factor attempts of any kind (app code, recovery code,
+    /// passkey) since the last success. Drops to 0 when a lock starts.
+    second_factor_failed_attempts: i32,
+    passkeys: Vec<crate::passkeys::PasskeyInfo>,
+    recovery_codes_left: i64,
+    recovery_codes_total: i64,
+}
+
+/// How a user's second factors look, without any secret: the TOTP seed, the
+/// passkey credentials and the recovery code hashes are never selected.
+pub async fn get_user_security(
+    State(pool): State<PgPool>,
+    Path(user_id): Path<Uuid>,
+) -> Result<Json<UserSecurity>, StatusCode> {
+    let failed = |e: sqlx::Error| {
+        error!(error = %e, user = %user_id, "Failed to load sign-in security");
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    let (totp_enabled_at, totp_locked_until, second_factor_failed_attempts) =
+        sqlx::query_as::<_, (Option<DateTime<Utc>>, Option<DateTime<Utc>>, i32)>(
+            "SELECT totp_enabled_at,
+                    CASE WHEN totp_locked_until > now() THEN totp_locked_until END,
+                    totp_failed_attempts
+             FROM users WHERE id = $1",
+        )
+        .bind(user_id)
+        .fetch_optional(&pool)
+        .await
+        .map_err(failed)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let passkeys = crate::passkeys::list(&pool, user_id).await.map_err(failed)?;
+    let (recovery_codes_left, recovery_codes_total) = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT COUNT(*) FILTER (WHERE used_at IS NULL), COUNT(*) FROM user_recovery_codes WHERE user_id = $1",
+    )
+    .bind(user_id)
+    .fetch_one(&pool)
+    .await
+    .map_err(failed)?;
+    Ok(Json(UserSecurity {
+        totp_enabled_at,
+        totp_locked_until,
+        second_factor_failed_attempts,
+        passkeys,
+        recovery_codes_left,
+        recovery_codes_total,
+    }))
+}
+
 // ─── Email delivery ───────────────────────────────────────────────────────────
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -3241,6 +3298,57 @@ mod admin_handler_tests {
 
         let after = get_overview(State(pool.clone())).await.unwrap().0;
         assert!(after.promo_funnel.iter().all(|r| r.source != src));
+    }
+
+    #[tokio::test]
+    async fn user_security_counts_second_factors_without_secrets() {
+        let pool = test_pool_or_skip!();
+        let user = seed_user(&pool).await;
+        // A lock that already ran out: the column keeps the past timestamp.
+        sqlx::query(
+            "UPDATE users SET totp_secret = 'sealed-seed', totp_enabled_at = now(), totp_failed_attempts = 2,
+                    totp_locked_until = now() - interval '1 hour' WHERE id = $1",
+        )
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO user_passkeys (user_id, credential_id, credential, name) VALUES ($1, $2, '{\"key\":\"passkey-material\"}', 'YubiKey')",
+        )
+        .bind(user)
+        .bind(format!("cred-{user}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (hash, used) in [("hash-a", false), ("hash-b", true), ("hash-c", false)] {
+            sqlx::query(&format!(
+                "INSERT INTO user_recovery_codes (user_id, code_hash, used_at) VALUES ($1, $2, {})",
+                if used { "now()" } else { "NULL" }
+            ))
+            .bind(user)
+            .bind(hash)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let security = get_user_security(State(pool.clone()), Path(user)).await.unwrap().0;
+        assert!(security.totp_enabled_at.is_some());
+        assert_eq!(security.second_factor_failed_attempts, 2);
+        assert!(security.totp_locked_until.is_none(), "an expired lock must not read as locked");
+        assert_eq!(security.passkeys.len(), 1);
+        assert_eq!(security.passkeys[0].name, "YubiKey");
+        assert_eq!((security.recovery_codes_left, security.recovery_codes_total), (2, 3));
+
+        let json = serde_json::to_string(&security).unwrap();
+        for secret in ["sealed-seed", "passkey-material", "hash-a", "cred-"] {
+            assert!(!json.contains(secret), "{secret} reached the response");
+        }
+        assert_eq!(
+            get_user_security(State(pool.clone()), Path(Uuid::new_v4())).await.err(),
+            Some(StatusCode::NOT_FOUND)
+        );
     }
 
     async fn is_staff(pool: &PgPool, user: Uuid) -> bool {
