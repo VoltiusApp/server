@@ -22,6 +22,29 @@ jobs:
             echo "migrations=false" >> "$GITHUB_OUTPUT"
           fi
 
+  squawk:
+    needs: changes
+    if: needs.changes.outputs.migrations == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - run: npm install -g squawk-cli@2.74.0
+
+      # 077 and 078 predate the N/N-1 rule.
+      - name: Lint migrations from 079 on
+        run: |
+          files=()
+          for f in migrations/*.sql; do
+            n=$(basename "$f" | grep -oE '^[0-9]+')
+            [ "$((10#$n))" -ge 79 ] && files+=("$f")
+          done
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "no migrations at or above 079"
+            exit 0
+          fi
+          squawk "${files[@]}"
+
   schema-compat:
     needs: changes
     if: needs.changes.outputs.migrations == 'true' && !contains(github.event.pull_request.labels.*.name, 'contract-migration')
