@@ -1,0 +1,70 @@
+name: migrations
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      migrations: ${{ steps.diff.outputs.migrations }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - id: diff
+        run: |
+          if [ -n "$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" -- migrations/)" ]; then
+            echo "migrations=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "migrations=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  schema-compat:
+    needs: changes
+    if: needs.changes.outputs.migrations == 'true' && !contains(github.event.pull_request.labels.*.name, 'contract-migration')
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: voltius
+          POSTGRES_PASSWORD: voltius
+          POSTGRES_DB: voltius_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U voltius -d voltius_test"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      JWT_SECRET: ci-test-secret
+      TEST_DATABASE_URL: postgres://voltius:voltius@localhost:5432/voltius_test
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Migrate with this branch's migrations
+        run: cargo test --bin voltius-server db::tests::apply_migrations_to_test_database -- --ignored --exact
+
+      - name: Check out the merge-base
+        run: |
+          MB=$(git merge-base "origin/${{ github.base_ref }}" HEAD)
+          git worktree add "$RUNNER_TEMP/base" "$MB"
+
+      # The base's strict migrator meets this branch's versions before its own fake one.
+      - name: Run the merge-base's tests against the new schema
+        working-directory: ${{ runner.temp }}/base
+        run: cargo test --all-targets -- --skip migrator_boots_past_versions_this_build_lacks
