@@ -229,7 +229,7 @@ migrated sub (per-sub LS price) upgrades to our configured price.
 Each step lists its command/click, how to verify, how to roll back, and waits
 for the owner's go:
 
-0. Blocking: written answer from Stripe support on leaving MP (see §7).
+0. Done: exit risk accepted by the owner (see §7).
 1. Prod env with LIVE ids: `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`,
    `BILLING_PRODUCT_*` (two products per plan, from the LS copy),
    `BILLING_PRICE_*` (USD), `BILLING_RETURN_URL` (owner edits `.env.prod`
@@ -280,11 +280,7 @@ for the owner's go:
   events cannot touch a row. Runbook step 5b: after "Migrate subscriptions",
   check in LS that sub 2726018 is marked migrated/cancelled with no future LS
   charge (double-charge guard), and in Stripe that one subscription exists.
-- **Exit risk (owner's concern, 2026-12-06).** Stripe docs do not say whether
-  MP subscribers can be moved to plain Stripe Billing or card data exported.
-  Runbook step 0 (blocking): written answer from Stripe support before running
-  the Toolkit migration; a bad answer reopens the choice of MP vs plain Stripe
-  Billing (code impact small, module isolated).
+- **Exit risk — decided (owner, 2026-12-06).** Stripe's support assistant, citing the docs, confirmed: no automatic conversion of MP subscriptions to plain Billing (customer must reconfirm the payment method in the portal), and Link-saved credentials are excluded from PAN exports. The owner keeps Managed Payments anyway: no tax/VAT paperwork is worth more than card portability. Exit path if ever needed: each subscriber reconfirms their card, renewal date kept. Runbook step 0 becomes "decision recorded" (done), no longer blocking. The 1.5 % promo is not documented: check the first live fees.
 
 ## Left to the builder
 
