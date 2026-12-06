@@ -30,8 +30,7 @@ docker exec voltius-server sh -c 'test -n "$STRIPE_SECRET_KEY" && echo set'
 Both checks below are mandatory, because `test -n` also passes on a whitespace-only value. After the cutover deploy the `docker exec` line must print `set`, and an unauthenticated, unsigned webhook POST must answer 4xx (bad or missing signature), NOT 503:
 
 ```sh
-curl -s -o /dev/null -w '%{http_code}
-' -X POST http://127.0.0.1:14372/v1/webhooks/stripe
+curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:14372/v1/webhooks/stripe
 ```
 
 A 503 on the new binary means self-hosted (no usable `STRIPE_SECRET_KEY`) OR `STRIPE_WEBHOOK_SECRET` unset (`webhooks.rs:61-63`); both are failures, roll back or fix the env. The `/health` 200 and the 401 on `/v1/billing/subscription` only mean the server is up and auth works (404 = route missing from the image, 500 = a blank secret).
