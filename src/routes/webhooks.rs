@@ -360,16 +360,17 @@ async fn sync_subscription(
         }
         return Ok(None);
     };
-    sqlx::query(
-        "UPDATE users SET billing_scheduled_tier = NULL, billing_scheduled_seats = NULL,
-            billing_scheduled_at = NULL
-         WHERE id = $1 AND billing_scheduled_tier IS NOT NULL
-           AND ($2 OR billing_scheduled_tier = subscription_tier)",
+    let reached: bool = sqlx::query_scalar(
+        "SELECT billing_scheduled_tier IS NOT NULL AND billing_scheduled_tier = subscription_tier
+         FROM users WHERE id = $1",
     )
     .bind(uid)
-    .bind(stripe::schedule_id(&v).is_none())
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
     .await?;
+    let schedule = stripe::schedule_id(&v);
+    if reached || schedule.is_none() {
+        crate::routes::billing::clear_scheduled_change(&mut *tx, uid).await?;
+    }
     if r.mode == LinkMode::MigrationRelink {
         sqlx::query(
             "INSERT INTO admin_audit_log (admin_email, target_id, action, detail)
@@ -386,6 +387,16 @@ async fn sync_subscription(
         .await?;
     }
     tx.commit().await?;
+    if let (true, Some(schedule)) = (reached, schedule) {
+        match stripe::release_schedule(schedule).await {
+            Ok(_) => {
+                info!(user_id = %uid, subscription_id = %st.subscription_id, schedule_id = schedule, "Scheduled downgrade applied: schedule released")
+            }
+            Err(e) => {
+                error!(error = ?e, user_id = %uid, subscription_id = %st.subscription_id, schedule_id = schedule, "Scheduled downgrade applied but its schedule was not released; later changes release it first")
+            }
+        }
+    }
     if r.mode == LinkMode::MigrationRelink {
         info!(user_id = %uid, subscription_id = %st.subscription_id, "Legacy subscription relinked to Stripe by customer email");
     }
@@ -1229,6 +1240,53 @@ mod tests {
         updated_with(&pool, uid, &sub, "price_wh_pro", Some("sub_sched_1")).await;
         assert_eq!(row(&pool, uid).await.0, "pro");
         assert_eq!(scheduled(&pool, uid).await, CLEARED);
+    }
+
+    #[tokio::test]
+    async fn renewal_to_the_scheduled_tier_releases_the_schedule_and_stores_the_interval() {
+        let pool = crate::test_pool_or_skip!();
+        let _env = Env::new(NOWHERE);
+        let seed = seed_user(&pool).await;
+        let sub = format!("sub_sc6_{}", seed.simple());
+        let uid = scheduled_teams_user(&pool, &sub).await;
+        let mut v: Value = serde_json::from_str(&sub_with_schedule(
+            &sub,
+            uid,
+            "price_wh_pro",
+            Some("sub_sched_6"),
+        ))
+        .unwrap();
+        v["items"]["data"][0]["price"]["recurring"] = json!({"interval": "year"});
+        let (base, cap) = mock_routes(vec![
+            (format!("/v1/subscriptions/{sub}"), v.to_string()),
+            (
+                "/v1/subscription_schedules/sub_sched_6/release".into(),
+                json!({"id": "sub_sched_6", "status": "released"}).to_string(),
+            ),
+        ])
+        .await;
+        std::env::set_var("STRIPE_API_BASE", &base);
+        let obj = json!({"id": sub, "object": "subscription"});
+        assert_eq!(
+            send(&pool, "customer.subscription.updated", obj).await,
+            StatusCode::OK
+        );
+        assert_eq!(row(&pool, uid).await.0, "pro");
+        assert_eq!(scheduled(&pool, uid).await, CLEARED);
+        assert_eq!(
+            requests(&cap),
+            [
+                format!("GET /v1/subscriptions/{sub}"),
+                "POST /v1/subscription_schedules/sub_sched_6/release".to_string(),
+            ]
+        );
+        let interval: Option<String> =
+            sqlx::query_scalar("SELECT billing_interval FROM users WHERE id = $1")
+                .bind(uid)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(interval.as_deref(), Some("year"));
     }
 
     #[tokio::test]

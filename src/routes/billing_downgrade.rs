@@ -1,8 +1,8 @@
 use axum::{extract::State, http::StatusCode, response::Response, Extension, Json};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::json;
 use sqlx::PgPool;
-use tracing::{error, info, warn};
+use tracing::{error, info};
 use uuid::Uuid;
 
 use crate::auth::AuthUser;
@@ -43,6 +43,7 @@ struct Downgrade {
     price_id: String,
     quantity: u32,
     period_end: i64,
+    interval: &'static str,
 }
 
 async fn members_other_than_owner(pool: &PgPool, owner: Uuid) -> Result<i64, StatusCode> {
@@ -57,30 +58,6 @@ async fn members_other_than_owner(pool: &PgPool, owner: Uuid) -> Result<i64, Sta
         error!(error = %e, "Failed to count team members");
         StatusCode::INTERNAL_SERVER_ERROR
     })
-}
-
-fn live_schedule(v: &Value) -> bool {
-    matches!(v["status"].as_str(), Some("active" | "not_started"))
-}
-
-/// An idempotency replay can return a schedule released since: then a fresh one is created.
-#[allow(clippy::result_large_err)]
-async fn create_schedule(sub_id: &str, key: &str) -> Result<Value, Response> {
-    let schedule = stripe::create_schedule_from(sub_id, Some(key))
-        .await
-        .map_err(stripe_error)?;
-    if live_schedule(&schedule) {
-        return Ok(schedule);
-    }
-    warn!(subscription_id = sub_id, schedule_id = ?schedule["id"].as_str(), status = ?schedule["status"].as_str(), "Replayed schedule is not live: creating a new one");
-    let schedule = stripe::create_schedule_from(sub_id, None)
-        .await
-        .map_err(stripe_error)?;
-    if live_schedule(&schedule) {
-        Ok(schedule)
-    } else {
-        Err(bad_gateway("subscription_schedule.status"))
-    }
 }
 
 async fn release_quietly(schedule_id: &str, sub_id: &str) {
@@ -145,9 +122,13 @@ pub async fn schedule_downgrade(
     if let Some(old) = stripe::schedule_id(&sub) {
         stripe::release_schedule(old).await.map_err(stripe_error)?;
         info!(user_id = %auth.0, subscription_id = %sub_id, schedule_id = old, "Previous downgrade schedule released");
+        if let Err(e) = clear_scheduled_change(&pool, auth.0).await {
+            error!(error = %e, user_id = %auth.0, "Previous schedule released but its columns not cleared");
+        }
     }
-    let key = format!("downgrade-{sub_id}-{price_id}-{quantity}-{period_end}");
-    let schedule = create_schedule(&sub_id, &key).await?;
+    let schedule = stripe::create_schedule_from(&sub_id)
+        .await
+        .map_err(stripe_error)?;
     let schedule_id = schedule["id"]
         .as_str()
         .ok_or_else(|| bad_gateway("subscription_schedule.id"))?
@@ -178,6 +159,7 @@ pub async fn schedule_downgrade(
         price_id,
         quantity,
         period_end,
+        interval: if yearly { "year" } else { "month" },
     };
     match record_downgrade(&pool, auth.0, &d).await {
         Ok(true) => {}
@@ -219,7 +201,7 @@ async fn record_downgrade(pool: &PgPool, user_id: Uuid, d: &Downgrade) -> sqlx::
     let mut tx = pool.begin().await?;
     let updated = sqlx::query(
         "UPDATE users SET billing_scheduled_tier = $1, billing_scheduled_seats = $2,
-            billing_scheduled_at = to_timestamp($3)
+            billing_scheduled_at = to_timestamp($3), billing_interval = $6
          WHERE id = $4 AND admin_override = FALSE AND billing_subscription_id = $5",
     )
     .bind(d.plan.as_tier())
@@ -227,6 +209,7 @@ async fn record_downgrade(pool: &PgPool, user_id: Uuid, d: &Downgrade) -> sqlx::
     .bind(d.period_end as f64)
     .bind(user_id)
     .bind(&d.sub_id)
+    .bind(d.interval)
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -269,9 +252,6 @@ pub async fn cancel_downgrade(
     if row.is_lemonsqueezy() {
         return Err(migration_pending_response());
     }
-    if !row.scheduled {
-        return Err(coded_error(StatusCode::NOT_FOUND, "NO_SCHEDULED_CHANGE"));
-    }
     let sub_id = row
         .subscription_id
         .filter(|_| row.provider.as_deref() == Some("stripe"));
@@ -286,6 +266,9 @@ pub async fn cancel_downgrade(
                 .map_err(stripe_error)?;
             released = Some(schedule.to_string());
         }
+    }
+    if !row.scheduled && released.is_none() {
+        return Err(coded_error(StatusCode::NOT_FOUND, "NO_SCHEDULED_CHANGE"));
     }
     let db_err = |e: sqlx::Error| {
         error!(error = %e, user_id = %auth.0, "Scheduled change released in Stripe but not cleared: the webhook will converge");
@@ -329,6 +312,7 @@ mod tests {
     use crate::test_pool_or_skip;
     use crate::test_support::{seed_team, seed_user, BillingMode};
     use axum::body::to_bytes;
+    use serde_json::Value;
 
     const VARS: [(&str, &str); 6] = [
         ("BILLING_PRICE_PRO_MONTHLY", "price_pm"),
@@ -550,10 +534,7 @@ mod tests {
             ]
         );
         let (key, f) = sent(&cap, "POST /v1/subscription_schedules");
-        assert_eq!(
-            key.as_deref(),
-            Some(format!("downgrade-sub_1-price_pm-1-{PERIOD_END}").as_str())
-        );
+        assert_eq!(key, None);
         assert_eq!(f, [("from_subscription".into(), "sub_1".into())]);
         let (_, f) = sent(&cap, "POST /v1/subscription_schedules/sub_sched_new");
         phases(&f, ("price_tm", "3"), ("price_pm", "1"));
@@ -594,6 +575,7 @@ mod tests {
         assert_eq!(res.members_losing_access, 0);
         let (_, f) = sent(&cap, "POST /v1/subscription_schedules/sub_sched_new");
         phases(&f, ("price_ty", "3"), ("price_py", "1"));
+        assert_eq!(res.subscription.interval.as_deref(), Some("year"));
     }
 
     #[tokio::test]
@@ -618,11 +600,6 @@ mod tests {
         std::env::set_var("STRIPE_API_BASE", &base);
         let other = user_with(&pool, "active", "business").await;
         let _ = post(&pool, other, "teams", None).await.expect("scheduled");
-        let (key, _) = sent(&cap, "POST /v1/subscription_schedules");
-        assert_eq!(
-            key.as_deref(),
-            Some(format!("downgrade-sub_1-price_tm-5-{PERIOD_END}").as_str())
-        );
         let (_, f) = sent(&cap, "POST /v1/subscription_schedules/sub_sched_new");
         phases(&f, ("price_bm", "5"), ("price_tm", "5"));
     }
@@ -826,38 +803,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replayed_released_schedule_is_created_again_without_the_key() {
-        let pool = test_pool_or_skip!();
-        let mut r = routes(sub("month", "price_tm", 3, None));
-        r.retain(|(p, _, _)| p != "/v1/subscription_schedules");
-        r.push((
-            "/v1/subscription_schedules".into(),
-            200,
-            schedule_reply("sub_sched_new", "released"),
-        ));
-        let (base, cap) = mock_routes_with_status(r).await;
-        let _env = env(&base);
-        let user = user_with(&pool, "active", "teams").await;
-        let res = post(&pool, user, "pro", None).await;
-        assert_eq!(
-            res.err().expect("refused").status(),
-            StatusCode::BAD_GATEWAY
-        );
-        assert_eq!(scheduled(&pool, user).await, NONE);
-        let c = cap.lock().unwrap();
-        let creates: Vec<_> = c
-            .iter()
-            .filter(|r| r.0 == "POST /v1/subscription_schedules")
-            .collect();
-        assert_eq!(creates.len(), 2);
-        assert!(creates[0].1.get("idempotency-key").is_some());
-        assert!(creates[1].1.get("idempotency-key").is_none());
-        assert!(!c
-            .iter()
-            .any(|r| r.0 == "POST /v1/subscription_schedules/sub_sched_new"));
-    }
-
-    #[tokio::test]
     async fn delete_releases_and_clears() {
         let pool = test_pool_or_skip!();
         let (base, cap) = stripe_mock(sub("month", "price_tm", 3, Some("sub_sched_new"))).await;
@@ -900,6 +845,117 @@ mod tests {
         let (status, json) = parts(delete(&pool, user).await.err().expect("refused")).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(json, json!({"error": "NO_SCHEDULED_CHANGE"}));
-        assert!(requests(&cap).is_empty());
+        assert_eq!(requests(&cap), ["GET /v1/subscriptions/sub_1"]);
+
+        let none = seed_user(&pool).await;
+        let (status, _) = parts(delete(&pool, none).await.err().expect("refused")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(requests(&cap).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn delete_releases_a_schedule_only_stripe_knows() {
+        let pool = test_pool_or_skip!();
+        let (base, cap) = stripe_mock(sub("month", "price_tm", 3, Some("sub_sched_new"))).await;
+        let _env = env(&base);
+        let user = user_with(&pool, "active", "teams").await;
+        let info = delete(&pool, user).await.expect("released").0;
+        assert_eq!(info.scheduled_change, None);
+        assert_eq!(
+            requests(&cap),
+            [
+                "GET /v1/subscriptions/sub_1",
+                "POST /v1/subscription_schedules/sub_sched_new/release",
+            ]
+        );
+        let detail = audit(&pool, user, "billing_downgrade_cancelled").await;
+        assert_eq!(detail.len(), 1);
+        assert_eq!(detail[0]["schedule_id"], "sub_sched_new");
+        assert!(detail[0]["to_tier"].is_null());
+    }
+
+    #[tokio::test]
+    async fn scheduling_the_same_change_twice_leaves_one_live_schedule() {
+        let pool = test_pool_or_skip!();
+        let (base, first) = stripe_mock(sub("month", "price_tm", 3, None)).await;
+        let _env = env(&base);
+        let user = user_with(&pool, "active", "teams").await;
+        let _ = post(&pool, user, "pro", None).await.expect("first");
+
+        let mut r = routes(sub("month", "price_tm", 3, Some("sub_sched_new")));
+        r.retain(|(p, _, _)| p != "/v1/subscription_schedules");
+        for path in [
+            "/v1/subscription_schedules",
+            "/v1/subscription_schedules/sub_sched_2",
+        ] {
+            r.push((path.into(), 200, schedule_reply("sub_sched_2", "active")));
+        }
+        let (base, second) = mock_routes_with_status(r).await;
+        std::env::set_var("STRIPE_API_BASE", &base);
+        let _ = post(&pool, user, "pro", None).await.expect("second");
+
+        let mut all = requests(&first);
+        all.extend(requests(&second));
+        let creates = all
+            .iter()
+            .filter(|r| *r == "POST /v1/subscription_schedules")
+            .count();
+        let releases: Vec<&String> = all.iter().filter(|r| r.ends_with("/release")).collect();
+        assert_eq!(creates, 2);
+        assert_eq!(
+            releases,
+            ["POST /v1/subscription_schedules/sub_sched_new/release"]
+        );
+        for cap in [&first, &second] {
+            assert!(cap
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|r| r.1.get("idempotency-key").is_none()));
+        }
+        let (_, f) = sent(&second, "POST /v1/subscription_schedules/sub_sched_2");
+        phases(&f, ("price_tm", "3"), ("price_pm", "1"));
+        assert_eq!(
+            scheduled(&pool, user).await,
+            (Some("pro".into()), None, Some(PERIOD_END))
+        );
+        assert_eq!(
+            audit(&pool, user, "billing_downgrade_scheduled")
+                .await
+                .len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn failure_after_releasing_the_old_schedule_clears_the_columns() {
+        let pool = test_pool_or_skip!();
+        let mut r = routes(sub("month", "price_tm", 3, Some("sub_sched_old")));
+        r.retain(|(p, _, _)| p != "/v1/subscription_schedules");
+        r.push((
+            "/v1/subscription_schedules".into(),
+            500,
+            r#"{"error":{}}"#.into(),
+        ));
+        let (base, cap) = mock_routes_with_status(r).await;
+        let _env = env(&base);
+        let user = user_with(&pool, "active", "teams").await;
+        sqlx::query(
+            "UPDATE users SET billing_scheduled_tier = 'pro',
+                billing_scheduled_at = to_timestamp($2) WHERE id = $1",
+        )
+        .bind(user)
+        .bind(PERIOD_END as f64)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let res = post(&pool, user, "pro", None).await;
+        assert_eq!(
+            res.err().expect("refused").status(),
+            StatusCode::BAD_GATEWAY
+        );
+        assert!(requests(&cap)
+            .contains(&"POST /v1/subscription_schedules/sub_sched_old/release".to_string()));
+        assert_eq!(scheduled(&pool, user).await, NONE);
     }
 }

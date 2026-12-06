@@ -23,6 +23,8 @@ pub struct SubscriptionState {
     pub renews_at: Option<DateTime<Utc>>,
     pub ends_at: Option<DateTime<Utc>>,
     pub seat_count: Option<i32>,
+    /// `month` or `year`; any other Stripe interval is stored as unknown.
+    pub interval: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,7 +88,8 @@ pub async fn persist_for_user<'e>(
             trial_used = trial_used OR $13,
             trial_ends_at = CASE WHEN $13 THEN NULL ELSE trial_ends_at END,
             pro_trial_available = pro_trial_available AND NOT $13,
-            teams_trial_available = teams_trial_available AND NOT $13
+            teams_trial_available = teams_trial_available AND NOT $13,
+            billing_interval = COALESCE($14, billing_interval)
          WHERE id = $11 AND admin_override = FALSE
            AND (NOT $12 OR billing_subscription_id = $4)
          RETURNING id",
@@ -104,6 +107,7 @@ pub async fn persist_for_user<'e>(
     .bind(user_id)
     .bind(current_only)
     .bind(grants)
+    .bind(st.interval)
     .fetch_optional(exec)
     .await?;
     Ok(row.map_or(PersistOutcome::Ignored, |(id,)| PersistOutcome::Updated(id)))
@@ -180,6 +184,7 @@ mod tests {
             renews_at: None,
             ends_at: None,
             seat_count: Some(3),
+            interval: Some("year"),
         }
     }
 

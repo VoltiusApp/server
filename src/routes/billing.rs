@@ -40,6 +40,8 @@ pub struct SubscriptionInfoResponse {
     pub has_paid_subscription: bool,
     pub billing_provider: Option<String>,
     pub scheduled_change: Option<ScheduledChange>,
+    /// `month` or `year` of the paid subscription, when known.
+    pub interval: Option<String>,
 }
 
 #[derive(Serialize, Debug, PartialEq, Eq)]
@@ -536,12 +538,13 @@ pub async fn get_subscription(
             Option<String>,
             Option<i32>,
             Option<chrono::DateTime<chrono::Utc>>,
+            Option<String>,
         ),
     >(
         "SELECT subscription_tier, trial_ends_at, seat_count, billing_subscription_id,
                 billing_subscription_status, subscription_cancelled, subscription_renews_at,
                 subscription_ends_at, billing_provider, billing_scheduled_tier,
-                billing_scheduled_seats, billing_scheduled_at
+                billing_scheduled_seats, billing_scheduled_at, billing_interval
          FROM users WHERE id = $1",
     )
     .bind(auth.0)
@@ -589,6 +592,7 @@ pub async fn get_subscription(
             }),
             _ => None,
         },
+        interval: row.12,
     }))
 }
 
@@ -681,6 +685,7 @@ mod tests {
             has_paid_subscription: true,
             billing_provider: Some("stripe".to_string()),
             scheduled_change: None,
+            interval: Some("year".to_string()),
         };
 
         let serialized = serde_json::to_value(response).expect("response serializes");
@@ -1259,6 +1264,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn seats_release_a_schedule_only_stripe_knows_first() {
+        let pool = test_pool_or_skip!();
+        let _billing = BillingMode::hosted();
+        let (base, cap) = mock_routes(scheduled_sub_routes()).await;
+        std::env::set_var("STRIPE_API_BASE", &base);
+        let user = verified_user(&pool).await;
+        set_billing(&pool, user, "stripe", "active", "teams").await;
+
+        let res = set_seats(&pool, user, 7).await;
+
+        assert_eq!(res.ok(), Some(StatusCode::NO_CONTENT));
+        assert_eq!(
+            requests(&cap),
+            [
+                "GET /v1/subscriptions/sub_1",
+                "POST /v1/subscription_schedules/sub_sched_1/release",
+                "POST /v1/subscriptions/sub_1",
+            ]
+        );
+        let c = cap.lock().unwrap();
+        assert!(has(&form(&c[2].2), "items[0][quantity]", "7"));
+    }
+
+    #[tokio::test]
     async fn cancel_releases_the_schedule_first_and_clears_it() {
         let pool = test_pool_or_skip!();
         let _billing = BillingMode::hosted();
@@ -1317,8 +1346,14 @@ mod tests {
             .expect("info")
             .0;
         assert_eq!(info.scheduled_change, None);
+        assert_eq!(info.interval, None);
 
         schedule_teams_to_pro(&pool, user).await;
+        sqlx::query("UPDATE users SET billing_interval = 'month' WHERE id = $1")
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
         let info = get_subscription(State(pool), Extension(AuthUser(user)))
             .await
             .expect("info")
@@ -1336,6 +1371,7 @@ mod tests {
             v["scheduled_change"],
             serde_json::json!({"plan": "pro", "seats": null, "effective_at": 1_800_000_000})
         );
+        assert_eq!(v["interval"], "month");
     }
 }
 

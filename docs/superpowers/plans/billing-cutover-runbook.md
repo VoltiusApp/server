@@ -116,9 +116,10 @@ Verify:
 
 Rollback gate: from step 3 on, live checkout can create Stripe subscriptions, so "before step 5" is not enough. Roll back only if BOTH hold: `SELECT count(*) FROM users WHERE billing_provider='stripe'` = 0, AND the live Stripe dashboard → Subscriptions shows zero (this catches a checkout whose webhook has not landed yet). The down migration cannot keep `billing_provider='stripe'` rows (`DROP COLUMN billing_provider` loses them). If either is non-zero, the owner decides case by case (for example refund and cancel in Stripe first); never roll back blindly. A rollback must revert the schema too, or every user is locked out. In order:
 1. Stop the new server container.
-2. Revert 078, then 077 (their down sections are commented out in `migrations/078_billing_scheduled_change.sql` and `migrations/077_billing_provider_neutral.sql`; run exactly this, paused to past_due is not reverted; 078's columns only hold scheduled downgrades, which the old binary does not know):
+2. Revert 078, then 077 (their down sections are commented out in `migrations/078_billing_scheduled_change.sql` and `migrations/077_billing_provider_neutral.sql`; run exactly this, paused to past_due is not reverted; 078's columns (scheduled downgrade, billing interval) are unknown to the old binary):
    ```sql
    BEGIN;
+   ALTER TABLE users DROP COLUMN billing_interval;
    ALTER TABLE users DROP COLUMN billing_scheduled_at;
    ALTER TABLE users DROP COLUMN billing_scheduled_seats;
    ALTER TABLE users DROP COLUMN billing_scheduled_tier;

@@ -394,6 +394,12 @@ pub async fn apply_upgrade(
         return Err(coded_error(StatusCode::CONFLICT, "PREVIEW_EXPIRED"));
     }
     let r = resolve(&pool, auth.0, &body).await?;
+    if let Some(schedule) = stripe::schedule_id(&r.sub) {
+        stripe::release_schedule(schedule)
+            .await
+            .map_err(stripe_error)?;
+        warn!(user_id = %auth.0, subscription_id = %r.sub_id, schedule_id = schedule, "Schedule unknown to the database released before an upgrade");
+    }
     let updated = stripe::apply_upgrade(&r.params(proration_date))
         .await
         .map_err(stripe_error)?;
@@ -833,6 +839,57 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(json, json!({"error": "DOWNGRADE_SCHEDULED"}));
         assert!(requests(&cap).is_empty());
+    }
+
+    async fn scheduled_in_stripe_only() -> (String, Captured) {
+        let mut current = pro_monthly();
+        current["schedule"] = json!("sub_sched_x");
+        let updated = sub("active", "month", "price_tm", "prod_teams", 3);
+        mock_routes(vec![
+            (
+                "/v1/subscriptions/sub_1?expand%5B%5D=latest_invoice".into(),
+                current.to_string(),
+            ),
+            ("/v1/subscriptions/sub_1".into(), updated.to_string()),
+            (
+                "/v1/subscription_schedules/sub_sched_x/release".into(),
+                r#"{"id":"sub_sched_x","status":"released"}"#.into(),
+            ),
+            ("/v1/prices/price_tm".into(), PRICE.into()),
+            ("/v1/invoices/create_preview".into(), preview_invoice()),
+            ("/v1/payment_methods/pm_1".into(), PM.into()),
+        ])
+        .await
+    }
+
+    #[tokio::test]
+    async fn apply_releases_a_schedule_only_stripe_knows_first() {
+        let pool = test_pool_or_skip!();
+        let (base, cap) = scheduled_in_stripe_only().await;
+        let _env = env(&base);
+        let user = user_with(&pool, "stripe", "active", "pro").await;
+
+        let p = preview(&pool, user, "teams", Some(3))
+            .await
+            .expect("preview")
+            .0;
+        assert!(!requests(&cap).iter().any(|r| r.ends_with("/release")));
+
+        let info = apply(&pool, user, "teams", Some(3), Some(p.proration_date))
+            .await
+            .expect("upgraded")
+            .0;
+        assert_eq!(info.tier, "teams");
+        let reqs = requests(&cap);
+        let release = reqs
+            .iter()
+            .position(|r| r == "POST /v1/subscription_schedules/sub_sched_x/release")
+            .expect("released");
+        let update = reqs
+            .iter()
+            .position(|r| r == "POST /v1/subscriptions/sub_1")
+            .expect("updated");
+        assert!(release < update);
     }
 
     #[tokio::test]

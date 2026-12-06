@@ -170,6 +170,11 @@ pub fn parse_subscription(v: &Value) -> Option<SubscriptionState> {
         seat_count: item["quantity"]
             .as_i64()
             .and_then(|q| i32::try_from(q).ok()),
+        interval: match item["price"]["recurring"]["interval"].as_str() {
+            Some("month") => Some("month"),
+            Some("year") => Some("year"),
+            _ => None,
+        },
     })
 }
 
@@ -269,6 +274,14 @@ pub async fn update_quantity(
     let item_id = sub["items"]["data"][0]["id"]
         .as_str()
         .ok_or(StripeError::Parse)?;
+    if let Some(schedule) = schedule_id(&sub) {
+        release_schedule(schedule).await?;
+        tracing::info!(
+            subscription_id = sub_id,
+            schedule_id = schedule,
+            "Schedule released before a seat change"
+        );
+    }
     let f = [
         ("items[0][id]", item_id.to_string()),
         ("items[0][quantity]", quantity.to_string()),
@@ -366,16 +379,13 @@ pub fn schedule_id(sub: &Value) -> Option<&str> {
         .or_else(|| sub["schedule"]["id"].as_str())
 }
 
-pub async fn create_schedule_from(
-    sub_id: &str,
-    idempotency_key: Option<&str>,
-) -> Result<Value, StripeError> {
+/// No idempotency key: a replayed key returns the first schedule even after it was released.
+pub async fn create_schedule_from(sub_id: &str) -> Result<Value, StripeError> {
     let f = [("from_subscription", sub_id.to_string())];
-    request_with_idempotency(
+    request(
         reqwest::Method::POST,
         "/v1/subscription_schedules",
         Some(&f),
-        idempotency_key,
     )
     .await
 }
@@ -798,9 +808,7 @@ pub(crate) mod tests {
         ])
         .await;
         setup(&base);
-        create_schedule_from("sub_1", Some("downgrade-k"))
-            .await
-            .unwrap();
+        create_schedule_from("sub_1").await.unwrap();
         set_downgrade_phases(&DowngradePhases {
             schedule_id: "sub_sched_1",
             start_date: 1796556376,
@@ -824,7 +832,7 @@ pub(crate) mod tests {
                 "POST /v1/subscription_schedules/sub_sched_1/release",
             ]
         );
-        assert_eq!(c[0].1["idempotency-key"], "downgrade-k");
+        assert!(c[0].1.get("idempotency-key").is_none());
         assert_eq!(
             form(&c[0].2),
             [("from_subscription".into(), "sub_1".into())]
