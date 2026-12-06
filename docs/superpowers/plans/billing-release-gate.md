@@ -72,7 +72,28 @@ Run 2026-12-06 with `scripts/billing-test/upgrade-spike.sh` against sandbox Pro 
 | (d) `payment_behavior=pending_if_incomplete` | PASS (accepted, success path); `error_if_incomplete` also accepted | no error, `pending_update: null`, `status: "active"` on a good card. Decline behaviour not observed, see (g) |
 | (e) preview shape | PASS | `amount_due` (5395), `subtotal` (4496, excl. tax), `total` (5395), `total_taxes[].amount` (899) with `tax_behavior: "exclusive"`; `tax` is null (basil uses `total_taxes`). Lines at `lines.data[]`: each has `amount` and `parent.type = "subscription_item_details"`, `parent.subscription_item_details.proration = true` (also `.proration_details.credited_items` on the credit line, `.subscription_item`, `.invoice_item`); there is no top-level `line.proration` (null). Credit line -899 ("Temps non utilise sur Pro"), debit line 5395 ("Temps restant sur 3 x Teams"); descriptions are localized (French) |
 | (f) where the card lives | `sub.default_payment_method` | sub = `pm_1Ujda7...`; `customer.invoice_settings.default_payment_method` = null. Updating `default_payment_method` on the sub is REFUSED under MP: "default_payment_method cannot be updated for Subscriptions created by Checkout Sessions with Managed Payments enabled." |
-| (g) decline / 3DS with `pending_if_incomplete` | NOT TESTED | `pm_card_chargeCustomerFail` (4000000000000341) attaches to the customer via API, but cannot be made the sub's default pm (see (f)), so the swap still charged the good card. Needs the owner to replace the card through the MP customer portal; then rerun the swap with `payment_behavior=pending_if_incomplete` and record `status`/`pending_update`/`latest_invoice.status`. The stray attached PM was detached |
+| (g) decline / 3DS with `pending_if_incomplete` | PASS (see Fact g below) |
 | (h) currency | PASS | all 6 sandbox subs (2 canceled) are `usd`: `currency` and `items.data[].price.currency`; customer currency `usd` |
 
 State left: sub_1UjdaA... is Pro monthly x1, active, default pm `pm_1Ujda7...`. Two extra paid proration invoices exist on its customer.
+
+### Plan 2 spike: additional paths and fact (g)
+
+`upgrade-spike.sh` is destructive in the sandbox (it swaps a real sandbox sub Pro -> Teams x3 and back, creating paid proration invoices); it refuses keys not starting with `sk_test_`.
+
+Paths for Task 3 (from the same calls):
+- Billing interval: `items.data[0].price.recurring.interval` ("month"); `interval_count` alongside.
+- Next renewal: `items.data[0].current_period_end` (unix, basil). Top-level `current_period_end` is absent (null).
+- Card display: GET sub with `expand[]=default_payment_method`, then `default_payment_method.card.brand` / `.card.last4` (e.g. visa / 0341).
+- Credit rule: credit = -(sum of `lines.data[].amount` where `parent.subscription_item_details.proration == true` and `amount < 0`); in the spike -899. Line amounts are tax-exclusive: each line carries its own `taxes[]` (credit line tax -180, debit line +1079), and `total_taxes[].amount` (899) is the NET tax across both lines. `subtotal` (4496) = 5395 - 899; `total` (5395) = subtotal + net tax; `amount_due` = total (no starting balance).
+  Note the debit line amount (5395) equals the pre-tax charge, the line description is localized.
+
+Fact (g), decline card 4000000000000341 as `sub.default_payment_method` (visa 0341), swap Pro -> Teams monthly x3, `payment_behavior=pending_if_incomplete`, `proration_behavior=always_invoice`, `expand[]=latest_invoice`:
+- HTTP 200, no error.
+- `pending_update` IS set (`pending_update.subscription_items[0].price.id` = Teams, `.quantity` = 3, `pending_update.expires_at` = 1796643071, about 23 h).
+- `status` = "active"; `items.data[0].price.id` is still the OLD Pro price, quantity 1 (swap not applied).
+- `latest_invoice.status` = "open", `amount_due` 5391, `hosted_invoice_url` present (https://invoice.stripe.com/i/...), usable as the pay-now link.
+- Subsequent GET: same, `status` active, `pending_update` still set, old item, `latest_invoice` = in_1UjeayEhMj99zb8whOToFqQO.
+- Conclusion: with a failing card Stripe does not 402; the call returns 200 with `pending_update` and an open invoice. Task 3 detects decline via `pending_update != null` / `latest_invoice.status == "open"` and returns `PAYMENT_REQUIRED` with `hosted_invoice_url`. Note `amount_due` (5391) differed slightly from the preview (5395).
+
+State left: sub_1UjdaAEhMj99zb8wh8w7tCJ2 is Pro x1 active, default pm = decline card (visa 0341), with an open pending_update and an open unpaid invoice in_1UjeayEhMj99zb8whOToFqQO (expires ~23 h). Nothing to swap back.

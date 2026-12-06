@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+[[ "$(cat ~/.stripe-test/sk_test)" == sk_test_* ]] || { echo "refusing: not a sandbox key" >&2; exit 1; }
+# DESTRUCTIVE in the sandbox: swaps the sub to Teams and back
 # usage: upgrade-spike.sh <sub_id> <teams_monthly_price> [qty]
 set -u
 SUB=$1; PRICE=$2; QTY=${3:-3}
