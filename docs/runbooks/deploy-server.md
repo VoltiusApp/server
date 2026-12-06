@@ -49,8 +49,10 @@ Deploy `sha-<short>`, never `latest`. `latest` is mutable and overlapping pushes
 
    `main` is the integration branch for this repo — `dev` is abandoned. Migrations run
    automatically at startup via `sqlx::migrate!`, so a migration in the diff means the recreate
-   also changes the schema. Confirm it is forward-compatible with the currently deployed binary,
-   because a rollback will not undo it.
+   also changes the schema, and a rollback will not undo it. Migrations from 079 on have passed the
+   `migrations` workflow (squawk and `schema-compat`), so the deployed binary keeps working on the
+   new schema. A PR labelled `contract-migration` deliberately breaks that: deploy it only once the
+   release that expanded the object is running.
 
 3. Pull first, so the download is not part of the outage window:
 
