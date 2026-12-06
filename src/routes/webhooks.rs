@@ -393,7 +393,7 @@ async fn sync_subscription(
                 info!(user_id = %uid, subscription_id = %st.subscription_id, schedule_id = schedule, "Scheduled downgrade applied: schedule released")
             }
             Err(e) => {
-                error!(error = ?e, user_id = %uid, subscription_id = %st.subscription_id, schedule_id = schedule, "Scheduled downgrade applied but its schedule was not released; later changes release it first")
+                warn!(error = ?e, user_id = %uid, subscription_id = %st.subscription_id, schedule_id = schedule, "Scheduled downgrade applied but its schedule was not released; later changes release it first")
             }
         }
     }

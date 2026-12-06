@@ -137,6 +137,7 @@ pub async fn end_subscription(
             billing_scheduled_tier = NULL,
             billing_scheduled_seats = NULL,
             billing_scheduled_at = NULL,
+            billing_interval = NULL,
             subscription_ends_at = CASE WHEN old.unpaid THEN u.subscription_ends_at
                                         ELSE COALESCE(u.subscription_ends_at, NOW()) END,
             trial_used = u.trial_used OR NOT old.unpaid,
@@ -388,6 +389,36 @@ mod tests {
         let r = row(&pool, uid).await;
         assert_eq!(r.0, "business");
         assert_eq!(r.3, None);
+    }
+
+    #[tokio::test]
+    async fn end_subscription_clears_interval_and_scheduled_change() {
+        let pool = crate::test_pool_or_skip!();
+        let _g = EnvLockGuard(env_lock());
+        let uid = seed_user(&pool).await;
+        let sub = format!("sub_i_{}", uid.simple());
+        sqlx::query(
+            "UPDATE users SET subscription_tier = 'teams', billing_subscription_id = $2,
+                billing_subscription_status = 'active', billing_interval = 'year',
+                billing_scheduled_tier = 'pro', billing_scheduled_at = now() WHERE id = $1",
+        )
+        .bind(uid)
+        .bind(&sub)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            end_subscription(&pool, &sub, "stripe_deleted").await.unwrap(),
+            Some(uid)
+        );
+        let r: (String, Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT subscription_tier, billing_interval, billing_scheduled_tier FROM users WHERE id = $1",
+        )
+        .bind(uid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(r, ("free".into(), None, None));
     }
 
     #[tokio::test]

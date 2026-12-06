@@ -303,21 +303,26 @@ The alternative, changing the price now with `proration_behavior=none`, is rejec
   - Per-seat target: seats default to the current quantity. They must be `MIN_SEATS..=MAX_SEATS` and `>= owner_seats_used`, otherwise 422 `SEATS_BELOW_MEMBERS {used}`.
   - Pro target with team members: allowed. The response carries `members_losing_access: n`, which the UI shows before confirming. What happens to members at renewal is the existing behaviour when an owner's tier drops; it is not changed here.
   - Same billing interval; price from the configured prices for the target tier.
-  - If a schedule already exists on the sub (`sub.schedule` non-null), it is released first and a new one created. Changing the target is therefore "schedule again".
-  - DB: new nullable columns `billing_scheduled_tier`, `billing_scheduled_seats`, `billing_scheduled_at` (the `current_period_end`). They are set by the route after Stripe succeeds.
+  - If a schedule already exists on the sub (`sub.schedule` non-null), it is released first (and the scheduled columns cleared at once, so a later failure leaves the DB matching Stripe) and a new one created. Changing the target is therefore "schedule again".
+  - Schedule creation sends no Idempotency-Key. Stripe replays the first response stored for a key, even after that schedule was released, so a keyed re-schedule within 24 h would get a dead schedule back; the server never retries a call, so a key protects nothing here. A double submit is safe without it: the second request releases the first schedule and creates its own, leaving one live schedule.
+  - If setting the phases fails after the schedule was created, the new schedule is released (best effort) and the route answers 502; a schedule with only its default phase is never left behind on purpose.
+  - DB: new nullable columns `billing_scheduled_tier`, `billing_scheduled_seats` (null for a Pro target, `> 0` otherwise), `billing_scheduled_at` (the `current_period_end`). They are set by the route after Stripe succeeds.
   - Audit row `billing_downgrade_scheduled`.
   - Response: the `get_subscription` output.
-- `DELETE /v1/billing/downgrade` releases the schedule, clears the columns, writes audit `billing_downgrade_cancelled`, and returns 200 with `get_subscription`. When nothing is scheduled it returns 404 `NO_SCHEDULED_CHANGE`.
-- `get_subscription` gains `scheduled_change: {plan, seats, effective_at} | null`, read from the columns.
+- `DELETE /v1/billing/downgrade` reads the Stripe sub; if it carries a schedule, it releases it, even when the DB has nothing scheduled. It then clears the columns, writes audit `billing_downgrade_cancelled`, and returns 200 with `get_subscription`. It returns 404 `NO_SCHEDULED_CHANGE` only when neither the DB nor Stripe has a schedule.
+- `get_subscription` gains `scheduled_change: {plan, seats, effective_at} | null`, read from the columns, and `interval: "month" | "year" | null`.
+- New nullable column `billing_interval` (`month` | `year`), set from `items.data[0].price.recurring.interval` whenever the subscription is persisted (webhook sync, upgrade apply, cancel/resume) and by the downgrade route; cleared when the subscription ends. Any other Stripe interval is stored as null.
 - Webhooks:
-  - `customer.subscription.updated` already maps the new price to a tier at renewal. When the stored tier equals `billing_scheduled_tier` after persisting, clear the scheduled columns.
-  - `subscription_schedule.released`, `.canceled` and `.completed` (add to the endpoint's event list and the runbook) clear the columns when the schedule id matches the sub. The sub's `schedule` field being null after a `customer.subscription.updated` also clears them.
+  - `customer.subscription.updated` already maps the new price to a tier at renewal. When the stored tier equals `billing_scheduled_tier` after persisting, clear the scheduled columns and, after the commit, release the schedule (phase 1 is the last phase, so this changes nothing in billing). The release is best effort: a failure is logged as a warning (a duplicate delivery makes it harmless) and the release-before-update below is the backstop.
+  - `subscription_schedule.released`, `.canceled` and `.completed` (add to the endpoint's event list and the runbook) clear the columns for that sub, unless the sub now carries a different schedule (a newer one created by a re-schedule). The sub's `schedule` field being null after a `customer.subscription.updated` also clears them.
   - `customer.subscription.deleted` clears them.
 - Interactions:
-  - Upgrade preview/apply while a change is scheduled → 409 `DOWNGRADE_SCHEDULED`. The UI offers "Cancel the scheduled change".
+  - Upgrade preview/apply while the DB has a change scheduled → 409 `DOWNGRADE_SCHEDULED`. The UI offers "Cancel the scheduled change".
+  - Stripe can hold a schedule the DB does not know (a lost race, a failure after a release). Upgrade apply and `update_seats` therefore release any schedule on the Stripe sub before updating it; upgrade preview keeps only the DB-based 409 and otherwise proceeds.
   - `update_seats` while scheduled → 409 `DOWNGRADE_SCHEDULED`. This avoids the spike's phase-desync (a seat change rewrites phase 0 only).
   - `stop_renewal` (cancel) releases the schedule first, then sets `cancel_at_period_end`, and clears the columns.
   - Resume does nothing special.
+- Accepted race: a re-schedule in the few seconds before the renewal webhook is processed can be dropped silently (the webhook sees the scheduled tier reached and releases whatever schedule is attached, and clears the columns). Billing and the DB stay consistent with each other: nothing is scheduled on either side, and the customer can schedule again.
 - Not verifiable in the sandbox: the actual switch at renewal. Test clocks cannot attach to existing subs, and MP forbids API-created subs. The runbook gets a step to watch the first real scheduled downgrade: the invoice amount equals the lower price, and the tier changes at the renewal webhook.
 
 **Portal.**
