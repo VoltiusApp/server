@@ -897,6 +897,14 @@ async fn main() {
             "/v1/admin/users/:id/sessions/:session_id",
             delete(routes::admin::end_user_session),
         )
+        .route(
+            "/v1/admin/terminal-sessions",
+            get(routes::admin_terminal::list_terminal_sessions),
+        )
+        .route(
+            "/v1/admin/terminal-sessions/:id",
+            delete(routes::admin_terminal::end_terminal_session),
+        )
         .route("/v1/admin/churn", get(routes::admin::list_churn))
         .route("/v1/admin/presence", get(routes::admin::get_presence))
         .layer(middleware::from_fn(terminal_manager::recheck_sessions_after_access_write))
