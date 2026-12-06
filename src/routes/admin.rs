@@ -914,6 +914,128 @@ pub async fn clear_two_factor(
     Ok(StatusCode::NO_CONTENT)
 }
 
+// ─── Email delivery ───────────────────────────────────────────────────────────
+
+#[derive(Serialize, sqlx::FromRow)]
+pub struct UndeliverableRow {
+    id: Uuid,
+    email: String,
+    handle: String,
+    created_at: DateTime<Utc>,
+    email_undeliverable_at: DateTime<Utc>,
+}
+
+#[derive(Serialize)]
+pub struct UndeliverableResponse {
+    /// Whether this server can send email at all (EMAIL_PROVIDER, RESEND_API_KEY or SMTP_HOST).
+    delivery_configured: bool,
+    /// Unverified accounts whose address bounced (set by the Resend webhook), newest bounce first.
+    users: Vec<UndeliverableRow>,
+    /// All such accounts; more than `users.len()` past the limit of 500.
+    total: i64,
+}
+
+pub async fn list_undeliverable(
+    State(pool): State<PgPool>,
+) -> Result<Json<UndeliverableResponse>, StatusCode> {
+    let failed = |e: sqlx::Error| {
+        error!(error = %e, "Failed to list undeliverable addresses");
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    // verify_email does not clear the flag, so a later proof hides the row here.
+    const WHERE: &str =
+        "email_undeliverable_at IS NOT NULL AND email_proven_at IS NULL AND deleted_at IS NULL";
+    let users = sqlx::query_as::<_, UndeliverableRow>(&format!(
+        "SELECT id, email, handle, created_at, email_undeliverable_at
+         FROM users WHERE {WHERE}
+         ORDER BY email_undeliverable_at DESC
+         LIMIT 500"
+    ))
+    .fetch_all(&pool)
+    .await
+    .map_err(failed)?;
+    let total = sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM users WHERE {WHERE}"))
+        .fetch_one(&pool)
+        .await
+        .map_err(failed)?;
+    Ok(Json(UndeliverableResponse {
+        delivery_configured: crate::email::delivery_configured(),
+        users,
+        total,
+    }))
+}
+
+/// Sends a fresh verification link, as the user's own "resend" does, but
+/// without its rate limit and after clearing a bounce: an admin retries a
+/// delivery the user can't, e.g. after a temporary mailbox problem.
+/// `{"status":"sent"}`, or `{"status":"already_verified"}` with nothing sent;
+/// 409 when the server can't send email, 502 when sending failed.
+pub async fn resend_verification(
+    State(pool): State<PgPool>,
+    Extension(AdminEmail(admin_email)): Extension<AdminEmail>,
+    Path(user_id): Path<Uuid>,
+) -> Result<Json<Value>, StatusCode> {
+    let failed = |e: sqlx::Error| {
+        error!(error = %e, user = %user_id, "Verification resend query failed");
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    let mut tx = pool.begin().await.map_err(failed)?;
+    let (email, proven, bounced_at) = sqlx::query_as::<_, (String, bool, Option<DateTime<Utc>>)>(
+        "SELECT email, email_proven_at IS NOT NULL, email_undeliverable_at
+         FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+    )
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(failed)?
+    .ok_or(StatusCode::NOT_FOUND)?;
+
+    if proven {
+        return Ok(Json(json!({ "status": "already_verified" })));
+    }
+    if !crate::email::delivery_configured() {
+        return Err(StatusCode::CONFLICT);
+    }
+
+    sqlx::query("UPDATE users SET email_undeliverable_at = NULL WHERE id = $1")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
+    let token = crate::routes::auth::issue_verification_token(&mut tx, user_id).await?;
+    tx.commit().await.map_err(failed)?;
+
+    // Audited either way: the new token already replaced the user's older link.
+    let sent = crate::email::send_verification_email(&email, &token).await;
+    let outcome = if sent.is_ok() { "sent" } else { "send_failed" };
+    write_audit(
+        &pool,
+        &admin_email,
+        Some(user_id),
+        "resend_verification",
+        json!({ "email": email, "outcome": outcome }),
+    )
+    .await;
+    if let Err(e) = sent {
+        error!(error = %e, user = %user_id, "Admin verification resend failed");
+        // Nothing reached the user, so put the bounce back. COALESCE keeps a
+        // fresher one the webhook may have written since the clear.
+        if let Err(e) = sqlx::query(
+            "UPDATE users SET email_undeliverable_at = COALESCE(email_undeliverable_at, $2) WHERE id = $1",
+        )
+        .bind(user_id)
+        .bind(bounced_at)
+        .execute(&pool)
+        .await
+        {
+            error!(error = %e, user = %user_id, "Failed to restore the bounce flag");
+        }
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    info!(admin = %admin_email, user = %user_id, "Verification email resent by an admin");
+    Ok(Json(json!({ "status": "sent" })))
+}
+
 // ─── Login sessions ───────────────────────────────────────────────────────────
 
 async fn user_exists(pool: &PgPool, user_id: Uuid) -> Result<bool, StatusCode> {
@@ -3109,6 +3231,83 @@ mod admin_handler_tests {
 
         let after = get_overview(State(pool.clone())).await.unwrap().0;
         assert!(after.promo_funnel.iter().all(|r| r.source != src));
+    }
+
+    async fn flag_undeliverable(pool: &PgPool, user: Uuid) {
+        sqlx::query("UPDATE users SET email_undeliverable_at = now() WHERE id = $1")
+            .bind(user)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn undeliverable_list_shows_bounced_live_accounts_only() {
+        let pool = test_pool_or_skip!();
+        let (bounced, fine, deleted) = (seed_user(&pool).await, seed_user(&pool).await, seed_user(&pool).await);
+        flag_undeliverable(&pool, bounced).await;
+        flag_undeliverable(&pool, deleted).await;
+        sqlx::query("UPDATE users SET deleted_at = now() WHERE id = $1")
+            .bind(deleted)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let listed: Vec<Uuid> = list_undeliverable(State(pool.clone()))
+            .await
+            .unwrap()
+            .0
+            .users
+            .into_iter()
+            .map(|u| u.id)
+            .collect();
+        assert!(listed.contains(&bounced));
+        assert!(!listed.contains(&fine) && !listed.contains(&deleted));
+
+        // Proving the address later hides the row, although the flag stays.
+        sqlx::query("UPDATE users SET email_proven_at = now() WHERE id = $1")
+            .bind(bounced)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let after = list_undeliverable(State(pool.clone())).await.unwrap().0;
+        assert!(!after.users.iter().any(|u| u.id == bounced));
+    }
+
+    #[tokio::test]
+    async fn resend_verification_skips_verified_and_refuses_without_mail() {
+        let pool = test_pool_or_skip!();
+        let verified = seed_user(&pool).await;
+        sqlx::query("UPDATE users SET email_proven_at = now() WHERE id = $1")
+            .bind(verified)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let Json(body) = resend_verification(State(pool.clone()), admin(), Path(verified)).await.unwrap();
+        assert_eq!(body["status"], "already_verified");
+
+        assert_eq!(
+            resend_verification(State(pool.clone()), admin(), Path(Uuid::new_v4())).await.err(),
+            Some(StatusCode::NOT_FOUND)
+        );
+
+        // Without a mail transport (the test environment has none) nothing is
+        // sent, and the bounce flag stays so the list still shows the account.
+        if !crate::email::delivery_configured() {
+            let bounced = seed_user(&pool).await;
+            flag_undeliverable(&pool, bounced).await;
+            assert_eq!(
+                resend_verification(State(pool.clone()), admin(), Path(bounced)).await.err(),
+                Some(StatusCode::CONFLICT)
+            );
+            let still_flagged: bool =
+                sqlx::query_scalar("SELECT email_undeliverable_at IS NOT NULL FROM users WHERE id = $1")
+                    .bind(bounced)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert!(still_flagged);
+        }
     }
 
     async fn live_sessions(pool: &PgPool, user: Uuid) -> Vec<Uuid> {

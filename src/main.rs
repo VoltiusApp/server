@@ -905,6 +905,11 @@ async fn main() {
             "/v1/admin/terminal-sessions/:id",
             delete(routes::admin_terminal::end_terminal_session),
         )
+        .route("/v1/admin/email/undeliverable", get(routes::admin::list_undeliverable))
+        .route(
+            "/v1/admin/users/:id/resend-verification",
+            post(routes::admin::resend_verification),
+        )
         .route("/v1/admin/churn", get(routes::admin::list_churn))
         .route("/v1/admin/presence", get(routes::admin::get_presence))
         .layer(middleware::from_fn(terminal_manager::recheck_sessions_after_access_write))
