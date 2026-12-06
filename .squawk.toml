@@ -2,7 +2,6 @@ pg_version = "16"
 assume_in_transaction = true
 excluded_rules = [
     "adding-field-with-default",
-    "adding-required-field",
     "adding-serial-primary-key-field",
     "ban-add-column",
     "ban-add-composite-attribute",

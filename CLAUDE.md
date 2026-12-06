@@ -28,7 +28,7 @@ compiled regex — is fine.
 
 ## Migrations
 
-From 079 on, every migration must leave the database usable by the previous release's binary:
+From 079 on, every migration must leave the database usable by the binary deployed before it:
 during a rolling deploy the new instance migrates while the old one is still serving, and a
 rollback reverts the binary, never the schema.
 
@@ -38,6 +38,6 @@ rollback reverts the binary, never the schema.
 - Build indexes with `CREATE INDEX CONCURRENTLY` in a migration marked `-- no-transaction`.
 
 The `migrations` workflow enforces this on every PR that touches `migrations/`: squawk lints the
-files from 079 on, and `schema-compat` runs the merge-base's tests against the new schema. A
+files from 079 on, and `schema-compat` runs `main`'s tests against the new schema. A
 deliberate contract migration disables the squawk rule inline and carries the
 `contract-migration` label, and its PR names the release that expanded the object.
