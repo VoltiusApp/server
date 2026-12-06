@@ -12,8 +12,8 @@ use uuid::Uuid;
 
 use crate::auth::{
     jwt::{
-        create_access_token, create_pending_token, create_refresh_token, validate_token, PlanClaims,
-        SeatTeamClaim, PENDING_SECOND_FACTOR,
+        create_access_token, create_pending_token, create_refresh_token, unverified_subject,
+        validate_token, PlanClaims, SeatTeamClaim, PENDING_SECOND_FACTOR,
     },
     password::{hash_auth_key, verify_auth_key},
     AuthUser, CurrentSession,
@@ -55,7 +55,6 @@ struct TierInfo {
     seat_team: Option<SeatTeam>,
     trial_ends_at: Option<i64>,
     trial_used: bool,
-    is_admin: bool,
     is_banned: bool,
     email_verified: bool,
     token_version: i32,
@@ -71,7 +70,10 @@ fn access_token_for(user_id: Uuid, tier: &TierInfo, sid: Option<Uuid>) -> Result
         },
         tier.trial_ends_at,
         tier.trial_used,
-        tier.is_admin,
+        // users.is_admin only marks staff accounts for the admin dashboard and
+        // is settable through the admin API; it must never reach a token, where
+        // a future check of the claim would turn it into a privilege.
+        false,
         tier.is_banned,
         tier.email_verified,
         sid,
@@ -105,7 +107,8 @@ async fn open_session(pool: &PgPool, user_id: Uuid, device: &Device) -> Result<U
 }
 
 /// Bumps the token version, ending every login session but the caller's.
-async fn reset_sessions(pool: &PgPool, user_id: Uuid, current: CurrentSession) -> Result<(), StatusCode> {
+/// The admin API uses it with no caller session to end all of them.
+pub(crate) async fn reset_sessions(pool: &PgPool, user_id: Uuid, current: CurrentSession) -> Result<(), StatusCode> {
     let mut tx = pool.begin().await.map_err(session_db_failure(user_id))?;
     sqlx::query("UPDATE users SET token_version = token_version + 1 WHERE id = $1")
         .bind(user_id)
@@ -197,8 +200,8 @@ pub(crate) async fn require_auth_key(pool: &PgPool, user_id: Uuid, auth_key: &st
 }
 
 async fn fetch_tier(pool: &PgPool, user_id: Uuid) -> Result<TierInfo, StatusCode> {
-    let row = sqlx::query_as::<_, (String, Option<DateTime<Utc>>, bool, bool, bool, bool, bool, Option<String>, Option<DateTime<Utc>>, i32)>(
-        "SELECT subscription_tier, trial_ends_at, trial_used, is_admin, is_banned, email_verified, admin_override, ls_subscription_id, deleted_at, token_version FROM users WHERE id = $1",
+    let row = sqlx::query_as::<_, (String, Option<DateTime<Utc>>, bool, bool, bool, bool, Option<String>, Option<DateTime<Utc>>, i32)>(
+        "SELECT subscription_tier, trial_ends_at, trial_used, is_banned, email_verified, admin_override, ls_subscription_id, deleted_at, token_version FROM users WHERE id = $1",
     )
     .bind(user_id)
     .fetch_one(pool)
@@ -208,7 +211,7 @@ async fn fetch_tier(pool: &PgPool, user_id: Uuid) -> Result<TierInfo, StatusCode
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
-    let (stored_tier, trial_ends_at, trial_used, is_admin, is_banned, email_verified, admin_override, ls_subscription_id, deleted_at, token_version) =
+    let (stored_tier, trial_ends_at, trial_used, is_banned, email_verified, admin_override, ls_subscription_id, deleted_at, token_version) =
         row;
 
     // Soft-deleted accounts are locked: no session may be issued or renewed from one.
@@ -241,7 +244,6 @@ async fn fetch_tier(pool: &PgPool, user_id: Uuid) -> Result<TierInfo, StatusCode
         seat_team: seat.map(|s| SeatTeam { id: s.team_id, name: s.team_name, trial: s.trial }),
         trial_ends_at: if downgraded { None } else { trial_ends_at.map(|t| t.timestamp()) },
         trial_used: trial_used || downgraded,
-        is_admin,
         is_banned,
         email_verified,
         token_version,
@@ -815,8 +817,15 @@ pub async fn refresh(
     State(pool): State<PgPool>,
     Json(body): Json<RefreshRequest>,
 ) -> Result<Json<RefreshResponse>, StatusCode> {
-    let claims = validate_token(&body.refresh_token, "refresh").map_err(|_| {
-        warn!("Refresh failed: invalid refresh token");
+    let claims = validate_token(&body.refresh_token, "refresh").map_err(|e| {
+        let device = body.device.as_ref();
+        warn!(
+            reason = ?e.kind(),
+            claimed_user_id = ?unverified_subject(&body.refresh_token),
+            platform = ?device.and_then(|d| d.platform.as_deref()),
+            client = ?device.and_then(|d| d.client.as_deref()),
+            "Refresh failed: invalid refresh token"
+        );
         StatusCode::UNAUTHORIZED
     })?;
     let user_id = claims.sub;
@@ -947,7 +956,7 @@ pub async fn verify_email(
     }
 }
 
-async fn issue_verification_token(conn: &mut sqlx::PgConnection, user_id: Uuid) -> Result<String, StatusCode> {
+pub(crate) async fn issue_verification_token(conn: &mut sqlx::PgConnection, user_id: Uuid) -> Result<String, StatusCode> {
     let token: String = sqlx::query_scalar(
         "INSERT INTO email_verification_tokens (user_id) VALUES ($1) RETURNING token",
     )
@@ -1326,6 +1335,21 @@ mod handler_tests {
             std::env::set_var("JWT_SECRET", "ci-test-secret");
             EnvGuard(billing)
         }
+    }
+
+    /// users.is_admin is settable through the admin API; it must not reach a token.
+    #[tokio::test]
+    async fn a_staff_account_gets_no_admin_claim() {
+        let pool = test_pool_or_skip!();
+        let _env = EnvGuard::new(false);
+        let user = seed_user(&pool).await;
+        sqlx::query("UPDATE users SET is_admin = TRUE WHERE id = $1")
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let token = access_token_for(user, &fetch_tier(&pool, user).await.unwrap(), None).unwrap();
+        assert!(!validate_token(&token, "access").unwrap().is_admin);
     }
 
     async fn register(
