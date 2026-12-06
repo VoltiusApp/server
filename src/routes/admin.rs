@@ -914,6 +914,77 @@ pub async fn clear_two_factor(
     Ok(StatusCode::NO_CONTENT)
 }
 
+// ─── Login sessions ───────────────────────────────────────────────────────────
+
+async fn user_exists(pool: &PgPool, user_id: Uuid) -> Result<bool, StatusCode> {
+    sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM users WHERE id = $1)")
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| {
+            error!(error = %e, user = %user_id, "Failed to look up user");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
+}
+
+/// The user's live login sessions, one per signed-in device, newest activity
+/// first. `current` is always false here: the admin is not one of the sessions.
+pub async fn list_user_sessions(
+    State(pool): State<PgPool>,
+    Path(user_id): Path<Uuid>,
+) -> Result<Json<crate::routes::auth::SessionList>, StatusCode> {
+    if !user_exists(&pool, user_id).await? {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let sessions = crate::login_sessions::list(&pool, user_id, None)
+        .await
+        .map_err(|e| {
+            error!(error = %e, user = %user_id, "Failed to list login sessions");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    Ok(Json(crate::routes::auth::SessionList { sessions }))
+}
+
+/// Signs one device out, the same way the user's own "sign out" does.
+pub async fn end_user_session(
+    State(pool): State<PgPool>,
+    Extension(AdminEmail(admin_email)): Extension<AdminEmail>,
+    Extension(notifier): Extension<SyncNotifier>,
+    Path((user_id, session_id)): Path<(Uuid, Uuid)>,
+) -> Result<StatusCode, StatusCode> {
+    let ended = crate::login_sessions::end(&pool, user_id, session_id)
+        .await
+        .map_err(|e| {
+            error!(error = %e, user = %user_id, "Failed to end login session");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    if !ended {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    notifier.notify_login_sessions_ended(user_id, crate::sync_notifier::EndedSessions::One(session_id));
+    write_audit(&pool, &admin_email, Some(user_id), "end_session", json!({ "session_id": session_id })).await;
+    info!(admin = %admin_email, user = %user_id, session = %session_id, "Login session ended");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Signs every device out, including tokens from before login sessions existed:
+/// the token version moves on, so all refresh tokens stop working.
+pub async fn end_all_user_sessions(
+    State(pool): State<PgPool>,
+    Extension(AdminEmail(admin_email)): Extension<AdminEmail>,
+    Extension(notifier): Extension<SyncNotifier>,
+    Path(user_id): Path<Uuid>,
+) -> Result<StatusCode, StatusCode> {
+    if !user_exists(&pool, user_id).await? {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    crate::routes::auth::reset_sessions(&pool, user_id, crate::auth::CurrentSession(None)).await?;
+    notifier.notify_sessions_reset(user_id, None);
+    write_audit(&pool, &admin_email, Some(user_id), "end_all_sessions", json!({})).await;
+    info!(admin = %admin_email, user = %user_id, "All login sessions ended");
+    Ok(StatusCode::NO_CONTENT)
+}
+
 // ─── Handles ──────────────────────────────────────────────────────────────────
 
 #[derive(Deserialize)]
@@ -3038,6 +3109,109 @@ mod admin_handler_tests {
 
         let after = get_overview(State(pool.clone())).await.unwrap().0;
         assert!(after.promo_funnel.iter().all(|r| r.source != src));
+    }
+
+    async fn live_sessions(pool: &PgPool, user: Uuid) -> Vec<Uuid> {
+        list_user_sessions(State(pool.clone()), Path(user))
+            .await
+            .unwrap()
+            .0
+            .sessions
+            .into_iter()
+            .map(|s| s.id)
+            .collect()
+    }
+
+    async fn audit_actions_for(pool: &PgPool, user: Uuid) -> Vec<String> {
+        sqlx::query_scalar("SELECT action FROM admin_audit_log WHERE target_id = $1 ORDER BY created_at")
+            .bind(user)
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn admin_ends_one_session_and_audits_it() {
+        let pool = test_pool_or_skip!();
+        let user = seed_user(&pool).await;
+        let device = crate::login_sessions::Device::default();
+        let (a, b) = (
+            crate::login_sessions::open(&pool, user, &device).await.unwrap(),
+            crate::login_sessions::open(&pool, user, &device).await.unwrap(),
+        );
+        let mut live = live_sessions(&pool, user).await;
+        live.sort();
+        let mut both = vec![a, b];
+        both.sort();
+        assert_eq!(live, both);
+
+        let bus = SyncNotifier::new();
+        let mut events = bus.subscribe();
+        let status = end_user_session(State(pool.clone()), admin(), Extension(bus), Path((user, a)))
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(live_sessions(&pool, user).await, [b]);
+        // The event is what closes that device's open sync and terminal streams.
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|e| matches!(
+            e,
+            crate::sync_notifier::SyncEvent::LoginSessionsEnded {
+                user_id,
+                ended: crate::sync_notifier::EndedSessions::One(ended),
+            } if user_id == user && ended == a
+        )));
+        assert_eq!(audit_actions_for(&pool, user).await, ["end_session"]);
+
+        // Ending it again, or a session of someone else, is a 404 and writes nothing.
+        assert_eq!(
+            end_user_session(State(pool.clone()), admin(), notifier(), Path((user, a))).await,
+            Err(StatusCode::NOT_FOUND)
+        );
+        let other = seed_user(&pool).await;
+        assert_eq!(
+            end_user_session(State(pool.clone()), admin(), notifier(), Path((other, b))).await,
+            Err(StatusCode::NOT_FOUND)
+        );
+        assert_eq!(live_sessions(&pool, user).await, [b]);
+        assert_eq!(audit_actions_for(&pool, user).await, ["end_session"]);
+    }
+
+    #[tokio::test]
+    async fn admin_ends_all_sessions_by_moving_the_token_version() {
+        let pool = test_pool_or_skip!();
+        let user = seed_user(&pool).await;
+        let device = crate::login_sessions::Device::default();
+        crate::login_sessions::open(&pool, user, &device).await.unwrap();
+        crate::login_sessions::open(&pool, user, &device).await.unwrap();
+        let version = |pool: PgPool| async move {
+            sqlx::query_scalar::<_, i32>("SELECT token_version FROM users WHERE id = $1")
+                .bind(user)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+        let before = version(pool.clone()).await;
+
+        let bus = SyncNotifier::new();
+        let mut events = bus.subscribe();
+        let status = end_all_user_sessions(State(pool.clone()), admin(), Extension(bus), Path(user))
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(ends_every_login_session(&mut events, user));
+        assert!(live_sessions(&pool, user).await.is_empty());
+        assert_eq!(version(pool.clone()).await, before + 1, "older refresh tokens must stop working");
+        assert_eq!(audit_actions_for(&pool, user).await, ["end_all_sessions"]);
+
+        let stranger = Uuid::new_v4();
+        assert_eq!(
+            end_all_user_sessions(State(pool.clone()), admin(), notifier(), Path(stranger)).await,
+            Err(StatusCode::NOT_FOUND)
+        );
+        assert_eq!(
+            list_user_sessions(State(pool.clone()), Path(stranger)).await.err(),
+            Some(StatusCode::NOT_FOUND)
+        );
     }
 
     fn audit_query() -> AuditQuery {
