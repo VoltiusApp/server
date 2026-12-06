@@ -55,7 +55,6 @@ struct TierInfo {
     seat_team: Option<SeatTeam>,
     trial_ends_at: Option<i64>,
     trial_used: bool,
-    is_admin: bool,
     is_banned: bool,
     email_verified: bool,
     token_version: i32,
@@ -71,7 +70,10 @@ fn access_token_for(user_id: Uuid, tier: &TierInfo, sid: Option<Uuid>) -> Result
         },
         tier.trial_ends_at,
         tier.trial_used,
-        tier.is_admin,
+        // users.is_admin only marks staff accounts for the admin dashboard and
+        // is settable through the admin API; it must never reach a token, where
+        // a future check of the claim would turn it into a privilege.
+        false,
         tier.is_banned,
         tier.email_verified,
         sid,
@@ -198,8 +200,8 @@ pub(crate) async fn require_auth_key(pool: &PgPool, user_id: Uuid, auth_key: &st
 }
 
 async fn fetch_tier(pool: &PgPool, user_id: Uuid) -> Result<TierInfo, StatusCode> {
-    let row = sqlx::query_as::<_, (String, Option<DateTime<Utc>>, bool, bool, bool, bool, bool, Option<String>, Option<DateTime<Utc>>, i32)>(
-        "SELECT subscription_tier, trial_ends_at, trial_used, is_admin, is_banned, email_verified, admin_override, ls_subscription_id, deleted_at, token_version FROM users WHERE id = $1",
+    let row = sqlx::query_as::<_, (String, Option<DateTime<Utc>>, bool, bool, bool, bool, Option<String>, Option<DateTime<Utc>>, i32)>(
+        "SELECT subscription_tier, trial_ends_at, trial_used, is_banned, email_verified, admin_override, ls_subscription_id, deleted_at, token_version FROM users WHERE id = $1",
     )
     .bind(user_id)
     .fetch_one(pool)
@@ -209,7 +211,7 @@ async fn fetch_tier(pool: &PgPool, user_id: Uuid) -> Result<TierInfo, StatusCode
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
-    let (stored_tier, trial_ends_at, trial_used, is_admin, is_banned, email_verified, admin_override, ls_subscription_id, deleted_at, token_version) =
+    let (stored_tier, trial_ends_at, trial_used, is_banned, email_verified, admin_override, ls_subscription_id, deleted_at, token_version) =
         row;
 
     // Soft-deleted accounts are locked: no session may be issued or renewed from one.
@@ -242,7 +244,6 @@ async fn fetch_tier(pool: &PgPool, user_id: Uuid) -> Result<TierInfo, StatusCode
         seat_team: seat.map(|s| SeatTeam { id: s.team_id, name: s.team_name, trial: s.trial }),
         trial_ends_at: if downgraded { None } else { trial_ends_at.map(|t| t.timestamp()) },
         trial_used: trial_used || downgraded,
-        is_admin,
         is_banned,
         email_verified,
         token_version,
@@ -1334,6 +1335,21 @@ mod handler_tests {
             std::env::set_var("JWT_SECRET", "ci-test-secret");
             EnvGuard(billing)
         }
+    }
+
+    /// users.is_admin is settable through the admin API; it must not reach a token.
+    #[tokio::test]
+    async fn a_staff_account_gets_no_admin_claim() {
+        let pool = test_pool_or_skip!();
+        let _env = EnvGuard::new(false);
+        let user = seed_user(&pool).await;
+        sqlx::query("UPDATE users SET is_admin = TRUE WHERE id = $1")
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let token = access_token_for(user, &fetch_tier(&pool, user).await.unwrap(), None).unwrap();
+        assert!(!validate_token(&token, "access").unwrap().is_admin);
     }
 
     async fn register(

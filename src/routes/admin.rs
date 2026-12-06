@@ -686,6 +686,12 @@ pub struct PatchUserRequest {
     /// Grants or revokes the one-click 14-day trial offers shown in the app.
     pro_trial_available: Option<bool>,
     teams_trial_available: Option<bool>,
+    /// Marks a staff account. It grants no rights: the admin API is gated by
+    /// ADMIN_SECRET alone, and access tokens always carry `is_admin: false`.
+    /// The server only uses it to keep the account out of the promo funnel
+    /// figures in the overview; the admin dashboard also shows it and leaves
+    /// staff accounts out of bulk bans.
+    is_admin: Option<bool>,
 }
 
 pub async fn patch_user(
@@ -764,6 +770,7 @@ pub async fn patch_user(
             END,
             pro_trial_available = COALESCE($11::boolean, pro_trial_available),
             teams_trial_available = COALESCE($12::boolean, teams_trial_available),
+            is_admin = COALESCE($14::boolean, is_admin),
             updated_at = CASE WHEN $10::boolean IS NOT NULL THEN now() ELSE updated_at END
         WHERE id = $7
         "#,
@@ -781,6 +788,7 @@ pub async fn patch_user(
     .bind(body.pro_trial_available)
     .bind(body.teams_trial_available)
     .bind(body.unlimited_seats)
+    .bind(body.is_admin)
     .execute(&pool)
     .await
     .map_err(|e| {
@@ -804,6 +812,7 @@ pub async fn patch_user(
             "email_verified": body.email_verified,
             "pro_trial_available": body.pro_trial_available,
             "teams_trial_available": body.teams_trial_available,
+            "is_admin": body.is_admin,
             "old_tier": old_tier,
         }),
     )
@@ -1890,6 +1899,7 @@ mod admin_handler_tests {
             email_verified: None,
             pro_trial_available: None,
             teams_trial_available: None,
+            is_admin: None,
         }
     }
 
@@ -3233,6 +3243,14 @@ mod admin_handler_tests {
         assert!(after.promo_funnel.iter().all(|r| r.source != src));
     }
 
+    async fn is_staff(pool: &PgPool, user: Uuid) -> bool {
+        sqlx::query_scalar("SELECT is_admin FROM users WHERE id = $1")
+            .bind(user)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
     async fn flag_undeliverable(pool: &PgPool, user: Uuid) {
         sqlx::query("UPDATE users SET email_undeliverable_at = now() WHERE id = $1")
             .bind(user)
@@ -3327,6 +3345,29 @@ mod admin_handler_tests {
             .fetch_all(pool)
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn patch_user_marks_and_unmarks_a_staff_account() {
+        let pool = test_pool_or_skip!();
+        let user = seed_user(&pool).await;
+
+        patch_seats(&pool, user, PatchUserRequest { is_admin: Some(true), ..patch_defaults() }).await;
+        assert!(is_staff(&pool, user).await);
+        // A patch that leaves the field out keeps it.
+        patch_seats(&pool, user, PatchUserRequest { admin_notes: Some("qa".into()), ..patch_defaults() }).await;
+        assert!(is_staff(&pool, user).await);
+        patch_seats(&pool, user, PatchUserRequest { is_admin: Some(false), ..patch_defaults() }).await;
+        assert!(!is_staff(&pool, user).await);
+
+        let logged: Vec<Option<bool>> = sqlx::query_scalar(
+            "SELECT (detail->>'is_admin')::boolean FROM admin_audit_log WHERE target_id = $1 ORDER BY created_at",
+        )
+        .bind(user)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(logged, [Some(true), None, Some(false)]);
     }
 
     #[tokio::test]
