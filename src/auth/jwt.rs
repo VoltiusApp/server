@@ -70,6 +70,10 @@ fn secret() -> Vec<u8> {
         .into_bytes()
 }
 
+fn sign<T: Serialize>(claims: &T) -> Result<String, jsonwebtoken::errors::Error> {
+    encode(&Header::default(), claims, &EncodingKey::from_secret(&secret())?)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn create_access_token(
     user_id: Uuid,
@@ -99,11 +103,7 @@ pub fn create_access_token(
         seat_team: plan.seat_team,
         sid,
     };
-    encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(&secret()),
-    )
+    sign(&claims)
 }
 
 pub const PENDING_SECOND_FACTOR: &str = "2fa_pending";
@@ -135,11 +135,7 @@ fn bare_token(
         seat_team: None,
         sid,
     };
-    encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(&secret()),
-    )
+    sign(&claims)
 }
 
 pub fn create_refresh_token(
@@ -163,7 +159,7 @@ pub fn validate_token(
 ) -> Result<Claims, jsonwebtoken::errors::Error> {
     let data = decode::<Claims>(
         token,
-        &DecodingKey::from_secret(&secret()),
+        &DecodingKey::from_secret(&secret())?,
         &Validation::default(),
     )?;
     if data.claims.kind != expected_kind {
@@ -207,7 +203,7 @@ pub(crate) mod tests {
                 is_admin: false,
                 is_banned: false,
             },
-            &EncodingKey::from_secret(secret.as_bytes()),
+            &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
         )
         .unwrap()
     }
