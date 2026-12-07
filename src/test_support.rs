@@ -128,6 +128,25 @@ pub async fn dead_pool() -> PgPool {
         .expect("build lazy pool")
 }
 
+pub async fn started_notifier(pool: &PgPool) -> crate::sync_notifier::SyncNotifier {
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL");
+    let notifier = crate::sync_notifier::SyncNotifier::start(pool.clone(), &url).await;
+    assert!(notifier.is_listening());
+    notifier
+}
+
+pub async fn terminate_listener(pool: &PgPool, notifier: &crate::sync_notifier::SyncNotifier) {
+    let name = notifier.listener_name().expect("a started notifier");
+    let ended: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM (SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1) t",
+    )
+    .bind(&name)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(ended, 1, "exactly one listener connection named {name}");
+}
+
 /// Skip the enclosing test (returning early) unless a test database is configured.
 #[macro_export]
 macro_rules! test_pool_or_skip {

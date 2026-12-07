@@ -6,14 +6,16 @@ Anything that must be visible to more than one request — fan-out, presence, co
 with correctness meaning — goes in Postgres, not in a `DashMap`, a `broadcast::channel` or a
 `Mutex<HashMap>` on the app.
 
-This server cannot run as more than one instance today, and four pieces of state are why:
+This server cannot run as more than one instance today, and three pieces of state are why:
 
 | State | Where | What a second instance does |
 |---|---|---|
-| `SyncNotifier` | `src/sync_notifier.rs` | a client on A never sees an event caused by B — stale, no error |
 | `TerminalManager` | `src/terminal_manager.rs` | a shared session only works if every participant lands on the same instance |
 | Short-window rate limiters | `src/rate_limit.rs` | N instances means N times auth, sync and search; the hour/day limits are already counted in Postgres via `.durable()` |
 | Presence/usage | `src/routes/presence.rs` | each instance sees only its own users |
+
+Sync events already go through Postgres (`pg_notify` on `voltius_events`, see `src/sync_notifier.rs`):
+a command another instance must act on is a new `SyncEvent` variant, not a local channel.
 
 Every one added between now and that migration is another item on it. Four is a weekend;
 twelve is a rewrite. The rule costs nothing to follow and is what "designed so it *can* be

@@ -261,10 +261,12 @@ async fn main() {
     let metrics_handle = observability::init();
     observability::spawn_storage_refresher(pool.clone());
 
-    let notifier = SyncNotifier::new();
+    let notifier = SyncNotifier::start(pool.clone(), &database_url).await;
     let terminal_manager = TerminalManager::new();
+    terminal_manager::spawn_access_rechecks(&notifier, terminal_manager.clone());
+    let ready_notifier = notifier.clone();
     {
-        let (pool, notifier, terminal_manager) = (pool.clone(), notifier.clone(), terminal_manager.clone());
+        let (pool, notifier) = (pool.clone(), notifier.clone());
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(60));
             loop {
@@ -272,6 +274,7 @@ async fn main() {
                 jobs::exclusive(&pool, jobs::Job::Teams, || async {
                     team_plan::reconcile_all_teams(&pool, &notifier).await;
                     vault_key_exposure::queue_exposed_key_rotations(&pool, &notifier, None).await;
+                    notifier.notify_access_changed(None);
                 })
                 .await;
                 jobs::exclusive(&pool, jobs::Job::Instances, || async {
@@ -282,7 +285,6 @@ async fn main() {
                     }
                 })
                 .await;
-                terminal_manager.recheck_sessions(None).await;
             }
         });
     }
@@ -991,6 +993,7 @@ async fn main() {
         .route("/v1/meta", get(routes::meta::get_meta))
         .fallback(not_found)
         .layer(Extension(instance.clone()))
+        .layer(Extension(ready_notifier))
         .layer(Extension(features))
         .layer({
             let allow_origin = match std::env::var("CORS_ORIGINS") {

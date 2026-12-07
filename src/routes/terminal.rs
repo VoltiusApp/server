@@ -1734,7 +1734,7 @@ async fn handle_socket(
     let mut send_task = {
         let pool = pool.clone();
         let manager = manager.clone();
-        let signed_out = notifier.signed_out(user_id, login_session);
+        let signed_out = notifier.signed_out(pool.clone(), user_id, login_session);
         tokio::spawn(async move {
             tokio::pin!(stopping);
             tokio::pin!(signed_out);
