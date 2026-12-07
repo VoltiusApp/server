@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::time::Duration;
 
 use sqlx::pool::PoolConnection;
 use sqlx::{PgPool, Postgres};
@@ -11,6 +12,7 @@ pub enum Job {
     Instances,
     Presence,
     RateLimits,
+    Sessions,
 }
 
 impl Job {
@@ -21,6 +23,7 @@ impl Job {
             Job::Instances => 0x0076_6F6C_7469_0003,
             Job::Presence => 0x0076_6F6C_7469_0004,
             Job::RateLimits => 0x0076_6F6C_7469_0005,
+            Job::Sessions => 0x0076_6F6C_7469_0006,
         }
     }
 }
@@ -78,6 +81,20 @@ where
         drop(conn.detach());
     }
     true
+}
+
+pub fn spawn_every<F, Fut>(pool: PgPool, job: Job, period: Duration, run: F)
+where
+    F: Fn(PgPool) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(period);
+        loop {
+            interval.tick().await;
+            exclusive(&pool, job, || run(pool.clone())).await;
+        }
+    });
 }
 
 #[cfg(test)]
@@ -166,6 +183,7 @@ mod tests {
             Job::Instances.key(),
             Job::Presence.key(),
             Job::RateLimits.key(),
+            Job::Sessions.key(),
             crate::single_instance::LOCK_KEY,
         ];
         for (i, a) in keys.iter().enumerate() {

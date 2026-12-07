@@ -145,6 +145,11 @@ pub async fn register(pool: &PgPool, internal_url: String) -> Arc<Instance> {
     instance
 }
 
+/// SQL that is true while the instance named by `instance_column` holds a fresh lease.
+pub fn holds_fresh_lease(instance_column: &str) -> String {
+    format!("EXISTS (SELECT 1 FROM server_instances i WHERE i.id = {instance_column} AND i.lease_until >= now())")
+}
+
 pub async fn sweep_expired(pool: &PgPool) -> Result<u64, sqlx::Error> {
     let done = sqlx::query("DELETE FROM server_instances WHERE lease_until < now() - interval '1 hour'")
         .execute(pool)

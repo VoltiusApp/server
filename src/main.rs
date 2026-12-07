@@ -28,6 +28,7 @@ mod trials;
 mod vault_key_exposure;
 mod sync_notifier;
 mod terminal_manager;
+mod terminal_sessions_sweep;
 mod passkeys;
 mod presence;
 mod two_factor;
@@ -288,19 +289,28 @@ async fn main() {
         });
     }
     {
-        let (pool, notifier, own_instance) = (pool.clone(), notifier.clone(), instance.id());
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(presence::SWEEP_EVERY);
-            loop {
-                interval.tick().await;
-                jobs::exclusive(&pool, jobs::Job::Presence, || async {
-                    match presence::sweep(&pool, &notifier, own_instance).await {
-                        Ok(0) => {}
-                        Ok(n) => tracing::info!(users = n, "Presence sweep turned users offline"),
-                        Err(e) => tracing::error!(error = %e, "Presence sweep failed"),
-                    }
-                })
-                .await;
+        let (notifier, own_instance) = (notifier.clone(), instance.id());
+        jobs::spawn_every(pool.clone(), jobs::Job::Presence, presence::SWEEP_EVERY, move |pool| {
+            let notifier = notifier.clone();
+            async move {
+                match presence::sweep(&pool, &notifier, own_instance).await {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(users = n, "Presence sweep turned users offline"),
+                    Err(e) => tracing::error!(error = %e, "Presence sweep failed"),
+                }
+            }
+        });
+    }
+    {
+        let notifier = notifier.clone();
+        jobs::spawn_every(pool.clone(), jobs::Job::Sessions, terminal_sessions_sweep::SWEEP_EVERY, move |pool| {
+            let notifier = notifier.clone();
+            async move {
+                match terminal_sessions_sweep::sweep(&pool, &notifier).await {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(sessions = n, "Session sweep ended sessions whose server is gone"),
+                    Err(e) => tracing::error!(error = %e, "Session sweep failed"),
+                }
             }
         });
     }

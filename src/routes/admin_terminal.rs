@@ -74,7 +74,7 @@ pub async fn list_terminal_sessions(
         error!(error = %e, "Failed to list terminal sessions");
         StatusCode::INTERNAL_SERVER_ERROR
     };
-    let rows = sqlx::query_as::<_, SessionRow>(
+    let rows = sqlx::query_as::<_, SessionRow>(&format!(
         "SELECT s.id, s.host_user_id, u.email AS host_email, s.connection_name, s.visibility, s.created_at,
                 COALESCE((
                     SELECT json_agg(json_build_object('id', t.id, 'name', t.name) ORDER BY t.name)
@@ -82,14 +82,15 @@ pub async fn list_terminal_sessions(
                     WHERE t.id = s.team_id
                        OR t.id IN (SELECT v.team_id FROM terminal_session_vaults v WHERE v.session_id = s.id)
                 ), '[]'::json) AS teams,
-                EXISTS (SELECT 1 FROM server_instances i WHERE i.id = s.owner_instance AND i.lease_until >= now()) AS live,
+                {} AS live,
                 (SELECT COUNT(*) FROM terminal_session_participants p WHERE p.session_id = s.id) AS participants
          FROM terminal_sessions s
          JOIN users u ON u.id = s.host_user_id
          WHERE s.ended_at IS NULL
          ORDER BY s.created_at DESC
          LIMIT $1",
-    )
+        crate::instances::holds_fresh_lease("s.owner_instance")
+    ))
     .bind(LIST_LIMIT)
     .fetch_all(&pool)
     .await

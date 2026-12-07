@@ -141,6 +141,33 @@ SELECT count(*) FILTER (WHERE online) AS online, count(*) AS known FROM user_pre
 SELECT instance_id, count(*) FROM presence_streams WHERE closed_at IS NULL GROUP BY 1;
 ```
 
+## Shared terminal sessions
+
+The instance that creates a shared session owns it (`terminal_sessions.owner_instance`) and holds its
+sockets in memory; who is attached is in `terminal_session_participants`, and whom the host removed in
+`terminal_session_removed`. Other instances reach the owner through `SessionCommand` events on the bus.
+
+A sweeper runs every 5 s on one instance at a time. A live session whose owner's lease expired, or
+whose owner row is gone or was never set, gets `host_gone_at` (the lease expiry, or now) and is ended
+45 s later the way its host's "end session" does. A crashed or killed server's sessions therefore end
+about 60 s after it died; a draining one keeps a fresh lease and is never swept.
+
+- `Session sweep ended sessions whose server is gone` (info, with `sessions`): normal after a crash,
+  a kill or a restart.
+- `Session sweep failed` (error): usually Postgres unreachable; the next sweep retries.
+- `Terminal sessions not checked against the database after missed events` (warn): after a listener
+  reconnect the owner could not look up which of its sessions ended meanwhile; the next reconnect or
+  the sweeper catches up.
+
+Read-only check:
+
+```sql
+SELECT s.id, s.owner_instance, i.lease_until > now() AS owner_live, s.host_gone_at,
+       (SELECT count(*) FROM terminal_session_participants p WHERE p.session_id = s.id) AS attached
+FROM terminal_sessions s LEFT JOIN server_instances i ON i.id = s.owner_instance
+WHERE s.ended_at IS NULL;
+```
+
 ## Rate-limit shadow phase
 
 The short-window limiters (auth, refresh, passkey ceremony, enrollment resolve and policy, search,
@@ -182,8 +209,9 @@ docker exec voltius-db sh -c "PGOPTIONS='-c default_transaction_read_only=on' ps
   -c 'SELECT id, internal_url, started_at, lease_until > now() AS live, draining FROM server_instances'"
 ```
 
-Periodic jobs (the daily retention run, the 60 s team reconcile, the instance sweep) each take a
-Postgres advisory lock (`src/jobs.rs`), so two instances never run the same job at the same time.
+Periodic jobs (the daily retention run, the 60 s team reconcile, the instance, presence and session
+sweeps) each take a Postgres advisory lock (`src/jobs.rs`), so two instances never run the same job
+at the same time.
 Each instance still keeps its own schedule, so with N instances a job runs about N times per
 period; every job is idempotent.
 
