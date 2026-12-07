@@ -256,6 +256,7 @@ mod tests {
         let user = seed_user(pool).await;
         let mate = seed_user(pool).await;
         let team = seed_team(pool, mate).await;
+        add_member(pool, team, mate).await;
         add_member(pool, team, user).await;
         let notifier = SyncNotifier::new();
         let rx = notifier.subscribe();
