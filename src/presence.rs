@@ -99,10 +99,6 @@ async fn alive_in(executor: impl sqlx::PgExecutor<'_>, user_id: Uuid) -> Result<
     .await
 }
 
-pub async fn has_alive_stream(pool: &PgPool, user_id: Uuid) -> Result<bool, sqlx::Error> {
-    alive_in(pool, user_id).await
-}
-
 pub async fn sweep(pool: &PgPool, notifier: &SyncNotifier) -> Result<u64, sqlx::Error> {
     sweep_users(pool, notifier, None).await
 }
