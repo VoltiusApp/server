@@ -99,7 +99,9 @@ docker exec voltius-db sh -c "PGOPTIONS='-c default_transaction_read_only=on' ps
 ```
 
 Periodic jobs (the daily retention run, the 60 s team reconcile, the instance sweep) each take a
-Postgres advisory lock (`src/jobs.rs`), so with several instances one of them runs each tick.
+Postgres advisory lock (`src/jobs.rs`), so two instances never run the same job at the same time.
+Each instance still keeps its own schedule, so with N instances a job runs about N times per
+period; every job is idempotent.
 
 ## The heartbeat
 

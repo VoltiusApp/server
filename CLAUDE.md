@@ -23,8 +23,8 @@ scaled" means in practice.
 refuses to start, because the alternative is two servers disagreeing in silence. Clear it with
 `ALLOW_MULTIPLE_INSTANCES=true` only once the table above is empty.
 
-Periodic jobs run through `jobs::exclusive` so that only one instance runs each tick; a new job
-gets its own `jobs::Job` key.
+Periodic jobs run through `jobs::exclusive` so that two instances never run one at the same
+time; a new job gets its own `jobs::Job` key and must be idempotent.
 
 State that is genuinely per-process and carries no correctness — a metrics handle, a cached
 compiled regex — is fine.

@@ -210,10 +210,7 @@ async fn main() {
 
     let pool = db::create_pool().await;
 
-    let internal_port: u16 = std::env::var("INTERNAL_PORT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(8081);
+    let internal_port: u16 = env_or("INTERNAL_PORT", 8081);
     let instance = instances::register(
         &pool,
         instances::internal_url(std::env::var("INTERNAL_URL").ok().as_deref(), internal_port, &database_url),
@@ -1032,8 +1029,8 @@ async fn main() {
     let internal_addr = format!("0.0.0.0:{internal_port}");
     let Some(internal_listener) = bind(&internal_addr).await else { return };
 
-    let grace = Duration::from_secs(env_secs("SHUTDOWN_GRACE_SECS", 8));
-    let ready_drain_delay = Duration::from_secs(env_secs("READY_DRAIN_DELAY_SECS", 3));
+    let grace = Duration::from_secs(env_or("SHUTDOWN_GRACE_SECS", 8));
+    let ready_drain_delay = Duration::from_secs(env_or("READY_DRAIN_DELAY_SECS", 3));
     tokio::spawn({
         let (drain, instance, pool) = (drain.clone(), instance.clone(), pool_for_shutdown.clone());
         async move {
@@ -1067,7 +1064,7 @@ async fn bind(addr: &str) -> Option<tokio::net::TcpListener> {
     }
 }
 
-fn env_secs(name: &str, default: u64) -> u64 {
+fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
     std::env::var(name)
         .ok()
         .and_then(|v| v.parse().ok())

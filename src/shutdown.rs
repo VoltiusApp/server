@@ -36,8 +36,11 @@ impl Drain {
     ) {
         signal.await;
         info!(delay_secs = delay.as_secs(), "Stop signal received, reporting not ready");
-        announce.await;
-        tokio::time::sleep(delay).await;
+        let until = tokio::time::Instant::now() + delay;
+        if tokio::time::timeout(delay, announce).await.is_err() {
+            warn!("Draining was not recorded in time; stopping anyway");
+        }
+        tokio::time::sleep_until(until).await;
         info!("Draining connections");
         self.begin();
     }

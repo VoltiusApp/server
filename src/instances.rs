@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 pub const LEASE: Duration = Duration::from_secs(15);
 pub const RENEW_EVERY: Duration = Duration::from_secs(5);
+const DEREGISTER_WITHIN: Duration = Duration::from_secs(5);
 
 pub struct Instance {
     id: Uuid,
@@ -113,13 +114,15 @@ impl Instance {
 
     pub async fn deregister(&self, pool: &PgPool) {
         self.stopped.store(true, Ordering::SeqCst);
-        if let Err(e) = sqlx::query("DELETE FROM server_instances WHERE id = $1")
+        let delete = sqlx::query("DELETE FROM server_instances WHERE id = $1")
             .bind(self.id)
-            .execute(pool)
-            .await
-        {
-            warn!(instance = %self.id, error = %e, "Could not remove the instance row; its lease will expire");
-        }
+            .execute(pool);
+        let error = match tokio::time::timeout(DEREGISTER_WITHIN, delete).await {
+            Ok(Ok(_)) => return,
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => "timed out".to_string(),
+        };
+        warn!(instance = %self.id, %error, "Could not remove the instance row; its lease will expire");
     }
 }
 
