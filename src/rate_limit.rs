@@ -197,7 +197,7 @@ async fn decide_shared(shared: &Shared, key: &str, memory_count: usize, max_requ
         ShortSource::Memory => true,
         ShortSource::Postgres => admit_shared_within(shared, key, max_requests, window)
             .await
-            .map_or(true, |(admitted, _)| admitted),
+            .is_none_or(|(admitted, _)| admitted),
         ShortSource::Shadow => {
             let (shared, key) = (shared.clone(), key.to_owned());
             tokio::spawn(async move {
