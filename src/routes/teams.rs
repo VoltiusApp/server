@@ -2020,31 +2020,12 @@ mod authz_tests {
         .expect("insert invitee grant");
     }
 
-    /// WebSocket admission for the live session, computed the way the socket
-    /// handler computes it — from the in-memory set, not the table.
-    async fn admits_over_ws(
-        pool: &PgPool,
-        manager: &TerminalManager,
-        session_id: Uuid,
-        host: Uuid,
-        user: Uuid,
-    ) -> bool {
-        let invitees = manager
-            .sessions
-            .lock()
-            .await
-            .get(&session_id)
-            .expect("live session")
-            .invitees
-            .clone();
-        crate::routes::terminal::is_authorized_participant(
-            pool, session_id, user, host, "direct", &[], &[], None, &invitees,
-        )
-        .await
+    /// WebSocket admission for the live session, computed the way the socket handler computes it.
+    async fn admits_over_ws(pool: &PgPool, session_id: Uuid, host: Uuid, user: Uuid) -> bool {
+        crate::routes::terminal::is_authorized_participant(pool, session_id, user, host, "direct", &[], &[], None).await
     }
 
-    /// Seeds a live session plus a real grant through `grant_invitee`, so the
-    /// in-memory admission set is populated exactly as a live session's is.
+    /// Seeds a live session plus a real grant through `grant_invitee`.
     async fn seed_live_session_with_grant(
         pool: &PgPool,
         host: Uuid,
@@ -2647,7 +2628,7 @@ mod authz_tests {
         add_team_member(&pool, team, host).await;
         add_team_member(&pool, team, mate).await;
         let (session_id, manager) = seed_live_session_with_grant(&pool, host, mate).await;
-        assert!(admits_over_ws(&pool, &manager, session_id, host, mate).await);
+        assert!(admits_over_ws(&pool, session_id, host, mate).await);
 
         let res = remove_member(
             State(pool.clone()),
@@ -2660,7 +2641,7 @@ mod authz_tests {
 
         assert!(res.is_ok(), "self-removal should succeed, got {:?}", res.err());
         assert!(
-            !admits_over_ws(&pool, &manager, session_id, host, mate).await,
+            !admits_over_ws(&pool, session_id, host, mate).await,
             "a removed teammate must no longer be admitted to the still-live session"
         );
         assert_eq!(
@@ -2700,7 +2681,7 @@ mod authz_tests {
             "a grant dies when its inviter stops being a teammate, not only its holder"
         );
         assert!(
-            !admits_over_ws(&pool, &manager, session_id, host, guest).await,
+            !admits_over_ws(&pool, session_id, host, guest).await,
             "the guest must lose admission to the session too"
         );
     }

@@ -34,13 +34,9 @@ pub struct SessionState {
     pub vault_ids: Vec<Uuid>,
     /// Role filter — empty means all roles; non-empty means only these roles can join
     pub allowed_roles: Vec<String>,
-    /// Users granted access individually (issue #66). Authoritative for WS
-    /// authorization; lost on restart along with the session itself.
-    pub invitees: std::collections::HashSet<Uuid>,
-    /// Removed by the host: refused admission until the host invites them again.
+    /// Cache of `terminal_session_removed` for the relay path.
     pub removed: std::collections::HashSet<Uuid>,
     pub host_user_id: Uuid,
-    pub host_public_key: String,
     pub visibility: String,
     /// Owner of the vault for vault-visibility sessions; None for invite_link sessions.
     /// Used to resolve the effective tier for participant cap enforcement.
@@ -167,10 +163,8 @@ impl TerminalManager {
             SessionState {
                 vault_ids: vec![],
                 allowed_roles: vec![],
-                invitees: std::collections::HashSet::new(),
                 removed: std::collections::HashSet::new(),
                 host_user_id: host,
-                host_public_key: String::new(),
                 visibility: "direct".to_string(),
                 vault_owner_id: None,
                 participants: HashMap::new(),

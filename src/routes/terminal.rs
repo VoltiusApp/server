@@ -184,7 +184,7 @@ async fn stranger_knock_allowed(
 }
 
 /// Grants one named user access to a session: the durable row, the wrapped key,
-/// the in-memory authorization set, and the push. The single grant path — both
+/// readmission after a removal, and the push. The single grant path — both
 /// `create_session` with visibility "direct" and the invitees endpoint call it.
 ///
 /// A teammate is granted unconditionally, as before. A stranger is granted
@@ -268,8 +268,16 @@ pub(crate) async fn grant_invitee(
 
     store_session_key(pool, session_id, user_id, wrapped_key).await?;
 
+    sqlx::query("DELETE FROM terminal_session_removed WHERE session_id = $1 AND user_id = $2")
+        .bind(session_id)
+        .bind(user_id)
+        .execute(pool)
+        .await
+        .map_err(|e| {
+            error!(error = %e, session_id = %session_id, "Failed to readmit a removed invitee");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
     if let Some(state) = manager.sessions.lock().await.get_mut(&session_id) {
-        state.invitees.insert(user_id);
         state.removed.remove(&user_id);
     }
 
@@ -349,9 +357,9 @@ async fn delete_grant_side_rows(
 /// qualified for after leaving a team — both grants they hold and grants they
 /// issued, since the admission guard tests the inviter/invitee *pair*. Clears
 /// the durable row, the wrapped key (`GET .../key` would otherwise still hand it
-/// out), the suppressed-knock row (else the seat it fakes-occupies never frees
-/// up) and the in-memory set the WebSocket actually reads, then makes every
-/// affected live socket re-run admission so one that lost access is dropped.
+/// out) and the suppressed-knock row (else the seat it fakes-occupies never frees
+/// up), then makes every affected live socket re-run admission so one that lost
+/// access is dropped.
 // Kept as its own bulk-statement shape rather than looping `revoke_one_grant`
 // per pair: the filtered `NOT EXISTS` DELETE below computes the whole revoked
 // set in one round trip, and a departed member can hold or have issued many
@@ -382,10 +390,9 @@ pub(crate) async fn revoke_grants_for_departed_members(
         }
     }
 
-    let mut sessions = manager.sessions.lock().await;
-    for (session_id, revoked_user) in revoked {
-        if let Some(state) = sessions.get_mut(&session_id) {
-            state.invitees.remove(&revoked_user);
+    let sessions = manager.sessions.lock().await;
+    for (session_id, _) in revoked {
+        if let Some(state) = sessions.get(&session_id) {
             state.recheck_access();
         }
     }
@@ -399,9 +406,8 @@ pub(crate) async fn revoke_grants_for_departed_members(
 }
 
 /// The single-pair form of `revoke_grants_for_departed_members`: durable row,
-/// wrapped key, the suppressed-knock row, and the in-memory set the WebSocket
-/// actually reads. All four, always — a DB-only revoke leaves live admission
-/// open, and a stale `suppressed_invites` row occupies a guest seat that
+/// wrapped key and the suppressed-knock row, then a recheck of live sockets.
+/// A stale `suppressed_invites` row occupies a guest seat that
 /// `visible_sessions` reports back to the host as still-invited.
 pub(crate) async fn revoke_one_grant(
     pool: &PgPool,
@@ -417,8 +423,7 @@ pub(crate) async fn revoke_one_grant(
     for table in GRANT_SIDE_TABLES {
         delete_grant_side_row(pool, table, session_id, user_id).await?;
     }
-    if let Some(state) = manager.sessions.lock().await.get_mut(&session_id) {
-        state.invitees.remove(&user_id);
+    if let Some(state) = manager.sessions.lock().await.get(&session_id) {
         state.recheck_access();
     }
     Ok(())
@@ -537,6 +542,7 @@ pub async fn create_session(
     Extension(manager): Extension<TerminalManager>,
     Extension(notifier): Extension<crate::sync_notifier::SyncNotifier>,
     Extension(knocks): Extension<crate::rate_limit::KnockRateLimiter>,
+    Extension(instance): Extension<std::sync::Arc<crate::instances::Instance>>,
     Json(body): Json<CreateSessionRequest>,
 ) -> Result<(StatusCode, Json<CreateSessionResponse>), StatusCode> {
     let visibility = body.visibility.as_deref().unwrap_or("vault").to_string();
@@ -621,6 +627,15 @@ pub async fn create_session(
         None
     };
 
+    let host_public_key = sqlx::query_scalar::<_, String>("SELECT public_key FROM users WHERE id = $1")
+        .bind(auth.0)
+        .fetch_one(&pool)
+        .await
+        .map_err(|e| {
+            error!(error = %e, "Failed to get host public key");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+
     // Insert session record and its legacy join grant together: if the grant
     // insert fails, the session row must not survive carrying a token that
     // can never resolve.
@@ -631,8 +646,9 @@ pub async fn create_session(
 
     let session_id = sqlx::query_scalar::<_, Uuid>(
         r#"INSERT INTO terminal_sessions
-           (host_user_id, connection_name, visibility, session_key_bytes, allowed_roles, invite_token, connection_object_id)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)
+           (host_user_id, connection_name, visibility, session_key_bytes, allowed_roles, invite_token, connection_object_id,
+            owner_instance, host_public_key)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
            RETURNING id"#,
     )
     .bind(auth.0)
@@ -642,6 +658,8 @@ pub async fn create_session(
     .bind(&body.allowed_roles)
     .bind(&invite_token)
     .bind(&body.connection_object_id)
+    .bind(instance.id())
+    .bind(&host_public_key)
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| {
@@ -708,16 +726,6 @@ pub async fn create_session(
         }
     }
 
-    // Get host public key
-    let host_public_key = sqlx::query_scalar::<_, String>("SELECT public_key FROM users WHERE id = $1")
-        .bind(auth.0)
-        .fetch_one(&pool)
-        .await
-        .map_err(|e| {
-            error!(error = %e, "Failed to get host public key");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-
     // Create in-memory session state
     let (tx, _) = tokio::sync::broadcast::channel(BROADCAST_CAPACITY);
     {
@@ -727,10 +735,8 @@ pub async fn create_session(
             crate::terminal_manager::SessionState {
                 vault_ids: body.vault_ids.clone(),
                 allowed_roles: body.allowed_roles.clone(),
-                invitees: std::collections::HashSet::new(),
                 removed: std::collections::HashSet::new(),
                 host_user_id: auth.0,
-                host_public_key,
                 visibility: visibility.clone(),
                 vault_owner_id,
                 participants: std::collections::HashMap::new(),
@@ -744,9 +750,9 @@ pub async fn create_session(
         );
     }
 
-    // Named invitees: after the in-memory session state exists (grant_invitee
-    // fills its invitees set) and last, so a recipient acting on the push
-    // before their wrapped key row lands gets a 404 from get_my_session_key.
+    // Named invitees: after the in-memory session state exists and last, so a
+    // recipient acting on the push never finds the session missing or gets a
+    // 404 from get_my_session_key before their wrapped key row lands.
     for entry in &body.invitees {
         if let Err(e) = grant_invitee(
             &pool,
@@ -808,6 +814,7 @@ struct VisibleSessionRow {
     invited_by_handle: Option<String>,
     invitee_ids: Vec<Uuid>,
     vault_candidate_ids: Vec<Uuid>,
+    host_public_key: Option<String>,
 }
 
 async fn listed_sessions(
@@ -864,7 +871,8 @@ async fn listed_sessions(
                 ARRAY[]::uuid[]
               )
             ELSE ARRAY[]::uuid[] END AS invitee_ids,
-            COALESCE(vc.ids, ARRAY[]::uuid[]) AS vault_candidate_ids
+            COALESCE(vc.ids, ARRAY[]::uuid[]) AS vault_candidate_ids,
+            COALESCE(ts.host_public_key, (SELECT hu.public_key FROM users hu WHERE hu.id = ts.host_user_id)) AS host_public_key
         FROM terminal_sessions ts
         LEFT JOIN LATERAL (
             SELECT array_agg(tsv.team_id) AS ids
@@ -885,6 +893,7 @@ async fn listed_sessions(
               )
         ) vc ON TRUE
         WHERE ts.ended_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM terminal_session_removed r WHERE r.session_id = ts.id AND r.user_id = $1)
           AND (
             (ts.host_user_id = $1 AND ts.visibility IN ('vault', 'direct'))
             OR EXISTS (SELECT 1 FROM terminal_session_invitees tsi
@@ -1014,39 +1023,47 @@ async fn object_hidden_from(
 pub async fn list_active_sessions(
     State(pool): State<PgPool>,
     Extension(auth): Extension<AuthUser>,
-    Extension(manager): Extension<TerminalManager>,
 ) -> Result<Json<Vec<ActiveSession>>, StatusCode> {
     let rows = visible_sessions(&pool, auth.0).await?;
+    let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+    let attached: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+        "SELECT p.session_id, p.user_id, u.handle FROM terminal_session_participants p \
+           JOIN users u ON u.id = p.user_id \
+          WHERE p.session_id = ANY($1) ORDER BY p.joined_at",
+    )
+    .bind(&ids)
+    .fetch_all(&pool)
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Failed to list session participants");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    let mut by_session: std::collections::HashMap<Uuid, Vec<Participant>> = Default::default();
+    for (session_id, user_id, handle) in attached {
+        by_session.entry(session_id).or_default().push(Participant::new(user_id, handle));
+    }
 
-    let sessions_lock = manager.sessions.lock().await;
     let result = rows
         .into_iter()
-        .filter(|row| sessions_lock.get(&row.id).is_some_and(|s| !s.removed.contains(&auth.0)))
         .map(|row| {
-            let (mut participant_count, mut participants, host_public_key) = sessions_lock
-                .get(&row.id)
-                .map(|s| {
-                    let ps: Vec<Participant> = s.participants.values().cloned().collect();
-                    (ps.len() as i64, ps, s.host_public_key.clone())
-                })
-                .unwrap_or_default();
             // A redacted `connection_name` marks an unaccepted stranger, and the
             // rest of this row is just as identifying: participant display names
             // and a headcount say who is already in the room. D7 promises such a
             // recipient learns a handle and nothing else. `host_public_key` stays
             // — it is inert and plausibly needed before joining.
-            if row.connection_name.is_none() {
-                participants = Vec::new();
-                participant_count = 0;
-            }
+            let participants = if row.connection_name.is_none() {
+                Vec::new()
+            } else {
+                by_session.remove(&row.id).unwrap_or_default()
+            };
             ActiveSession {
                 id: row.id,
                 connection_name: row.connection_name,
                 host_user_id: row.host_user_id,
-                host_public_key,
+                host_public_key: row.host_public_key.unwrap_or_default(),
                 visibility: row.visibility,
                 created_at: row.created_at,
-                participant_count,
+                participant_count: participants.len() as i64,
                 participants,
                 vault_ids: row.vault_ids,
                 invited_by: row.invited_by,
@@ -1230,13 +1247,16 @@ async fn fan_out_session_ended(
     // rows `session_end_recipients` reads invitees from, so deleting first
     // would fan the "session ended" push out to nobody.
     //
-    // Every one of these holds per-invitee grant state whose `ON DELETE CASCADE`
+    // Every one of these holds per-user session state whose `ON DELETE CASCADE`
     // a soft end (`ended_at = now()`) never fires, so each must be cleared
     // explicitly. The side tables come from `GRANT_SIDE_TABLES` rather than a
     // second hardcoded list — that is the whole point of the constant, and a
     // stale `suppressed_invites` row is exactly the social-graph record D9
     // refused to create.
-    for table in ["terminal_session_invitees", "terminal_session_link_guests"].iter().chain(GRANT_SIDE_TABLES) {
+    for table in ["terminal_session_invitees", "terminal_session_link_guests", "terminal_session_participants"]
+        .iter()
+        .chain(GRANT_SIDE_TABLES)
+    {
         if let Err(e) = sqlx::query(&format!("DELETE FROM {table} WHERE session_id = $1"))
             .bind(session_id)
             .execute(pool)
@@ -1416,6 +1436,7 @@ pub async fn ws_handler(
     Extension(manager): Extension<TerminalManager>,
     Extension(notifier): Extension<crate::sync_notifier::SyncNotifier>,
     Extension(drain): Extension<crate::shutdown::Drain>,
+    Extension(instance): Extension<std::sync::Arc<crate::instances::Instance>>,
 ) -> impl IntoResponse {
     let (user_id, login_session) = match crate::auth::authenticate(&pool, &query.token).await {
         Ok(claims) => (claims.sub, claims.sid),
@@ -1438,6 +1459,7 @@ pub async fn ws_handler(
             pool,
             manager,
             notifier,
+            instance.id(),
             drain.stopping(),
         ))
     })
@@ -1464,7 +1486,6 @@ pub(crate) async fn is_authorized_participant(
     vault_ids: &[Uuid],
     allowed_roles: &[String],
     presented_token: Option<&str>,
-    invitees: &std::collections::HashSet<Uuid>,
 ) -> bool {
     if !account_in_good_standing(pool, user_id).await {
         return false;
@@ -1474,7 +1495,7 @@ pub(crate) async fn is_authorized_participant(
             || (may_host_in_vaults(pool, vault_ids, user_id).await.unwrap_or(false)
                 && sees_session_host(pool, session_id, user_id).await);
     }
-    if invitees.contains(&user_id) {
+    if holds_row(pool, "terminal_session_invitees", session_id, user_id).await.unwrap_or(false) {
         return true;
     }
     if visibility == "invite_link" {
@@ -1528,6 +1549,14 @@ pub(crate) async fn is_authorized_participant(
     sees_session_host(pool, session_id, user_id).await
 }
 
+async fn holds_row(pool: &PgPool, table: &str, session_id: Uuid, user_id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(&format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE session_id = $1 AND user_id = $2)"))
+        .bind(session_id)
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+}
+
 async fn sees_session_host(pool: &PgPool, session_id: Uuid, user_id: Uuid) -> bool {
     let Ok(object_id) = sqlx::query_scalar::<_, Option<String>>(
         "SELECT connection_object_id FROM terminal_sessions WHERE id = $1",
@@ -1573,7 +1602,7 @@ async fn check_admission(
     user_id: Uuid,
     invite_token: Option<&str>,
 ) -> Option<Admission> {
-    let (vault_ids, visibility, allowed_roles, host_user_id, vault_owner_id, invitees, removed) = {
+    let (vault_ids, visibility, allowed_roles, host_user_id, vault_owner_id, cached_removal) = {
         let sessions = manager.sessions.lock().await;
         let s = sessions.get(&session_id)?;
         (
@@ -1582,11 +1611,12 @@ async fn check_admission(
             s.allowed_roles.clone(),
             s.host_user_id,
             s.vault_owner_id,
-            s.invitees.clone(),
             s.removed.contains(&user_id),
         )
     };
-    let authorized = !removed && is_authorized_participant(
+    let stored_removal = holds_row(pool, "terminal_session_removed", session_id, user_id).await;
+    let removed = cached_removal || matches!(stored_removal, Ok(true));
+    let authorized = !removed && stored_removal.is_ok() && is_authorized_participant(
         pool,
         session_id,
         user_id,
@@ -1595,7 +1625,6 @@ async fn check_admission(
         &vault_ids,
         &allowed_roles,
         invite_token,
-        &invitees,
     )
     .await;
     Some(Admission { authorized, removed, host_user_id, vault_owner_id })
@@ -1622,6 +1651,7 @@ async fn handle_socket(
     pool: PgPool,
     manager: TerminalManager,
     notifier: crate::sync_notifier::SyncNotifier,
+    instance_id: Uuid,
     stopping: tokio_util::sync::WaitForCancellationFutureOwned,
 ) {
     // Subscribed before admission so a revoke racing this join still triggers a recheck.
@@ -1688,6 +1718,7 @@ async fn handle_socket(
 
     // Subscribe before anything else so live messages buffer while we replay history.
     let mut rx = tx.subscribe();
+    record_participant(&pool, session_id, user_id, instance_id).await;
 
     // Grab history snapshot under the lock, then release before any async sends.
     let history_snapshot: Vec<String> = {
@@ -1901,6 +1932,21 @@ async fn handle_socket(
     info!(session_id = %session_id, user_id = %user_id, "WS participant left");
 }
 
+async fn record_participant(pool: &PgPool, session_id: Uuid, user_id: Uuid, instance_id: Uuid) {
+    if let Err(e) = sqlx::query(
+        "INSERT INTO terminal_session_participants (session_id, user_id, instance_id) VALUES ($1, $2, $3) \
+         ON CONFLICT (session_id, user_id) DO UPDATE SET instance_id = EXCLUDED.instance_id, joined_at = now()",
+    )
+    .bind(session_id)
+    .bind(user_id)
+    .bind(instance_id)
+    .execute(pool)
+    .await
+    {
+        warn!(error = %e, session_id = %session_id, "Failed to record a session participant");
+    }
+}
+
 /// Asks the host's client to wrap the session key for a guest the link admitted.
 async fn request_key_for_link_guest(
     pool: &PgPool,
@@ -1935,16 +1981,22 @@ pub(crate) async fn remove_participant(
     caller: Uuid,
     target: Uuid,
 ) -> Result<(), sqlx::Error> {
-    {
-        let mut sessions = manager.sessions.lock().await;
-        let Some(state) = sessions.get_mut(&session_id) else { return Ok(()) };
-        if state.host_user_id != caller || target == caller {
-            return Ok(());
-        }
+    let hosted = manager.sessions.lock().await.get(&session_id).is_some_and(|s| s.host_user_id == caller);
+    if !hosted || target == caller {
+        return Ok(());
+    }
+    // Written before the recheck below so that admission, which reads the table, sees it.
+    let stored = sqlx::query("INSERT INTO terminal_session_removed (session_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+        .bind(session_id)
+        .bind(target)
+        .execute(pool)
+        .await;
+    if let Some(state) = manager.sessions.lock().await.get_mut(&session_id) {
         state.removed.insert(target);
         state.release_control_of(target);
         state.recheck_access();
     }
+    stored?;
     revoke_one_grant(pool, manager, session_id, target).await
 }
 
@@ -1982,6 +2034,14 @@ async fn cleanup_participant(
 
         info!(session_id = %session_id, "Session ended: host disconnected");
     } else {
+        if let Err(e) = sqlx::query("DELETE FROM terminal_session_participants WHERE session_id = $1 AND user_id = $2")
+            .bind(session_id)
+            .bind(user_id)
+            .execute(pool)
+            .await
+        {
+            warn!(error = %e, session_id = %session_id, "Failed to remove a session participant");
+        }
         let left_msg = serde_json::json!({
             "type": "participant_left",
             "user_id": user_id,
@@ -2063,6 +2123,7 @@ mod authz_tests {
             Extension(TerminalManager::new()),
             Extension(notifier),
             Extension(knocks()),
+            Extension(crate::instances::Instance::renewed(None)),
             Json(req),
         )
         .await
@@ -2126,6 +2187,7 @@ mod authz_tests {
             Extension(TerminalManager::new()),
             Extension(SyncNotifier::new()),
             Extension(knocks()),
+            Extension(crate::instances::Instance::renewed(None)),
             Json(vault_session_request(vec![team])),
         )
         .await;
@@ -2151,6 +2213,7 @@ mod authz_tests {
             Extension(TerminalManager::new()),
             Extension(SyncNotifier::new()),
             Extension(knocks()),
+            Extension(crate::instances::Instance::renewed(None)),
             Json(vault_session_request(vec![own_team, foreign_team])),
         )
         .await;
@@ -2173,6 +2236,7 @@ mod authz_tests {
             Extension(TerminalManager::new()),
             Extension(SyncNotifier::new()),
             Extension(knocks()),
+            Extension(crate::instances::Instance::renewed(None)),
             Json(vault_session_request(vec![team])),
         )
         .await;
@@ -2202,6 +2266,7 @@ mod authz_tests {
             Extension(manager.clone()),
             Extension(SyncNotifier::new()),
             Extension(knocks()),
+            Extension(crate::instances::Instance::renewed(None)),
             Json(direct_session_request(vec![entry])),
         )
         .await;
@@ -2209,12 +2274,7 @@ mod authz_tests {
         let (status, Json(body)) = res.expect("direct session with an invitee must be created");
         assert_eq!(status, axum::http::StatusCode::CREATED);
 
-        let sessions = manager.sessions.lock().await;
-        let state = sessions
-            .get(&body.session_id)
-            .expect("session must be in memory");
-        assert!(state.invitees.contains(&mate));
-        drop(sessions);
+        assert!(manager.sessions.lock().await.contains_key(&body.session_id), "session must be in memory");
 
         let grants: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM terminal_session_invitees WHERE session_id = $1 AND user_id = $2",
@@ -2247,6 +2307,7 @@ mod authz_tests {
             Extension(TerminalManager::new()),
             Extension(SyncNotifier::new()),
             Extension(knocks()),
+            Extension(crate::instances::Instance::renewed(None)),
             Json(direct_session_request(Vec::new())),
         )
         .await;
@@ -2280,6 +2341,7 @@ mod authz_tests {
             Extension(manager.clone()),
             Extension(SyncNotifier::new()),
             Extension(exhausted),
+            Extension(crate::instances::Instance::renewed(None)),
             Json(direct_session_request(entries)),
         )
         .await;
@@ -2356,6 +2418,7 @@ mod authz_tests {
             Extension(TerminalManager::new()),
             Extension(SyncNotifier::new()),
             Extension(knocks()),
+            Extension(crate::instances::Instance::renewed(None)),
             Json(session_request(Vec::new(), "invite_link", Vec::new())),
         )
         .await
@@ -2377,6 +2440,35 @@ mod authz_tests {
             crate::session_grants::resolve_join_grant(&pool, body.session_id, &token).await,
             "the token an old client already holds must keep resolving"
         );
+    }
+
+    #[tokio::test]
+    async fn the_creating_instance_owns_the_session_and_stores_the_host_key() {
+        let pool = test_pool_or_skip!();
+        let host = seed_user(&pool).await;
+        let instance = crate::instances::Instance::renewed(None);
+
+        let (_, Json(body)) = create_session(
+            State(pool.clone()),
+            Extension(AuthUser(host)),
+            Extension(claims_for(host)),
+            Extension(TerminalManager::new()),
+            Extension(SyncNotifier::new()),
+            Extension(knocks()),
+            Extension(instance.clone()),
+            Json(session_request(Vec::new(), "invite_link", Vec::new())),
+        )
+        .await
+        .expect("invite_link session creates");
+
+        let (owner, key): (Option<Uuid>, Option<String>) =
+            sqlx::query_as("SELECT owner_instance, host_public_key FROM terminal_sessions WHERE id = $1")
+                .bind(body.session_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(owner, Some(instance.id()));
+        assert_eq!(key.as_deref(), Some("test-pubkey"));
     }
 }
 
@@ -2483,9 +2575,6 @@ mod tests {
         .await
         .unwrap();
         assert_eq!((grants, keys), (1, 1));
-
-        let sessions = manager.sessions.lock().await;
-        assert!(sessions.get(&session_id).unwrap().invitees.contains(&mate));
     }
 
     #[tokio::test]
@@ -2600,10 +2689,9 @@ mod tests {
             .await
             .unwrap();
 
-        let invitees = manager.sessions.lock().await.get(&session_id).unwrap().invitees.clone();
-        assert!(is_authorized_participant(&pool, session_id, mate, host, "direct", &[], &[], None, &invitees).await);
+        assert!(is_authorized_participant(&pool, session_id, mate, host, "direct", &[], &[], None).await);
         let stranger = seed_user(&pool).await;
-        assert!(!is_authorized_participant(&pool, session_id, stranger, host, "direct", &[], &[], None, &invitees).await);
+        assert!(!is_authorized_participant(&pool, session_id, stranger, host, "direct", &[], &[], None).await);
     }
 
     #[tokio::test]
@@ -3119,9 +3207,8 @@ mod tests {
             .await
             .unwrap();
 
-        let invitees = manager.sessions.lock().await.get(&session_id).unwrap().invitees.clone();
         assert!(
-            !is_authorized_participant(&pool, session_id, stranger, host, "direct", &[], &[], None, &invitees).await,
+            !is_authorized_participant(&pool, session_id, stranger, host, "direct", &[], &[], None).await,
             "the suppressed row must not admit the WebSocket"
         );
     }
@@ -3218,10 +3305,7 @@ mod tests {
 
         decline_invite_inner(&pool, &manager, session_id, stranger, false).await.unwrap();
 
-        let invitees = manager.sessions.lock().await.get(&session_id).map(|s| s.invitees.clone()).unwrap_or_default();
-        // Asserted through the admission function, not a row count: a DB-only
-        // revoke left live WebSocket access open — the Critical from #66.
-        assert!(!is_authorized_participant(&pool, session_id, stranger, host, "direct", &[], &[], None, &invitees).await);
+        assert!(!is_authorized_participant(&pool, session_id, stranger, host, "direct", &[], &[], None).await);
 
         let keys: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM terminal_session_keys WHERE session_id = $1 AND user_id = $2")
@@ -3448,7 +3532,7 @@ mod tests {
     async fn admits_to_vault_session(pool: &PgPool, session_id: Uuid, user: Uuid, host: Uuid) -> bool {
         let vault_ids: Vec<Uuid> = sqlx::query_scalar("SELECT team_id FROM terminal_session_vaults WHERE session_id = $1")
             .bind(session_id).fetch_all(pool).await.unwrap();
-        is_authorized_participant(pool, session_id, user, host, "vault", &vault_ids, &[], None, &Default::default()).await
+        is_authorized_participant(pool, session_id, user, host, "vault", &vault_ids, &[], None).await
     }
 
     #[tokio::test]
@@ -3500,6 +3584,7 @@ mod tests {
             Extension(TerminalManager::new()),
             Extension(SyncNotifier::new()),
             Extension(knocks()),
+            Extension(crate::instances::Instance::renewed(None)),
             Json(req),
         )
         .await
@@ -3548,20 +3633,10 @@ mod tests {
         sqlx::query("INSERT INTO terminal_session_invitees (session_id, user_id, invited_by) VALUES ($1, $2, $3)")
             .bind(session_id).bind(stranger).bind(host).execute(&pool).await.unwrap();
 
-        let manager = TerminalManager::new();
-        manager.insert_test_session(session_id, host).await;
-        manager.sessions.lock().await.get_mut(&session_id).unwrap().participants.insert(
-            host,
-            Participant::new(host, "real-hostname-owner".to_string()),
-        );
+        sqlx::query("INSERT INTO terminal_session_participants (session_id, user_id, instance_id) VALUES ($1, $2, $3)")
+            .bind(session_id).bind(host).bind(Uuid::new_v4()).execute(&pool).await.unwrap();
 
-        let Json(sessions) = list_active_sessions(
-            State(pool.clone()),
-            Extension(AuthUser(stranger)),
-            Extension(manager.clone()),
-        )
-        .await
-        .unwrap();
+        let Json(sessions) = list_active_sessions(State(pool.clone()), Extension(AuthUser(stranger))).await.unwrap();
         let row = sessions.iter().find(|s| s.id == session_id).expect("the knock must be listed");
         assert!(row.connection_name.is_none());
         assert!(row.participants.is_empty(), "D7 leaks a handle, never who is already in the room");
@@ -3570,12 +3645,34 @@ mod tests {
         // Accepting un-redacts the whole row, participants included.
         sqlx::query("UPDATE terminal_session_invitees SET accepted_at = now() WHERE session_id = $1 AND user_id = $2")
             .bind(session_id).bind(stranger).execute(&pool).await.unwrap();
-        let Json(sessions) =
-            list_active_sessions(State(pool), Extension(AuthUser(stranger)), Extension(manager))
-                .await
-                .unwrap();
+        let Json(sessions) = list_active_sessions(State(pool), Extension(AuthUser(stranger))).await.unwrap();
         let row = sessions.iter().find(|s| s.id == session_id).unwrap();
         assert_eq!(row.participant_count, 1);
+    }
+
+    #[tokio::test]
+    async fn the_listing_reads_participants_and_key_from_the_database() {
+        let pool = test_pool_or_skip!();
+        let (host, mate, session_id) = direct_session_with_teammate(&pool).await;
+        sqlx::query("INSERT INTO terminal_session_invitees (session_id, user_id, invited_by, accepted_at) VALUES ($1, $2, $3, now())")
+            .bind(session_id).bind(mate).bind(host).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE terminal_sessions SET host_public_key = 'key-at-share-time' WHERE id = $1")
+            .bind(session_id).execute(&pool).await.unwrap();
+        for user in [host, mate] {
+            sqlx::query("INSERT INTO terminal_session_participants (session_id, user_id, instance_id) VALUES ($1, $2, $3)")
+                .bind(session_id).bind(user).bind(Uuid::new_v4()).execute(&pool).await.unwrap();
+        }
+
+        let Json(sessions) = list_active_sessions(State(pool.clone()), Extension(AuthUser(mate))).await.unwrap();
+
+        let row = sessions.iter().find(|s| s.id == session_id).expect("listed without any live state in memory");
+        assert_eq!(row.host_public_key, "key-at-share-time");
+        assert_eq!(row.participant_count, 2);
+        let mut attached: Vec<Uuid> = row.participants.iter().map(|p| p.user_id).collect();
+        let mut expected = vec![host, mate];
+        attached.sort();
+        expected.sort();
+        assert_eq!(attached, expected);
     }
 
     #[tokio::test]
@@ -3650,7 +3747,6 @@ mod tests {
             is_authorized_participant(
                 &pool, session, guest, host, "invite_link", &[], &[],
                 Some(secret.as_str()),
-                &std::collections::HashSet::new(),
             )
             .await
         );
@@ -3689,7 +3785,6 @@ mod tests {
             !is_authorized_participant(
                 &pool, session, guest, host, "invite_link", &[], &[],
                 Some(revoked_secret.as_str()),
-                &std::collections::HashSet::new(),
             )
             .await,
             "revoking one guest's grant must lock that guest out"
@@ -3698,7 +3793,6 @@ mod tests {
             is_authorized_participant(
                 &pool, session, other_guest, host, "invite_link", &[], &[],
                 Some(live_secret.as_str()),
-                &std::collections::HashSet::new(),
             )
             .await,
             "a different guest's grant on the same session must keep working"
@@ -3743,7 +3837,6 @@ mod tests {
             !is_authorized_participant(
                 &pool, session, guest, host, "invite_link", &[], &[],
                 Some(normalized.as_str()),
-                &std::collections::HashSet::new(),
             )
             .await
         );
@@ -3777,7 +3870,6 @@ mod tests {
             is_authorized_participant(
                 &pool, session, guest, host, "invite_link", &[], &[],
                 Some(redeemed.invite_token.as_str()),
-                &std::collections::HashSet::new(),
             )
             .await
         );
@@ -4053,6 +4145,7 @@ mod live_revoke_tests {
             .layer(Extension(manager))
             .layer(Extension(SyncNotifier::new()))
             .layer(Extension(drain.clone()))
+            .layer(Extension(crate::instances::Instance::renewed(None)))
             .with_state(pool);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -4108,6 +4201,20 @@ mod live_revoke_tests {
         host.send(WsMessage::Text(r#"{"type":"output","data":"still-here"}"#.into())).await.unwrap();
         let frame = next_of_type(guest, "output").await.expect("guest keeps receiving output");
         assert_eq!(frame["data"], "still-here");
+    }
+
+    async fn eventually<F, Fut>(what: &str, mut check: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !check().await {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(waited.is_ok(), "timed out waiting until {what}");
     }
 
     async fn leave_team(pool: &PgPool, manager: &TerminalManager, team: Uuid, user: Uuid) {
@@ -4223,13 +4330,11 @@ mod live_revoke_tests {
             let Some(Ok(WsMessage::Close(Some(frame)))) = close else { panic!("expected a close frame, got {close:?}") };
             assert_eq!(u16::from(frame.code), 1012);
         }
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while manager.sessions.lock().await.contains_key(&session_id) {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
+        let manager = &manager;
+        eventually("the host's cleanup ends the session", || async move {
+            !manager.sessions.lock().await.contains_key(&session_id)
         })
-        .await
-        .expect("the host's cleanup still runs");
+        .await;
         let ended_at: Option<chrono::DateTime<chrono::Utc>> =
             sqlx::query_scalar("SELECT ended_at FROM terminal_sessions WHERE id = $1")
                 .bind(session_id)
@@ -4373,13 +4478,11 @@ mod live_revoke_tests {
     async fn assert_session_ended_for_everyone(pool: &PgPool, s: &mut VaultSession) {
         assert_evicted(&mut s.host_ws).await;
         next_of_type(&mut s.mate_ws, "session_ended").await.expect("the guest is told the session ended");
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while s.manager.sessions.lock().await.contains_key(&s.session_id) {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
+        let (manager, session_id) = (&s.manager, s.session_id);
+        eventually("the session leaves memory", || async move {
+            !manager.sessions.lock().await.contains_key(&session_id)
         })
-        .await
-        .expect("the session leaves memory");
+        .await;
         let ended: bool = sqlx::query_scalar("SELECT ended_at IS NOT NULL FROM terminal_sessions WHERE id = $1")
             .bind(s.session_id)
             .fetch_one(pool)
@@ -4625,6 +4728,53 @@ mod live_revoke_tests {
         assert!(seen.iter().all(|f| f["type"] != "key_request"), "only the host sees key requests");
     }
 
+    async fn participant_rows(pool: &PgPool, session_id: Uuid) -> Vec<Uuid> {
+        let mut rows: Vec<Uuid> = sqlx::query_scalar("SELECT user_id FROM terminal_session_participants WHERE session_id = $1")
+            .bind(session_id)
+            .fetch_all(pool)
+            .await
+            .unwrap();
+        rows.sort();
+        rows
+    }
+
+    #[tokio::test]
+    async fn joining_and_leaving_writes_participant_rows() {
+        let pool = test_pool_or_skip!();
+        let (_, session_id, host, mate, _host_ws, mut mate_ws) = joined_mate(&pool).await;
+        let mut both = vec![host, mate];
+        both.sort();
+        assert_eq!(participant_rows(&pool, session_id).await, both);
+
+        mate_ws.close(None).await.unwrap();
+
+        let pool = &pool;
+        eventually("the guest's row is gone", || async move {
+            participant_rows(pool, session_id).await == vec![host]
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_removed_participant_is_refused_from_the_table() {
+        let pool = test_pool_or_skip!();
+        let host = seed_user(&pool).await;
+        let mate = seed_user(&pool).await;
+        let team = seed_team(&pool, host).await;
+        let (_manager, session_id, addr, _) = direct_session_inviting(&pool, &[team], host, mate).await;
+        assert!(lists_session(&pool, mate, session_id).await);
+
+        sqlx::query("INSERT INTO terminal_session_removed (session_id, user_id) VALUES ($1, $2)")
+            .bind(session_id)
+            .bind(mate)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert!(try_connect(addr, session_id, mate).await.is_none());
+        assert!(!lists_session(&pool, mate, session_id).await);
+    }
+
     async fn remove(host_ws: &mut Client, target: Uuid) {
         send_json(host_ws, serde_json::json!({"type": "remove_participant", "target_user_id": target})).await;
     }
@@ -4634,10 +4784,8 @@ mod live_revoke_tests {
         assert_eq!(ended["reason"], "removed");
     }
 
-    async fn lists_session(pool: &PgPool, manager: &TerminalManager, user: Uuid, session_id: Uuid) -> bool {
-        let Json(rows) = list_active_sessions(State(pool.clone()), Extension(crate::auth::AuthUser(user)), Extension(manager.clone()))
-            .await
-            .unwrap();
+    async fn lists_session(pool: &PgPool, user: Uuid, session_id: Uuid) -> bool {
+        let Json(rows) = list_active_sessions(State(pool.clone()), Extension(crate::auth::AuthUser(user))).await.unwrap();
         rows.iter().any(|r| r.id == session_id)
     }
 
@@ -4653,7 +4801,7 @@ mod live_revoke_tests {
             .unwrap();
         let viewer = crate::test_support::seed_role(&pool, s.team, "viewer", crate::permissions::PERM_VIEW_TERMINAL_SESSIONS).await;
         crate::test_support::assign_role(&pool, s.team, s.mate, viewer).await;
-        assert!(lists_session(&pool, &s.manager, s.mate, s.session_id).await);
+        assert!(lists_session(&pool, s.mate, s.session_id).await);
 
         remove(&mut s.host_ws, s.mate).await;
 
@@ -4661,7 +4809,7 @@ mod live_revoke_tests {
         let left = next_of_type(&mut s.host_ws, "participant_left").await.unwrap();
         assert_eq!(left["user_id"], s.mate.to_string());
         assert!(try_connect(s.addr, s.session_id, s.mate).await.is_none(), "team membership must not readmit them");
-        assert!(!lists_session(&pool, &s.manager, s.mate, s.session_id).await);
+        assert!(!lists_session(&pool, s.mate, s.session_id).await);
     }
 
     #[tokio::test]

@@ -37,6 +37,8 @@ struct SessionRow {
     connection_name: String,
     visibility: String,
     created_at: DateTime<Utc>,
+    live: bool,
+    participants: i64,
 }
 
 #[derive(Serialize)]
@@ -50,12 +52,12 @@ pub struct TerminalSessionView {
     connection_name: String,
     visibility: String,
     created_at: DateTime<Utc>,
-    /// Whether this server process holds the session's live state. False for a
-    /// row the database still shows as running although the process that held
-    /// it is gone (restart, crash): ending it only marks the row.
+    /// Whether the server instance that holds the session's live state is
+    /// alive. False for a row the database still shows as running although that
+    /// instance is gone (restart, crash): ending it only marks the row.
     live: bool,
-    /// People attached right now, the host included; 0 when not live.
-    participants: usize,
+    /// People attached right now, the host included.
+    participants: i64,
 }
 
 #[derive(Serialize)]
@@ -68,7 +70,6 @@ pub struct TerminalSessionsResponse {
 /// Sessions not yet ended, newest first.
 pub async fn list_terminal_sessions(
     State(pool): State<PgPool>,
-    Extension(manager): Extension<TerminalManager>,
 ) -> Result<Json<TerminalSessionsResponse>, StatusCode> {
     let failed = |e: sqlx::Error| {
         error!(error = %e, "Failed to list terminal sessions");
@@ -81,7 +82,9 @@ pub async fn list_terminal_sessions(
                     FROM teams t
                     WHERE t.id = s.team_id
                        OR t.id IN (SELECT v.team_id FROM terminal_session_vaults v WHERE v.session_id = s.id)
-                ), '[]'::json) AS teams
+                ), '[]'::json) AS teams,
+                EXISTS (SELECT 1 FROM server_instances i WHERE i.id = s.owner_instance AND i.lease_until >= now()) AS live,
+                (SELECT COUNT(*) FROM terminal_session_participants p WHERE p.session_id = s.id) AS participants
          FROM terminal_sessions s
          JOIN users u ON u.id = s.host_user_id
          WHERE s.ended_at IS NULL
@@ -99,22 +102,18 @@ pub async fn list_terminal_sessions(
     .await
     .map_err(failed)?;
 
-    let live = manager.sessions.lock().await;
     let sessions = rows
         .into_iter()
-        .map(|r| {
-            let state = live.get(&r.id);
-            TerminalSessionView {
-                live: state.is_some(),
-                participants: state.map_or(0, |s| s.participants.len()),
-                id: r.id,
-                teams: r.teams.0,
-                host_user_id: r.host_user_id,
-                host_email: r.host_email,
-                connection_name: r.connection_name,
-                visibility: r.visibility,
-                created_at: r.created_at,
-            }
+        .map(|r| TerminalSessionView {
+            live: r.live,
+            participants: r.participants,
+            id: r.id,
+            teams: r.teams.0,
+            host_user_id: r.host_user_id,
+            host_email: r.host_email,
+            connection_name: r.connection_name,
+            visibility: r.visibility,
+            created_at: r.created_at,
         })
         .collect();
     Ok(Json(TerminalSessionsResponse { sessions, total }))
@@ -181,8 +180,8 @@ mod tests {
         .unwrap()
     }
 
-    async fn listed(pool: &PgPool, manager: &TerminalManager) -> Vec<TerminalSessionView> {
-        list_terminal_sessions(State(pool.clone()), Extension(manager.clone()))
+    async fn listed(pool: &PgPool) -> Vec<TerminalSessionView> {
+        list_terminal_sessions(State(pool.clone()))
             .await
             .unwrap()
             .0
@@ -192,13 +191,25 @@ mod tests {
     #[tokio::test]
     async fn lists_running_sessions_with_their_teams_and_live_state() {
         let pool = test_pool_or_skip!();
-        let manager = TerminalManager::new();
         let host = seed_user(&pool).await;
         let (live, stale) = (
             seed_session(&pool, host).await,
             seed_session(&pool, host).await,
         );
-        manager.insert_test_session(live, host).await;
+        let owner = crate::instances::register(&pool, "http://a:8081".into()).await;
+        sqlx::query("UPDATE terminal_sessions SET owner_instance = $2 WHERE id = $1")
+            .bind(live)
+            .bind(owner.id())
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO terminal_session_participants (session_id, user_id, instance_id) VALUES ($1, $2, $3)")
+            .bind(live)
+            .bind(host)
+            .bind(owner.id())
+            .execute(&pool)
+            .await
+            .unwrap();
         // Vault sessions name their teams in terminal_session_vaults, not in team_id.
         let team = seed_team(&pool, host).await;
         sqlx::query("INSERT INTO terminal_session_vaults (session_id, team_id) VALUES ($1, $2)")
@@ -208,9 +219,10 @@ mod tests {
             .await
             .unwrap();
 
-        let views = listed(&pool, &manager).await;
+        let views = listed(&pool).await;
+        owner.deregister(&pool).await;
         let view = |id: Uuid| views.iter().find(|v| v.id == id).unwrap();
-        assert!(view(live).live);
+        assert!(view(live).live && view(live).participants == 1);
         assert_eq!(
             view(live).teams.iter().map(|t| t.id).collect::<Vec<_>>(),
             [team]
@@ -262,7 +274,7 @@ mod tests {
         assert!(ended.is_some() && key.is_none());
         assert!(!manager.sessions.lock().await.contains_key(&session));
         assert!(attached.try_recv().unwrap().contains("session_ended"));
-        assert!(!listed(&pool, &manager)
+        assert!(!listed(&pool)
             .await
             .iter()
             .any(|v| v.id == session));
