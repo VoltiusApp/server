@@ -540,6 +540,7 @@ mod tests {
             .unwrap();
         let connection = format!("conn-{}", Uuid::new_v4());
         seed_team_object(pool, team, p.mate, &connection, "connection").await;
+        let viewer = member_with_role(pool, team, 0).await;
         let instance = live_instance(pool).await;
         let first = opened(pool, &p.notifier, p.user, instance).await;
         assert!(set_usage(pool, p.user, &connection, true).await.unwrap());
@@ -558,21 +559,21 @@ mod tests {
         if reposted {
             assert!(set_usage(pool, p.user, &connection, true).await.unwrap());
         }
-        (connection, p.mate)
+        (connection, viewer)
     }
 
     #[tokio::test]
     async fn usage_not_reposted_after_a_relaunch_is_dropped() {
         let pool = test_pool_or_skip!();
         let mut p = pair(&pool).await;
-        let (connection, mate) = relaunched_with_usage(&pool, &p, false).await;
+        let (connection, viewer) = relaunched_with_usage(&pool, &p, false).await;
         while p.rx.try_recv().is_ok() {}
         sweep_only(&pool, &p.notifier, &[p.user]).await;
         assert!(usage_of(&pool, &[p.user]).await.unwrap().is_empty());
         let mut told = false;
         while let Ok(event) = p.rx.try_recv() {
             if let SyncEvent::ConnectionUsageChanged { recipient, connection_id, in_use: false, .. } = event {
-                told |= recipient == mate && connection_id == connection;
+                told |= recipient == viewer && connection_id == connection;
             }
         }
         assert!(told, "the viewer hears the connection is no longer in use");
