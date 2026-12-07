@@ -3,6 +3,8 @@ services:
     image: ${SERVER_IMAGE:-ghcr.io/voltiusapp/voltius-server}:${SERVER_TAG:?pin an immutable sha-<short> tag, never latest}
     container_name: voltius-server
     restart: unless-stopped
+    # READY_DRAIN_DELAY_SECS + SHUTDOWN_GRACE_SECS + 5; Docker's 10 s default kills the drain.
+    stop_grace_period: 16s
     networks:
       - cloudflare
     # Loopback only: the tunnel reaches this container over the cloudflare
@@ -42,6 +44,8 @@ services:
       LS_TEST_MODE: ${LS_TEST_MODE:-false}
       RESEND_API_KEY: ${RESEND_API_KEY}
       RESEND_WEBHOOK_SECRET: ${RESEND_WEBHOOK_SECRET:-}
+      DATABASE_MAX_CONNECTIONS: ${DATABASE_MAX_CONNECTIONS:-}
+      READY_DRAIN_DELAY_SECS: ${READY_DRAIN_DELAY_SECS:-}
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/health || exit 1"]
       interval: 5s
