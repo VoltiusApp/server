@@ -714,3 +714,59 @@ pub async fn seed_vault_key(pool: &PgPool, team: Uuid, user: Uuid, wrapped_by: U
     .await
     .expect("seed vault key");
 }
+
+pub struct TerminalServer {
+    pub public: std::net::SocketAddr,
+    pub internal: std::net::SocketAddr,
+    pub drain: crate::shutdown::Drain,
+    pub instance: std::sync::Arc<crate::instances::Instance>,
+    pub manager: crate::terminal_manager::TerminalManager,
+}
+
+/// Its reconcile drops held sessions owned by anyone but `own`: a session owned by a server must use only that server's bus.
+pub fn session_bus(
+    pool: &PgPool,
+    manager: &crate::terminal_manager::TerminalManager,
+    own: Uuid,
+) -> crate::sync_notifier::SyncNotifier {
+    let notifier = crate::sync_notifier::SyncNotifier::new();
+    crate::terminal_manager::spawn_session_events(&notifier, manager.clone(), pool.clone(), own);
+    notifier
+}
+
+/// Serves terminals as `main` does: a public and an internal listener on loopback sharing one owner.
+pub async fn serve_terminals(
+    pool: &PgPool,
+    manager: crate::terminal_manager::TerminalManager,
+    instance: impl FnOnce(String) -> std::sync::Arc<crate::instances::Instance>,
+) -> TerminalServer {
+    use crate::routes::terminal::{internal_routes, ws_routes, SessionOwner};
+    let bind = || tokio::net::TcpListener::bind("127.0.0.1:0");
+    let (public, internal) = (bind().await.unwrap(), bind().await.unwrap());
+    let (public_addr, internal_addr) = (public.local_addr().unwrap(), internal.local_addr().unwrap());
+    let instance = instance(format!("http://{internal_addr}"));
+    let drain = crate::shutdown::Drain::new();
+    let owner = SessionOwner {
+        pool: pool.clone(),
+        manager: manager.clone(),
+        notifier: session_bus(pool, &manager, instance.id()),
+        drain: drain.clone(),
+        instance: instance.clone(),
+    };
+    for (listener, routes) in [(public, ws_routes(owner.clone())), (internal, internal_routes(owner))] {
+        let app = routes.with_state(pool.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    }
+    TerminalServer { public: public_addr, internal: internal_addr, drain, instance, manager }
+}
+
+/// Two registered instances on the shared database, each reachable by the other at its internal address.
+pub async fn two_instances(pool: &PgPool) -> (TerminalServer, TerminalServer) {
+    (live_instance(pool).await, live_instance(pool).await)
+}
+
+async fn live_instance(pool: &PgPool) -> TerminalServer {
+    let server = serve_terminals(pool, crate::terminal_manager::TerminalManager::new(), crate::instances::Instance::serving).await;
+    server.instance.renew(pool).await.expect("register instance");
+    server
+}

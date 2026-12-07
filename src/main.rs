@@ -29,6 +29,7 @@ mod trials;
 mod vault_key_exposure;
 mod sync_notifier;
 mod terminal_manager;
+mod terminal_relay;
 mod terminal_sessions_sweep;
 mod passkeys;
 mod presence;
@@ -988,14 +989,17 @@ async fn main() {
         .layer(Extension(metrics_handle));
 
     // WebSocket terminal relay — auth via query param (not middleware)
-    let ws_routes = Router::new()
-        .route(
-            "/v1/terminal-sessions/:id/ws",
-            get(routes::terminal::ws_handler),
-        )
-        .layer(Extension(terminal_manager))
-        .layer(Extension(notifier))
-        .layer(Extension(drain.clone()));
+    let session_owner = routes::terminal::SessionOwner {
+        pool: pool.clone(),
+        manager: terminal_manager,
+        notifier,
+        drain: drain.clone(),
+        instance: instance.clone(),
+    };
+    let ws_routes = routes::terminal::ws_routes(session_owner.clone());
+    let internal_app = routes::terminal::internal_routes(session_owner)
+        .fallback(not_found)
+        .with_state(pool.clone());
 
     let app = Router::new()
         .merge(public)
@@ -1073,7 +1077,7 @@ async fn main() {
     )
     .with_graceful_shutdown(drain.stopping())
     .into_future();
-    let internal = axum::serve(internal_listener, Router::new().fallback(not_found))
+    let internal = axum::serve(internal_listener, internal_app)
         .with_graceful_shutdown(drain.stopping())
         .into_future();
     drain

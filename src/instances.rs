@@ -44,6 +44,11 @@ impl Instance {
         Arc::new(instance)
     }
 
+    #[cfg(test)]
+    pub(crate) fn serving(internal_url: String) -> Arc<Self> {
+        Arc::new(Self::new(internal_url))
+    }
+
     pub fn id(&self) -> Uuid {
         self.id
     }

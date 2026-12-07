@@ -64,7 +64,7 @@ impl Claims {
     }
 }
 
-fn secret() -> Vec<u8> {
+pub(crate) fn secret() -> Vec<u8> {
     std::env::var("JWT_SECRET")
         .expect("JWT_SECRET must be set")
         .into_bytes()
