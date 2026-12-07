@@ -535,6 +535,7 @@ async fn may_host_in_vaults(pool: &PgPool, vault_ids: &[Uuid], user_id: Uuid) ->
 
 // ─── Create terminal session ──────────────────────────────────────────────────
 
+#[allow(clippy::too_many_arguments)]
 pub async fn create_session(
     State(pool): State<PgPool>,
     Extension(auth): Extension<AuthUser>,
@@ -1428,6 +1429,7 @@ pub(crate) async fn resolve_participant_handle(pool: &PgPool, user_id: Uuid) -> 
         .unwrap_or_else(|| user_id.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
     Path(session_id): Path<Uuid>,
