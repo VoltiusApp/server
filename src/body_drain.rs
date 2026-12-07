@@ -74,7 +74,11 @@ mod tests {
             body.len()
         );
         let (mut reader, mut writer) = tokio::net::TcpStream::connect(addr).await.unwrap().into_split();
-        tokio::spawn(async move { writer.write_all(requests.as_bytes()).await });
+        // Hands the writer back so the client never half-closes, which hyper would take as a hang-up.
+        let _writing = tokio::spawn(async move {
+            let _ = writer.write_all(requests.as_bytes()).await;
+            writer
+        });
         let mut answered = Vec::new();
         let _ = tokio::time::timeout(Duration::from_secs(10), async {
             let mut buf = [0u8; 4096];
