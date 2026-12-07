@@ -86,6 +86,23 @@ this order:
   was unreachable. It recovers on the next successful renewal, without a restart.
 - `database`: `SELECT 1` failed.
 
+## Event bus
+
+Every sync event (blob pushed, membership, presence, terminal session shared or ended, sign-outs,
+access rechecks) is published with `pg_notify('voltius_events', <json>)` and reaches the SSE streams
+and terminal sockets of every instance, the emitting one included, only through a dedicated
+`LISTEN` connection named `voltius-listener-<8 hex>` in `pg_stat_activity`.
+
+- `Event listener connection lost` / `Event listener could not connect`: the listener is down;
+  `/ready` answers 503 with reason `listener` until it is back. It retries with a backoff capped
+  at 5 s.
+- `Event listener reconnected; closing streams so clients catch up`: every SSE stream on that
+  instance is closed and every app reconnects and runs its full catch-up, and terminal sockets
+  whose login session ended meanwhile are closed. Expect a burst of stream reconnects in the logs.
+- `Bus event not published; dropped` and `voltius_bus_events_dropped_total`: `pg_notify` kept
+  failing for 5 s. The event is lost; clients fix themselves on their next catch-up.
+- `voltius_bus_listener_reconnects_total` counts listener losses.
+
 ## Instance registry
 
 Each server process inserts a row in `server_instances` at boot (random `id`, its
