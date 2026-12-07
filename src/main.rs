@@ -199,7 +199,7 @@ async fn main() {
         return;
     }
 
-    // Before anything serves or writes: a second instance starts only when ALLOW_MULTIPLE_INSTANCES says so.
+    // Before anything serves or writes, so an instance the lock refuses has touched nothing.
     let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
     let _instance_lock = single_instance::acquire(&database_url).await;
 

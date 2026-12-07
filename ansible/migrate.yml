@@ -366,10 +366,10 @@
       retries: 10
       delay: 2
 
-    # Only the key is read: grep -q prints nothing from .env.prod.
+    # Only the key is read, and nothing from .env.prod is printed.
     - name: See whether this host runs a second instance
       ansible.builtin.command:
-        cmd: grep -qx 'ALLOW_MULTIPLE_INSTANCES=true' .env.prod
+        argv: [bash, -c, ". scripts/env-file.sh && multi_instances_on .env.prod"]
         chdir: "{{ voltius_root }}/voltius-server"
       register: voltius_multi
       changed_when: false

@@ -10,6 +10,9 @@ CLOUDFLARE_SUBNET="${CLOUDFLARE_SUBNET:-172.22.0.0/16}"
 CHECK_ONLY=0
 [ "${1:-}" = "--check" ] && CHECK_ONLY=1
 
+# shellcheck source=scripts/env-file.sh
+. "$(dirname "${BASH_SOURCE[0]}")/env-file.sh"
+
 log() { echo "[bootstrap] $*"; }
 die() { echo "[bootstrap] error: $*" >&2; exit 1; }
 
@@ -144,7 +147,7 @@ start_db() {
 }
 
 # The second instance runs only where .env.prod allows it; it is started after the first, never with it.
-multi() { grep -qx 'ALLOW_MULTIPLE_INSTANCES=true' "$ROOT/voltius-server/.env.prod"; }
+multi() { multi_instances_on "$ROOT/voltius-server/.env.prod"; }
 
 start_server() {
   (cd "$ROOT/voltius-server" && docker compose -p voltius --env-file .env.prod -f compose.prod.yml pull -q server lb \

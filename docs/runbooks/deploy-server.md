@@ -119,13 +119,18 @@ scripts/rolling-deploy.sh sha-$SHA
    reads only `SERVER_TAG` and `ALLOW_MULTIPLE_INSTANCES` from that file and never prints it.
 3. It recreates `server`, waits for `/ready` on 14373, and checks `/health` (200) and
    `/v1/billing/subscription` (401) there. Then it does the same for `server-b` on 14374, but only
-   when `ALLOW_MULTIPLE_INSTANCES=true` and `voltius-server-b` exists. It never recreates both in one
-   command, because compose would stop them together.
-4. If an instance fails its checks, the script puts that instance and `.env.prod` back on the
-   previous tag and stops. An instance it had not reached yet was never touched and keeps serving.
-   If `server-b` is the one that failed, `server` is still on the new tag: run the script with the
-   previous tag to bring it back too.
-5. It finishes with `/health` through `voltius-lb` (14372) and `https://api.voltius.app/health`.
+   when `ALLOW_MULTIPLE_INSTANCES=true`, `voltius-server-b` is running and its `/ready` answers 200.
+   A `server-b` someone stopped is left stopped. With both, it touches neither unless the other is
+   ready, and it never recreates both in one command, because compose would stop them together.
+4. If an instance fails its checks, a command fails or the script is interrupted, it puts that
+   instance and `.env.prod` back on the previous tag and stops. An instance it had not reached yet
+   was never touched and keeps serving. If `server-b` is the one that failed, `server` stays on the
+   new tag on purpose, and the script says so: run it with the previous tag to bring `server` back too.
+5. It finishes with `/health` through `voltius-lb` (14372) and `https://api.voltius.app/health`. If
+   either fails nothing is rolled back; the script says what runs where and what to run next.
+
+To rehearse it against a throwaway copy of the layout, override `TREE`, `COMPOSE_FILE`, `PROJECT`,
+`PORT_A`, `PORT_B`, `LB_PORT`, `B_CONTAINER` and `PUBLIC_HEALTH`; each defaults to production's value.
 
 With one instance this is the deploy above, with its few seconds of held requests.
 

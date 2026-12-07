@@ -53,4 +53,4 @@ jobs:
       - uses: actions/checkout@v6
 
       - name: shellcheck the deploy and smoke scripts
-        run: shellcheck scripts/rolling-deploy.sh scripts/multi-instance-smoke.sh scripts/bootstrap-host.sh
+        run: shellcheck -x scripts/env-file.sh scripts/rolling-deploy.sh scripts/multi-instance-smoke.sh scripts/bootstrap-host.sh

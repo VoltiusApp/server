@@ -13,9 +13,20 @@ export SERVER_IMAGE="${SERVER_IMAGE:?set SERVER_IMAGE to the image under test}"
 log() { echo "[smoke] $*"; }
 pass() { echo "PASS $*"; }
 fail() { echo "FAIL $*"; FAILS=$((FAILS + 1)); }
+expect() { local what=$1; shift; if "$@" >/dev/null; then pass "$what"; else fail "$what"; fi; }
 compose() { docker compose -p "$PROJECT" -f "$ROOT/compose.multi.yml" "$@"; }
 sql() { compose exec -T db psql -U voltius -d voltius -tAq -v ON_ERROR_STOP=1 -c "$1"; }
 uuid() { cat /proc/sys/kernel/random/uuid; }
+
+# Prints the query's first result that is neither empty nor 0, or fails after $1 seconds.
+sql_until() {
+  local deadline=$((SECONDS + $1)) out
+  until out=$(sql "$2") && [ -n "$out" ] && [ "$out" != 0 ]; do
+    [ "$SECONDS" -lt "$deadline" ] || return 1
+    sleep 0.5
+  done
+  echo "$out"
+}
 
 cleanup() {
   docker ps -aq --filter "label=$PROJECT" | xargs -r docker rm -f >/dev/null
@@ -38,7 +49,6 @@ both_ready() {
   sleep 3
 }
 
-# Service name (server-a or server-b) from an internal URL stored in server_instances.
 service_of() { local url=${1#http://}; echo "${url%:8081}"; }
 
 # Business users sharing one team; the first owns it.
@@ -62,7 +72,6 @@ client() {
     -v "$ROOT/scripts/multi-instance-smoke.py:/smoke.py:ro" -v "$WORK:/work:ro" "$CLIENT_IMAGE" python /smoke.py "$@" >/dev/null
 }
 
-# Waits for a client to print a line starting with the marker; shows its output if it stops first.
 await_line() {
   local name=$PROJECT-$1 deadline=$((SECONDS + $3))
   until docker logs "$name" 2>&1 | grep -q "^$2"; do
@@ -85,20 +94,15 @@ check_cross_instance_event() {
   local u t; u=$(uuid); t=$(uuid)
   seed_team "$u" "$t"
   client cross cross "$u" "$t"
-  if finished cross; then pass "a stream on A hears an event caused on B"; else fail "a stream on A hears an event caused on B"; fi
+  expect "a stream on A hears an event caused on B" finished cross
 }
 
 check_forwarded_for() {
-  local u seen=0; u=$(uuid)
+  local u; u=$(uuid)
   seed_team "$u"
   client forwarded forwarded "$u"
   finished forwarded || true
-  for _ in $(seq 20); do
-    seen=$(sql "SELECT count(*) FROM rate_limit_counters WHERE bucket = 'auth' AND key = '203.0.113.7'")
-    [ "$seen" = 0 ] || break
-    sleep 0.5
-  done
-  if [ "$seen" != 0 ]; then
+  if sql_until 10 "SELECT count(*) FROM rate_limit_counters WHERE bucket = 'auth' AND key = '203.0.113.7'" >/dev/null; then
     pass "the client address reaches the server through the load balancer"
   else
     fail "the client address reaches the server through the load balancer (keys seen: $(sql "SELECT string_agg(key, ' ') FROM rate_limit_counters WHERE bucket = 'auth'"))"
@@ -111,8 +115,10 @@ check_drain_with_stream() {
   seed_team "$u" "$t"
   client drain drain-sse "$u" "$t" 45
   await_line drain U_OPEN 20 || { fail "a stream survives its instance stopping (never opened)"; return; }
-  holder=$(service_of "$(sql "SELECT i.internal_url FROM presence_streams s JOIN server_instances i ON i.id = s.instance_id
-                               WHERE s.user_id = '$u' AND s.closed_at IS NULL")")
+  holder=$(sql_until 15 "SELECT i.internal_url FROM presence_streams s JOIN server_instances i ON i.id = s.instance_id
+                          WHERE s.user_id = '$u' AND s.closed_at IS NULL") \
+    || { fail "a stream survives its instance stopping (no instance holds it)"; return; }
+  holder=$(service_of "$holder")
   if [ "$holder" = server-a ]; then other=server-b; else other=server-a; fi
   echo "http://$other:8080" > "$WORK/observer"
   await_line drain READY 20 || { fail "a stream survives its instance stopping (observer never opened)"; return; }
@@ -120,18 +126,13 @@ check_drain_with_stream() {
   compose stop "$holder" >/dev/null
   touch "$WORK/stopped"
   # Read while the client still holds the stream: its exit closes the row.
-  local deadline=$((SECONDS + 15)) moved=0
-  until [ "$moved" != 0 ] || [ "$SECONDS" -ge "$deadline" ]; do
-    moved=$(sql "SELECT count(*) FROM presence_streams s JOIN server_instances i ON i.id = s.instance_id
-                 WHERE s.user_id = '$u' AND s.closed_at IS NULL AND i.internal_url = 'http://$other:8081'")
-    sleep 1
-  done
-  if [ "$moved" != 0 ]; then pass "the stream reconnected to $other"; else fail "the stream reconnected to $other"; fi
-  if finished drain; then pass "no failed request and no offline while $holder drained"; else fail "no failed request and no offline while $holder drained"; fi
+  expect "the stream reconnected to $other" sql_until 15 "SELECT count(*) FROM presence_streams s JOIN server_instances i
+    ON i.id = s.instance_id WHERE s.user_id = '$u' AND s.closed_at IS NULL AND i.internal_url = 'http://$other:8081'"
+  expect "no failed request and no offline while $holder drained" finished drain
 }
 
 check_terminal() {
-  local host guest session owner killed ended=f
+  local host guest session owner killed
   host=$(uuid); guest=$(uuid); session=$(uuid)
   seed_team "$host" "$guest"
   sql "INSERT INTO terminal_sessions (id, host_user_id, connection_name, visibility) VALUES ('$session', '$host', 'smoke', 'direct');
@@ -155,21 +156,18 @@ check_terminal() {
   touch "$WORK/owner-killed"
   finished terminal || true
   # A dead owner's sessions end once its 15 s lease and the 45 s grace have run out, at the next 5 s sweep.
-  until [ "$ended" = t ] || [ $((SECONDS - killed)) -gt 75 ]; do
-    ended=$(sql "SELECT ended_at IS NOT NULL FROM terminal_sessions WHERE id = '$session'")
-    sleep 1
-  done
-  if [ "$ended" = t ] && [ $((SECONDS - killed)) -le 70 ]; then
+  if sql_until 75 "SELECT 1 FROM terminal_sessions WHERE id = '$session' AND ended_at IS NOT NULL" >/dev/null \
+    && [ $((SECONDS - killed)) -le 70 ]; then
     pass "a killed owner's session ends after $((SECONDS - killed)) s"
   else
-    fail "a killed owner's session ends within 70 s (ended=$ended after $((SECONDS - killed)) s)"
+    fail "a killed owner's session ends within 70 s (checked for $((SECONDS - killed)) s)"
   fi
 }
 
 main() {
   log "image $SERVER_IMAGE, project $PROJECT"
   docker build -q -t "$CLIENT_IMAGE" - >/dev/null <<'DOCKERFILE'
-FROM python:3.12-alpine
+FROM python:3.12-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89
 RUN pip install --no-cache-dir websockets==13.1
 DOCKERFILE
   compose up -d --wait >/dev/null

@@ -56,8 +56,6 @@ async def status(url, user, headers=None):
 
 
 class Sse:
-    """One /v1/sync/stream, read as the app reads it."""
-
     async def open(self, base, user):
         host, port = base.removeprefix("http://").split(":")
         self.reader, self.writer = await asyncio.open_connection(host, int(port))
@@ -82,7 +80,6 @@ class Sse:
         return data[:-2]
 
     async def data(self):
-        """The next `data:` line, or None once the server ends the stream."""
         while True:
             while b"\n" in self.buffer:
                 line, self.buffer = self.buffer.split(b"\n", 1)
@@ -112,7 +109,6 @@ class Sse:
 
 
 async def cross(u, t):
-    """An event caused by a request to B reaches a stream on A."""
     on_a = await Sse().open(A, u)
     on_b = await Sse().open(B, t)
     if not await on_a.expect(f"presence:{t}:online", 10):
@@ -126,7 +122,6 @@ async def forwarded(u):
 
 
 async def drain_sse(u, t, watch_secs):
-    """U's stream through the load balancer survives its instance stopping, with no request failing meanwhile."""
     stream = await Sse().open(LB, u)
     say("U_OPEN")
     observer = await Sse().open(await signal("observer"), t)
@@ -213,7 +208,6 @@ async def join(base, session, user, within=40):
 
 
 async def closed_with(ws, within=30):
-    """The close code the server sent, None if it dropped the connection without one."""
     async def code():
         try:
             while True:
@@ -232,7 +226,6 @@ async def output(host, guest, data):
 
 
 async def terminal(session, host_user, guest_user):
-    """Host on A, guest on B: frames both ways, a re-home when A drains, then B is killed with both attached."""
     host = await join(A, session, host_user)
     guest = await join(B, session, guest_user)
     control = asyncio.create_task(frames_until(host, of_type("control_update", requester=guest_user), snapshot="snapshot-1"))

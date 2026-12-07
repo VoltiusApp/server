@@ -23,9 +23,10 @@ Every one added between now and that migration is another item on it. Four is a 
 twelve is a rewrite. The rule costs nothing to follow and is what "designed so it *can* be
 scaled" means in practice.
 
-`src/single_instance.rs` refuses a second process on the same database unless every instance sets
-`ALLOW_MULTIPLE_INSTANCES=true`, so a stray server is caught instead of joining. Production sets it only
-once the short-window limits count in Postgres (`RATE_LIMIT_SHORT_SOURCE=postgres`).
+`src/single_instance.rs` makes an instance without `ALLOW_MULTIPLE_INSTANCES=true` hold a database lock
+and refuse to start while another such instance holds it; an instance with the flag neither takes nor
+checks the lock, so set it on every instance or on none. Production sets it only once the short-window
+limits count in Postgres (`RATE_LIMIT_SHORT_SOURCE=postgres`).
 
 Periodic jobs run through `jobs::exclusive` so that two instances never run one at the same
 time; a new job gets its own `jobs::Job` key and must be idempotent.
