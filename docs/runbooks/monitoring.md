@@ -136,6 +136,35 @@ SELECT count(*) FILTER (WHERE online) AS online, count(*) AS known FROM user_pre
 SELECT instance_id, count(*) FROM presence_streams WHERE closed_at IS NULL GROUP BY 1;
 ```
 
+## Rate-limit shadow phase
+
+The short-window limiters (auth, refresh, passkey ceremony, enrollment resolve and policy, search,
+audit client, sync) are also counted in the `UNLOGGED` table `rate_limit_counters`, with an
+approximate sliding window. `RATE_LIMIT_SHORT_SOURCE` says who decides:
+
+- `shadow` (default): memory decides at once and Postgres is asked in the background. When memory
+  admits a request that Postgres would have refused, the server logs `Rate limit shadow
+  disagreement` (info, with `bucket`, `key_hash`, `memory_count`, `estimate`, `limit`) and
+  increments `voltius_rate_limit_shadow_disagreements_total{bucket}`.
+- `postgres`: Postgres decides, so every instance shares one budget. Memory still refuses first
+  during a flood and is the fallback when Postgres errors (`Shared rate limit check failed`) or
+  takes more than 500 ms (`Shared rate limit check timed out`).
+- `memory`: Postgres is not used.
+
+Postgres weighs the previous window by how much of it is still inside the sliding window, so it
+over-counts a key whose earlier hits were bunched at the start of that window. A disagreement whose
+`memory_count` is near `limit` is that approximation; one with `memory_count` far below `limit`
+(outside the first minutes after a restart, when memory starts empty) is the signal to look into.
+Flip to `postgres` after one to two weeks with none of the second kind:
+
+```sql
+-- the counters for a bucket right now
+SELECT key, window_start, count FROM rate_limit_counters WHERE bucket = 'auth' ORDER BY count DESC LIMIT 20;
+```
+
+Windows older than two hours are swept every minute. The table is unlogged: a Postgres crash
+empties it, which only resets these limits.
+
 ## Instance registry
 
 Each server process inserts a row in `server_instances` at boot (random `id`, its

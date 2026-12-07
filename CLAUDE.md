@@ -11,7 +11,7 @@ This server cannot run as more than one instance today, and two pieces of state 
 | State | Where | What a second instance does |
 |---|---|---|
 | `TerminalManager` | `src/terminal_manager.rs` | a shared session only works if every participant lands on the same instance |
-| Short-window rate limiters | `src/rate_limit.rs` | N instances means N times auth, sync and search; the hour/day limits are already counted in Postgres via `.durable()` |
+| Short-window rate limiters | `src/rate_limit.rs` | N instances means N times auth, sync and search; the hour/day limits are already counted in Postgres via `.durable()`. The short ones are also counted in `rate_limit_counters` via `.shared()`, in shadow mode until `RATE_LIMIT_SHORT_SOURCE=postgres` |
 
 Sync events already go through Postgres (`pg_notify` on `voltius_events`, see `src/sync_notifier.rs`):
 a command another instance must act on is a new `SyncEvent` variant, not a local channel.

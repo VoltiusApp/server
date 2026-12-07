@@ -10,6 +10,7 @@ pub enum Job {
     Teams,
     Instances,
     Presence,
+    RateLimits,
 }
 
 impl Job {
@@ -19,6 +20,7 @@ impl Job {
             Job::Teams => 0x0076_6F6C_7469_0002,
             Job::Instances => 0x0076_6F6C_7469_0003,
             Job::Presence => 0x0076_6F6C_7469_0004,
+            Job::RateLimits => 0x0076_6F6C_7469_0005,
         }
     }
 }
@@ -163,6 +165,7 @@ mod tests {
             Job::Teams.key(),
             Job::Instances.key(),
             Job::Presence.key(),
+            Job::RateLimits.key(),
             crate::single_instance::LOCK_KEY,
         ];
         for (i, a) in keys.iter().enumerate() {
