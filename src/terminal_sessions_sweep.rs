@@ -4,9 +4,9 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::sync_notifier::SyncNotifier;
+use crate::terminal_manager::HOST_GRACE as GRACE;
 
 pub const SWEEP_EVERY: Duration = Duration::from_secs(5);
-const GRACE: Duration = Duration::from_secs(45);
 
 pub async fn sweep(pool: &PgPool, notifier: &SyncNotifier, own: Uuid) -> Result<u64, sqlx::Error> {
     sweep_sessions(pool, notifier, own, None).await
@@ -59,25 +59,17 @@ mod tests {
     use super::*;
     use crate::sync_notifier::{SessionCommand, SyncEvent};
     use crate::test_pool_or_skip;
-    use crate::test_support::{expired_instance, seed_session, seed_user};
+    use crate::test_support::{expired_instance, seed_session, seed_user, session_row, set_owner};
 
     async fn owned_session(pool: &PgPool, owner: Option<Uuid>) -> Uuid {
         let session_id = seed_session(pool, seed_user(pool).await, "direct").await;
-        sqlx::query("UPDATE terminal_sessions SET owner_instance = $2 WHERE id = $1")
-            .bind(session_id)
-            .bind(owner)
-            .execute(pool)
-            .await
-            .unwrap();
+        set_owner(pool, session_id, owner).await;
         session_id
     }
 
     async fn state(pool: &PgPool, session_id: Uuid) -> (bool, bool) {
-        sqlx::query_as("SELECT host_gone_at IS NOT NULL, ended_at IS NOT NULL FROM terminal_sessions WHERE id = $1")
-            .bind(session_id)
-            .fetch_one(pool)
-            .await
-            .unwrap()
+        let row = session_row(pool, session_id).await;
+        (row.host_gone, row.ended)
     }
 
     async fn forget_instance(pool: &PgPool, id: Uuid) {

@@ -13,6 +13,7 @@ const SESSION_ENDED_FRAME: &str = r#"{"type":"session_ended"}"#;
 const RECONCILE_EVERY: Duration = Duration::from_secs(15);
 const RECONCILE_WITHIN: Duration = Duration::from_secs(10);
 const ORPHANED_AFTER: Duration = Duration::from_secs(30);
+pub const HOST_GRACE: Duration = Duration::from_secs(45);
 /// Maximum number of encrypted output messages kept per session for late-join replay.
 pub const OUTPUT_HISTORY_MAX: usize = 500;
 
@@ -59,9 +60,53 @@ pub struct SessionState {
     pub access_changed: watch::Sender<()>,
     /// Frames for one participant's socket only.
     pub direct: HashMap<Uuid, mpsc::UnboundedSender<String>>,
+    /// Whether the host's current, or last, socket sent `resume=1`.
+    pub host_resumes: bool,
+    pub host_socket: Option<Uuid>,
+    pub host_away: Option<HostAway>,
+    /// Guests may be missing output: the history was rebuilt empty, or the host was away.
+    pub needs_snapshot: bool,
+    /// Serialises this session's `host_gone_at` writes.
+    pub host_gone_writes: Arc<Mutex<()>>,
+}
+
+/// A host the session waits for; `id` tells a stale grace timer from the current one.
+pub struct HostAway {
+    pub id: Uuid,
+    pub announced: bool,
 }
 
 impl SessionState {
+    pub fn new(
+        host_user_id: Uuid,
+        visibility: String,
+        vault_ids: Vec<Uuid>,
+        allowed_roles: Vec<String>,
+        vault_owner_id: Option<Uuid>,
+        removed: HashSet<Uuid>,
+    ) -> Self {
+        Self {
+            vault_ids,
+            allowed_roles,
+            removed,
+            host_user_id,
+            visibility,
+            vault_owner_id,
+            participants: HashMap::new(),
+            control_holder: host_user_id,
+            pending_control_request: None,
+            tx: broadcast::channel(BROADCAST_CAPACITY).0,
+            output_history: VecDeque::new(),
+            access_changed: watch::channel(()).0,
+            direct: HashMap::new(),
+            host_resumes: false,
+            host_socket: None,
+            host_away: None,
+            needs_snapshot: false,
+            host_gone_writes: Arc::new(Mutex::new(())),
+        }
+    }
+
     pub fn recheck_access(&self) {
         self.access_changed.send_replace(());
     }
@@ -98,12 +143,28 @@ impl SessionState {
 #[derive(Clone)]
 pub struct TerminalManager {
     pub sessions: Arc<Mutex<HashMap<Uuid, SessionState>>>,
+    /// Held by a claim from its `UPDATE` until the state is in memory, so the reconcile never takes it for an orphan.
+    pub claims: Arc<Mutex<()>>,
+    pub host_grace: Duration,
 }
 
 impl TerminalManager {
     pub fn new() -> Self {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            claims: Arc::new(Mutex::new(())),
+            host_grace: HOST_GRACE,
+        }
+    }
+
+    /// Installs `state` unless the session is already held; `false` when it was.
+    pub async fn adopt(&self, session_id: Uuid, state: SessionState) -> bool {
+        match self.sessions.lock().await.entry(session_id) {
+            std::collections::hash_map::Entry::Occupied(_) => false,
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(state);
+                true
+            }
         }
     }
 
@@ -136,18 +197,22 @@ impl TerminalManager {
         }
     }
 
-    /// Ends this instance's sessions whose row and memory disagree, and drops removals a lost `Readmit` left cached.
+    /// Ends this instance's sessions whose row and memory disagree, drops the ones another instance claimed,
+    /// and drops removals a lost `Readmit` left cached.
     async fn reconcile(&self, pool: &PgPool, notifier: &SyncNotifier, own: Uuid) -> Result<u64, sqlx::Error> {
         let cached: HashMap<Uuid, HashSet<Uuid>> =
             self.sessions.lock().await.iter().map(|(id, state)| (*id, state.removed.clone())).collect();
         let held: Vec<Uuid> = cached.keys().copied().collect();
-        let live: HashSet<Uuid> =
-            sqlx::query_scalar("SELECT id FROM terminal_sessions WHERE id = ANY($1) AND ended_at IS NULL")
-                .bind(&held)
-                .fetch_all(pool)
-                .await?
-                .into_iter()
-                .collect();
+        let ours: HashSet<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM terminal_sessions \
+             WHERE id = ANY($1) AND ended_at IS NULL AND (owner_instance IS NULL OR owner_instance = $2)",
+        )
+        .bind(&held)
+        .bind(own)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .collect();
         let removed: HashSet<(Uuid, Uuid)> =
             sqlx::query_as("SELECT session_id, user_id FROM terminal_session_removed WHERE session_id = ANY($1)")
                 .bind(&held)
@@ -155,6 +220,7 @@ impl TerminalManager {
                 .await?
                 .into_iter()
                 .collect();
+        let claims = self.claims.lock().await;
         let owned: Vec<(Uuid, Uuid)> = sqlx::query_as(
             "SELECT id, host_user_id FROM terminal_sessions \
              WHERE owner_instance = $1 AND ended_at IS NULL AND created_at < now() - make_interval(secs => $2)",
@@ -164,7 +230,7 @@ impl TerminalManager {
         .fetch_all(pool)
         .await?;
 
-        for &session_id in held.iter().filter(|id| !live.contains(*id)) {
+        for &session_id in held.iter().filter(|id| !ours.contains(*id)) {
             self.apply(session_id, SessionCommand::End).await;
         }
         let still_held: HashSet<Uuid> = {
@@ -176,6 +242,7 @@ impl TerminalManager {
             }
             sessions.keys().copied().collect()
         };
+        drop(claims);
         let mut ended = 0;
         for (session_id, host_user_id) in owned.into_iter().filter(|(id, _)| !still_held.contains(id)) {
             if let Ok(true) = crate::routes::terminal::end_active_session(pool, notifier, session_id, host_user_id).await {
@@ -260,25 +327,8 @@ impl TerminalManager {
     /// Registers a minimal live `direct` session so tests can exercise code
     /// that reads or mutates in-memory session state.
     pub async fn insert_test_session(&self, session_id: Uuid, host: Uuid) {
-        let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
-        self.sessions.lock().await.insert(
-            session_id,
-            SessionState {
-                vault_ids: vec![],
-                allowed_roles: vec![],
-                removed: std::collections::HashSet::new(),
-                host_user_id: host,
-                visibility: "direct".to_string(),
-                vault_owner_id: None,
-                participants: HashMap::new(),
-                control_holder: host,
-                pending_control_request: None,
-                tx,
-                output_history: VecDeque::new(),
-                access_changed: watch::channel(()).0,
-                direct: HashMap::new(),
-            },
-        );
+        let state = SessionState::new(host, "direct".to_string(), vec![], vec![], None, HashSet::new());
+        self.sessions.lock().await.insert(session_id, state);
     }
 }
 
@@ -458,6 +508,34 @@ mod tests {
             .await
             .unwrap();
         session_id
+    }
+
+    #[tokio::test]
+    async fn a_held_session_is_never_replaced() {
+        let (manager, session_id, host) = (TerminalManager::new(), Uuid::new_v4(), Uuid::new_v4());
+        manager.insert_test_session(session_id, host).await;
+
+        let other = SessionState::new(Uuid::new_v4(), "direct".into(), vec![], vec![], None, HashSet::new());
+
+        assert!(!manager.adopt(session_id, other).await);
+        assert_eq!(manager.sessions.lock().await[&session_id].host_user_id, host);
+    }
+
+    #[tokio::test]
+    async fn a_session_another_instance_claimed_is_dropped_without_ending_it() {
+        let pool = crate::test_pool_or_skip!();
+        let (notifier, manager) = (SyncNotifier::new(), TerminalManager::new());
+        let session_id = live_session(&pool, &manager).await;
+        crate::test_support::set_owner(&pool, session_id, Some(Uuid::new_v4())).await;
+        let mut attached = manager.sessions.lock().await[&session_id].tx.subscribe();
+        let mut events = notifier.subscribe();
+
+        manager.reconcile(&pool, &notifier, Uuid::new_v4()).await.unwrap();
+
+        assert!(!manager.sessions.lock().await.contains_key(&session_id));
+        assert_eq!(attached.try_recv().unwrap(), SESSION_ENDED_FRAME);
+        assert!(!crate::test_support::session_row(&pool, session_id).await.ended);
+        assert!(events.try_recv().is_err(), "nothing fanned out");
     }
 
     #[tokio::test]

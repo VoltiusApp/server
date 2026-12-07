@@ -24,6 +24,10 @@ impl Drain {
         self.sockets.track_future(socket)
     }
 
+    pub fn is_stopping(&self) -> bool {
+        self.token.is_cancelled()
+    }
+
     pub fn begin(&self) {
         self.token.cancel();
     }
