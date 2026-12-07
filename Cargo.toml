@@ -41,10 +41,10 @@ reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-feature
 lettre = { version = "0.11.23", default-features = false, features = ["builder", "hostname", "smtp-transport", "tokio1-rustls", "ring", "webpki-roots"] }
 dashmap = "6"
 metrics = "0.24"
+tokio-tungstenite = "0.24"
 metrics-exporter-prometheus = { version = "0.18", default-features = false }
 
 [dev-dependencies]
 # `oneshot` for driving middleware through a throwaway Router in authz tests.
 tower = { version = "0.5", features = ["util"] }
-tokio-tungstenite = "0.24"
 webauthn-authenticator-rs = { version = "0.5.5", default-features = false, features = ["softpasskey"] }

@@ -441,7 +441,7 @@ mod authz_tests {
     #[tokio::test]
     async fn auth_middleware_rejects_invalid_token() {
         let _guard = EnvLockGuard(env_lock());
-        std::env::set_var("JWT_SECRET", "ci-test-secret");
+        crate::test_support::set_jwt_secret();
         let app = Router::new()
             .route("/x", get(ok_handler))
             .layer(from_fn_with_state(dead_pool().await, auth_middleware));
@@ -463,7 +463,7 @@ mod authz_tests {
     #[tokio::test]
     async fn auth_middleware_forbids_banned_user() {
         let _guard = EnvLockGuard(env_lock());
-        std::env::set_var("JWT_SECRET", "ci-test-secret");
+        crate::test_support::set_jwt_secret();
         let pool = crate::test_pool_or_skip!();
         let user = crate::test_support::seed_user(&pool).await;
         sqlx::query("UPDATE users SET is_banned = TRUE WHERE id = $1").bind(user).execute(&pool).await.unwrap();
@@ -490,7 +490,7 @@ mod authz_tests {
     #[tokio::test]
     async fn auth_middleware_allows_valid_user() {
         let _guard = EnvLockGuard(env_lock());
-        std::env::set_var("JWT_SECRET", "ci-test-secret");
+        crate::test_support::set_jwt_secret();
         let pool = crate::test_pool_or_skip!();
         let user = crate::test_support::seed_user(&pool).await;
         let token =
@@ -516,7 +516,7 @@ mod authz_tests {
     #[tokio::test]
     async fn auth_middleware_fails_closed_when_the_session_cannot_be_checked() {
         let _guard = EnvLockGuard(env_lock());
-        std::env::set_var("JWT_SECRET", "ci-test-secret");
+        crate::test_support::set_jwt_secret();
         let token = jwt::create_access_token(
             Uuid::new_v4(),
             jwt::PlanClaims::own("pro"),

@@ -5,7 +5,8 @@ use axum::{
     },
     http::StatusCode,
     response::IntoResponse,
-    Extension, Json,
+    routing::get,
+    Extension, Json, Router,
 };
 use chrono::{Duration, Utc};
 use futures_util::{SinkExt, StreamExt};
@@ -18,6 +19,7 @@ use crate::auth::{AuthClaims, AuthUser};
 use crate::sync_notifier::{SessionCommand, SyncNotifier};
 use crate::instances::Instance;
 use crate::shutdown::Drain;
+use crate::terminal_relay::SocketIdentity;
 use crate::terminal_manager::{HostAway, Participant, SessionState, TerminalManager};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -1400,18 +1402,14 @@ pub(crate) async fn resolve_participant_handle(pool: &PgPool, user_id: Uuid) -> 
         .unwrap_or_else(|| user_id.to_string())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn ws_handler(
+pub(crate) async fn ws_handler(
     ws: WebSocketUpgrade,
     Path(session_id): Path<Uuid>,
     Query(query): Query<WsQuery>,
-    State(pool): State<PgPool>,
-    Extension(manager): Extension<TerminalManager>,
-    Extension(notifier): Extension<crate::sync_notifier::SyncNotifier>,
-    Extension(drain): Extension<Drain>,
-    Extension(instance): Extension<Arc<Instance>>,
+    Extension(owner): Extension<SessionOwner>,
 ) -> impl IntoResponse {
-    let (user_id, login_session) = match crate::auth::authenticate(&pool, &query.token).await {
+    let pool = &owner.pool;
+    let (user_id, login_session) = match crate::auth::authenticate(pool, &query.token).await {
         Ok(claims) => (claims.sub, claims.sid),
         Err(status) => {
             warn!(session_id = %session_id, %status, "WS upgrade rejected: invalid token");
@@ -1419,13 +1417,43 @@ pub async fn ws_handler(
         }
     };
 
-    let handle = resolve_participant_handle(&pool, user_id).await;
+    let who = SocketIdentity {
+        session_id,
+        user_id,
+        handle: resolve_participant_handle(pool, user_id).await,
+        login_session,
+        invite_token: query.invite_token,
+        resume: query.resume.as_deref() == Some("1"),
+    };
+    upgrade(ws, who, owner, Arrival::Direct)
+}
 
-    let resume = query.resume.as_deref() == Some("1");
-    let owner = SessionOwner { pool, manager, notifier, drain: drain.clone(), instance };
-    ws.on_upgrade(move |socket| {
-        drain.track(handle_socket(socket, session_id, user_id, login_session, handle, query.invite_token, resume, owner))
-    })
+/// The owner's end of a relay: the edge already authenticated the client and signed who it is.
+pub(crate) async fn attach_handler(
+    ws: WebSocketUpgrade,
+    Path(session_id): Path<Uuid>,
+    headers: axum::http::HeaderMap,
+    Extension(owner): Extension<SessionOwner>,
+) -> axum::response::Response {
+    let identity = headers.get(crate::terminal_relay::RELAY_HEADER).and_then(|v| v.to_str().ok());
+    let Some(who) = identity.and_then(|token| crate::terminal_relay::verify(token, session_id, Utc::now().timestamp())) else {
+        warn!(session_id = %session_id, "Relay attach refused: missing or invalid identity");
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    upgrade(ws, who, owner, Arrival::Relayed)
+}
+
+fn upgrade(ws: WebSocketUpgrade, who: SocketIdentity, owner: SessionOwner, arrival: Arrival) -> axum::response::Response {
+    let drain = owner.drain.clone();
+    ws.on_upgrade(move |socket| drain.track(handle_socket(socket, who, owner, arrival)))
+}
+
+pub(crate) fn ws_routes(owner: SessionOwner) -> Router<PgPool> {
+    Router::new().route("/v1/terminal-sessions/:id/ws", get(ws_handler)).layer(Extension(owner))
+}
+
+pub(crate) fn internal_routes(owner: SessionOwner) -> Router<PgPool> {
+    Router::new().route("/internal/terminal/:id/attach", get(attach_handler)).layer(Extension(owner))
 }
 
 // Token claims carry `is_banned` from issue time, so a ban needs this read.
@@ -1603,12 +1631,17 @@ const SNAPSHOT_REQUEST_FRAME: &str = r#"{"type":"snapshot_request"}"#;
 const CLOSE_GONE: u16 = 4404;
 const CLOSE_REFUSED: u16 = 4403;
 
-async fn end_socket<S: futures_util::Sink<Message> + Unpin>(sender: &mut S, frame: Option<&str>, close_code: Option<u16>) {
+pub(crate) async fn end_socket<S: futures_util::Sink<Message> + Unpin>(sender: &mut S, frame: Option<&str>, close_code: Option<u16>) {
     if let Some(frame) = frame {
         let _ = sender.send(Message::Text(frame.to_string())).await;
     }
     let close = close_code.map(|code| axum::extract::ws::CloseFrame { code, reason: "".into() });
     let _ = sender.send(Message::Close(close)).await;
+}
+
+/// What a draining server sends: apps that resume only need the close, older ones are told the session ended.
+pub(crate) async fn bid_restart<S: futures_util::Sink<Message> + Unpin>(sender: &mut S, resume: bool) {
+    end_socket(sender, (!resume).then_some(SERVER_RESTART_FRAME), Some(axum::extract::ws::close_code::RESTART)).await;
 }
 
 #[derive(Clone)]
@@ -1641,6 +1674,7 @@ enum Claim {
     Held,
     Retry,
     Gone,
+    Elsewhere { owner: Uuid, internal_url: String },
 }
 
 /// Takes over a live session no live instance holds and rebuilds its state.
@@ -1698,14 +1732,18 @@ async fn claim_session(owner: &SessionOwner, session_id: Uuid) -> Result<Claim, 
 
 /// A draining owner still holds the session, but its sockets are about to move: the app should retry.
 async fn unclaimable(pool: &PgPool, session_id: Uuid) -> Result<Claim, sqlx::Error> {
-    let owner_draining: Option<bool> = sqlx::query_scalar(
-        "SELECT i.draining FROM terminal_sessions ts JOIN server_instances i ON i.id = ts.owner_instance \
+    let owner: Option<(Uuid, bool, String)> = sqlx::query_as(
+        "SELECT i.id, i.draining, i.internal_url FROM terminal_sessions ts JOIN server_instances i ON i.id = ts.owner_instance \
          WHERE ts.id = $1 AND ts.ended_at IS NULL AND i.lease_until >= now()",
     )
     .bind(session_id)
     .fetch_optional(pool)
     .await?;
-    Ok(if owner_draining == Some(true) { Claim::Retry } else { Claim::Gone })
+    Ok(match owner {
+        Some((_, true, _)) => Claim::Retry,
+        Some((owner, false, internal_url)) => Claim::Elsewhere { owner, internal_url },
+        None => Claim::Gone,
+    })
 }
 
 /// Ends the state a claim built if an end or another claim took the row meanwhile.
@@ -1828,23 +1866,26 @@ async fn end_hosted_session(owner: &SessionOwner, session_id: Uuid, host: Uuid) 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn handle_socket(
-    mut socket: WebSocket,
-    session_id: Uuid,
-    user_id: Uuid,
-    login_session: Option<Uuid>,
-    handle: String,
-    invite_token: Option<String>,
-    resume: bool,
-    owner: SessionOwner,
-) {
-    let SessionOwner { pool, manager, notifier, .. } = owner.clone();
-    let stopping = owner.drain.stopping();
-    let conn = Uuid::new_v4();
+#[derive(Clone, Copy, PartialEq)]
+enum Arrival {
+    Direct,
+    Relayed,
+}
+
+async fn handle_socket(mut socket: WebSocket, who: SocketIdentity, owner: SessionOwner, arrival: Arrival) {
+    let (session_id, user_id) = (who.session_id, who.user_id);
     let refused = match claim_session(&owner, session_id).await {
         Ok(Claim::Held) => None,
-        Ok(Claim::Retry) => Some(axum::extract::ws::close_code::RESTART),
+        Ok(Claim::Elsewhere { owner: held_by, internal_url }) if arrival == Arrival::Direct => {
+            if internal_url != owner.instance.internal_url() {
+                return crate::terminal_relay::relay(socket, who, &internal_url, held_by, &owner.drain).await;
+            }
+            warn!(session_id = %session_id, instance = %owner.instance.id(), owner = %held_by, %internal_url,
+                "Session owner has this server's internal address; not relaying to itself");
+            Some(axum::extract::ws::close_code::RESTART)
+        }
+        // A relayed socket never relays onward: the app retries through the load balancer.
+        Ok(Claim::Retry | Claim::Elsewhere { .. }) => Some(axum::extract::ws::close_code::RESTART),
         Ok(Claim::Gone) => Some(CLOSE_GONE),
         Err(e) => {
             error!(error = %e, session_id = %session_id, "Failed to claim a session");
@@ -1856,6 +1897,10 @@ async fn handle_socket(
         end_socket(&mut socket, None, Some(code)).await;
         return;
     }
+    let SocketIdentity { handle, login_session, invite_token, resume, .. } = who;
+    let SessionOwner { pool, manager, notifier, .. } = owner.clone();
+    let stopping = owner.drain.stopping();
+    let conn = Uuid::new_v4();
     // Subscribed before admission so a revoke racing this join still triggers a recheck.
     let access_rx = manager.sessions.lock().await.get(&session_id).map(|s| s.access_changed.subscribe());
     let (Some(mut access_rx), Some(Admission { authorized, host_user_id, vault_owner_id, .. })) = (
@@ -1974,8 +2019,7 @@ async fn handle_socket(
                 tokio::select! {
                     biased;
                     () = &mut stopping => {
-                        let farewell = (!resume).then_some(SERVER_RESTART_FRAME);
-                        end_socket(&mut ws_sender, farewell, Some(axum::extract::ws::close_code::RESTART)).await;
+                        bid_restart(&mut ws_sender, resume).await;
                         break;
                     }
                     () = &mut signed_out => {
@@ -4502,10 +4546,9 @@ mod live_revoke_tests {
     use crate::sync_notifier::SyncNotifier;
     use crate::test_pool_or_skip;
     use crate::test_support::{
-        add_member, eventually, member_with_role, seed_session, seed_team, seed_user, session_row, set_owner, set_user_tier,
-        SessionRow,
+        add_member, eventually, member_with_role, seed_session, seed_team, seed_user, serve_terminals, session_bus, session_row,
+        set_owner, set_user_tier, two_instances, SessionRow, TerminalServer,
     };
-    use axum::{routing::get, Router};
     use crate::shutdown::Drain;
     use tokio_tungstenite::tungstenite::Message as WsMessage;
 
@@ -4513,14 +4556,7 @@ mod live_revoke_tests {
 
     /// A notifier whose commands reach `manager`, as the owner's bus consumer delivers them.
     fn bus(pool: &PgPool, manager: &TerminalManager) -> SyncNotifier {
-        bus_as(pool, manager, Uuid::new_v4())
-    }
-
-    /// Its reconcile drops held sessions owned by anyone but `own`: a session owned by the server must use only that server's bus.
-    fn bus_as(pool: &PgPool, manager: &TerminalManager, own: Uuid) -> SyncNotifier {
-        let notifier = SyncNotifier::new();
-        crate::terminal_manager::spawn_session_events(&notifier, manager.clone(), pool.clone(), own);
-        notifier
+        session_bus(pool, manager, Uuid::new_v4())
     }
 
     async fn serve(pool: PgPool, manager: TerminalManager) -> (std::net::SocketAddr, Drain) {
@@ -4528,18 +4564,8 @@ mod live_revoke_tests {
     }
 
     async fn serve_on(pool: PgPool, manager: TerminalManager, instance: Arc<Instance>) -> (std::net::SocketAddr, Drain) {
-        let drain = Drain::new();
-        let app = Router::new()
-            .route("/v1/terminal-sessions/:id/ws", get(ws_handler))
-            .layer(Extension(bus_as(&pool, &manager, instance.id())))
-            .layer(Extension(manager))
-            .layer(Extension(drain.clone()))
-            .layer(Extension(instance))
-            .with_state(pool);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (addr, drain)
+        let server = serve_terminals(&pool, manager, |_| instance).await;
+        (server.public, server.drain)
     }
 
     async fn try_connect(addr: std::net::SocketAddr, session_id: Uuid, user: Uuid) -> Option<Client> {
@@ -5333,7 +5359,11 @@ mod live_revoke_tests {
 
     /// Text frames up to the server's close, and its code; `None` when the connection just ends.
     async fn until_closed(ws: &mut Client) -> (Vec<serde_json::Value>, Option<u16>) {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        closed_within(ws, std::time::Duration::from_secs(5)).await
+    }
+
+    async fn closed_within(ws: &mut Client, within: std::time::Duration) -> (Vec<serde_json::Value>, Option<u16>) {
+        tokio::time::timeout(within, async {
             let mut seen = Vec::new();
             while let Some(Ok(frame)) = ws.next().await {
                 match frame {
@@ -5510,22 +5540,261 @@ mod live_revoke_tests {
         assert_eq!(session_row(&pool, r.session_id).await, RELEASED);
     }
 
+    struct Relayed {
+        a: TerminalServer,
+        b: TerminalServer,
+        host: Uuid,
+        mate: Uuid,
+        other: Uuid,
+        session_id: Uuid,
+    }
+
+    /// A session instance A owns and holds, two invitees, and a second live instance B that holds nothing.
+    async fn session_on_a(pool: &PgPool) -> Relayed {
+        let (a, b) = two_instances(pool).await;
+        let (host, mate, team) = host_and_mate(pool).await;
+        let other = seed_user(pool).await;
+        let session_id = direct_session_rows(pool, &[team], host, mate).await;
+        add_member(pool, team, other).await;
+        invite(pool, &TerminalManager::new(), session_id, host, other).await;
+        a.manager.insert_test_session(session_id, host).await;
+        set_owner(pool, session_id, Some(a.instance.id())).await;
+        Relayed { a, b, host, mate, other, session_id }
+    }
+
+    async fn participant_instance(pool: &PgPool, session_id: Uuid, user: Uuid) -> Option<Uuid> {
+        sqlx::query_scalar::<_, Option<Uuid>>(
+            "SELECT instance_id FROM terminal_session_participants WHERE session_id = $1 AND user_id = $2",
+        )
+        .bind(session_id)
+        .bind(user)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+        .flatten()
+    }
+
+    async fn holds_participant(server: &TerminalServer, session_id: Uuid, user: Uuid) -> bool {
+        server.manager.sessions.lock().await.get(&session_id).is_some_and(|s| s.participants.contains_key(&user))
+    }
+
+    fn identity(session_id: Uuid, user_id: Uuid) -> SocketIdentity {
+        SocketIdentity { session_id, user_id, handle: "relayed".into(), login_session: None, invite_token: None, resume: false }
+    }
+
+    fn signed(who: &SocketIdentity) -> String {
+        crate::terminal_relay::sign(who, Utc::now().timestamp())
+    }
+
+    async fn attach(addr: std::net::SocketAddr, session_id: Uuid, identity: Option<String>) -> Result<Client, u16> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut request = format!("ws://{addr}/internal/terminal/{session_id}/attach").into_client_request().unwrap();
+        if let Some(identity) = identity {
+            request.headers_mut().insert(crate::terminal_relay::RELAY_HEADER, identity.parse().unwrap());
+        }
+        match tokio_tungstenite::connect_async(request).await {
+            Ok((ws, _)) => Ok(ws),
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => Err(response.status().as_u16()),
+            Err(e) => panic!("attach failed below HTTP: {e}"),
+        }
+    }
+
     #[tokio::test]
-    async fn a_session_on_a_draining_server_asks_the_app_to_retry_and_one_on_a_live_server_is_gone() {
+    async fn the_internal_attach_refuses_a_bad_identity_with_401_before_upgrading() {
         let pool = test_pool_or_skip!();
-        let r = released_session(&pool, TerminalManager::new()).await;
-        let draining = crate::instances::register(&pool, "http://draining:8081".into()).await;
-        draining.mark_draining(&pool).await;
-        let running = crate::instances::register(&pool, "http://running:8081".into()).await;
+        let r = session_on_a(&pool).await;
+        let who = identity(r.session_id, r.mate);
+        let tampered = format!("x{}", signed(&who));
+        let elsewhere = signed(&identity(Uuid::new_v4(), r.mate));
 
-        set_owner(&pool, r.session_id, Some(draining.id())).await;
-        let on_draining = refusal(r.addr, r.session_id, r.host, RESUME).await;
-        set_owner(&pool, r.session_id, Some(running.id())).await;
-        let on_running = refusal(r.addr, r.session_id, r.host, RESUME).await;
+        for bad in [None, Some(tampered), Some(elsewhere), Some("not-an-identity".to_string())] {
+            assert_eq!(attach(r.a.internal, r.session_id, bad).await.err(), Some(401));
+        }
+        assert!(!holds_participant(&r.a, r.session_id, r.mate).await);
+        let mut ws = attach(r.a.internal, r.session_id, Some(signed(&who))).await.expect("a signed identity upgrades");
+        next_of_type(&mut ws, "participant_list").await.expect("and joins like a direct socket");
+    }
 
-        draining.deregister(&pool).await;
-        running.deregister(&pool).await;
-        assert_eq!((on_draining, on_running), (Some(1012), Some(4404)));
+    #[tokio::test]
+    async fn an_internal_attach_for_a_session_not_held_here_never_relays() {
+        let pool = test_pool_or_skip!();
+        let r = session_on_a(&pool).await;
+
+        let mut held_by_a = attach(r.b.internal, r.session_id, Some(signed(&identity(r.session_id, r.mate)))).await.unwrap();
+        let unknown = Uuid::new_v4();
+        let mut unknown_ws = attach(r.b.internal, unknown, Some(signed(&identity(unknown, r.mate)))).await.unwrap();
+
+        assert_eq!(until_closed(&mut held_by_a).await, (vec![], Some(1012)), "retry through the load balancer");
+        assert_eq!(until_closed(&mut unknown_ws).await.1, Some(4404));
+        assert!(!holds_participant(&r.a, r.session_id, r.mate).await, "B never relayed it to A");
+        assert!(r.b.manager.sessions.lock().await.is_empty(), "nor claimed it");
+    }
+
+    #[tokio::test]
+    async fn a_guest_on_another_instance_joins_through_the_relay() {
+        let pool = test_pool_or_skip!();
+        let r = session_on_a(&pool).await;
+        let mut host_ws = connect(r.a.public, r.session_id, r.host).await;
+
+        let mut mate_ws = connect(r.b.public, r.session_id, r.mate).await;
+
+        while next_of_type(&mut host_ws, "participant_joined").await.unwrap()["user_id"] != r.mate.to_string() {}
+        assert_still_relayed(&mut host_ws, &mut mate_ws).await;
+        send_json(&mut mate_ws, serde_json::json!({"type": "request_control"})).await;
+        next_of_type(&mut host_ws, "control_update").await.expect("the guest's frames reach the host");
+        assert_eq!(participant_instance(&pool, r.session_id, r.mate).await, Some(r.a.instance.id()));
+        assert!(r.b.manager.sessions.lock().await.is_empty(), "the edge holds nothing");
+    }
+
+    #[tokio::test]
+    async fn the_owner_ending_the_session_reaches_a_relayed_guest() {
+        let pool = test_pool_or_skip!();
+        let r = session_on_a(&pool).await;
+        let mut host_ws = connect(r.a.public, r.session_id, r.host).await;
+        let mut relayed = connect(r.b.public, r.session_id, r.mate).await;
+        let mut direct = connect(r.a.public, r.session_id, r.other).await;
+
+        host_ws.close(None).await.unwrap();
+
+        let relayed_end = next_of_type(&mut relayed, "session_ended").await.expect("the relayed guest is told");
+        assert_eq!(Some(relayed_end), next_of_type(&mut direct, "session_ended").await, "as a direct guest is");
+    }
+
+    #[tokio::test]
+    async fn an_owner_drain_closes_relayed_old_clients_with_server_restart_and_resume_clients_with_1012() {
+        let pool = test_pool_or_skip!();
+        let r = session_on_a(&pool).await;
+        let _host_ws = connect_resuming(r.a.public, r.session_id, r.host).await;
+        let mut old = connect(r.b.public, r.session_id, r.mate).await;
+        let mut resuming = connect_resuming(r.b.public, r.session_id, r.other).await;
+
+        r.a.drain.begin();
+
+        assert_drain_closes(&mut old, &mut resuming).await;
+    }
+
+    #[tokio::test]
+    async fn an_edge_drain_closes_its_relayed_clients_like_an_owner_would() {
+        let pool = test_pool_or_skip!();
+        let r = session_on_a(&pool).await;
+        let _host_ws = connect_resuming(r.a.public, r.session_id, r.host).await;
+        let mut old = connect(r.b.public, r.session_id, r.mate).await;
+        let mut resuming = connect_resuming(r.b.public, r.session_id, r.other).await;
+
+        r.b.drain.begin();
+
+        assert_drain_closes(&mut old, &mut resuming).await;
+        let (a, session_id, mate, other) = (&r.a, r.session_id, r.mate, r.other);
+        eventually("the owner sees both relayed sockets leave", || async move {
+            !holds_participant(a, session_id, mate).await && !holds_participant(a, session_id, other).await
+        })
+        .await;
+        assert!(holds_participant(&r.a, r.session_id, r.host).await, "and keeps the session for its host");
+    }
+
+    async fn assert_drain_closes(old: &mut Client, resuming: &mut Client) {
+        let (frames, code) = until_closed(old).await;
+        assert_eq!((frames.last().map(|f| f["reason"].clone()), code), (Some("server_restart".into()), Some(1012)));
+        let (frames, code) = until_closed(resuming).await;
+        assert_eq!(code, Some(1012));
+        assert!(frames.iter().all(|f| f["type"] != "session_ended"), "a resuming app is not told it ended: {frames:?}");
+    }
+
+    #[tokio::test]
+    async fn a_refusal_on_the_owner_reaches_the_relayed_client_unchanged() {
+        let pool = test_pool_or_skip!();
+        let r = session_on_a(&pool).await;
+        let stranger = seed_user(&pool).await;
+
+        assert_eq!(refusal(r.b.public, r.session_id, stranger, "").await, Some(4403));
+        assert_eq!(r.a.attaches(), 1, "the owner refused it through the relay");
+    }
+
+    /// The code a mate's socket on B gets for the session once a live instance at `internal_url` owns it.
+    async fn close_for_owner_at(pool: &PgPool, r: &Relayed, internal_url: String) -> Option<u16> {
+        let elsewhere = crate::instances::register(pool, internal_url).await;
+        set_owner(pool, r.session_id, Some(elsewhere.id())).await;
+        let mut ws = open(r.b.public, r.session_id, r.mate, "").await;
+        let code = closed_within(&mut ws, std::time::Duration::from_secs(10)).await.1;
+        elsewhere.deregister(pool).await;
+        code
+    }
+
+    #[tokio::test]
+    async fn a_relay_to_an_unreachable_owner_closes_the_client_with_1012() {
+        let pool = test_pool_or_skip!();
+        let r = session_on_a(&pool).await;
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+
+        assert_eq!(close_for_owner_at(&pool, &r, format!("http://{closed}")).await, Some(1012));
+    }
+
+    #[tokio::test]
+    async fn a_relay_to_an_owner_that_never_answers_gives_up_after_5_s() {
+        let pool = test_pool_or_skip!();
+        let r = session_on_a(&pool).await;
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let started = std::time::Instant::now();
+
+        let code = close_for_owner_at(&pool, &r, format!("http://{}", silent.local_addr().unwrap())).await;
+
+        assert_eq!(code, Some(1012));
+        assert!(started.elapsed() >= std::time::Duration::from_millis(4900), "after the connect timeout");
+    }
+
+    #[tokio::test]
+    async fn an_owner_with_this_servers_internal_address_is_not_relayed_to() {
+        let pool = test_pool_or_skip!();
+        let r = session_on_a(&pool).await;
+
+        let code = close_for_owner_at(&pool, &r, r.b.instance.internal_url().to_string()).await;
+
+        assert_eq!(code, Some(1012));
+        assert_eq!((r.a.attaches(), r.b.attaches()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn an_owner_dying_drops_its_relayed_clients_at_once() {
+        let pool = test_pool_or_skip!();
+        let r = session_on_a(&pool).await;
+        let _host_ws = connect(r.a.public, r.session_id, r.host).await;
+        let mut mate_ws = connect(r.b.public, r.session_id, r.mate).await;
+
+        r.a.sever();
+
+        assert_eq!(until_closed(&mut mate_ws).await.1, None, "dropped without a close frame, as the owner's leg was");
+    }
+
+    #[tokio::test]
+    async fn an_edge_drain_closes_the_owner_leg_of_a_client_that_stopped_reading() {
+        let pool = test_pool_or_skip!();
+        let r = session_on_a(&pool).await;
+        let mut host_ws = connect(r.a.public, r.session_id, r.host).await;
+        let _stalled = connect(r.b.public, r.session_id, r.mate).await;
+        let chunk = "x".repeat(64 * 1024);
+        for _ in 0..1024 {
+            send_json(&mut host_ws, serde_json::json!({"type": "output", "data": chunk})).await;
+        }
+
+        r.b.drain.begin();
+
+        let (a, session_id, mate) = (&r.a, r.session_id, r.mate);
+        eventually("the owner drops the stalled relayed participant", || async move {
+            !holds_participant(a, session_id, mate).await
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_draining_owner_is_not_relayed_to() {
+        let pool = test_pool_or_skip!();
+        let r = session_on_a(&pool).await;
+        let _host_ws = connect(r.a.public, r.session_id, r.host).await;
+
+        r.a.instance.mark_draining(&pool).await;
+
+        assert_eq!(refusal(r.b.public, r.session_id, r.mate, "").await, Some(1012));
+        assert!(!holds_participant(&r.a, r.session_id, r.mate).await);
     }
 
     #[tokio::test]

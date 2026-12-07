@@ -39,13 +39,22 @@ impl Instance {
 
     #[cfg(test)]
     pub(crate) fn renewed(renewed_at: Option<Instant>) -> Arc<Self> {
-        let instance = Self::new("http://test:8081".into());
+        let instance = Self::serving("http://test:8081".into());
         *instance.renewed_at.lock().unwrap() = renewed_at;
-        Arc::new(instance)
+        instance
+    }
+
+    #[cfg(test)]
+    pub(crate) fn serving(internal_url: String) -> Arc<Self> {
+        Arc::new(Self::new(internal_url))
     }
 
     pub fn id(&self) -> Uuid {
         self.id
+    }
+
+    pub fn internal_url(&self) -> &str {
+        &self.internal_url
     }
 
     pub fn is_draining(&self) -> bool {

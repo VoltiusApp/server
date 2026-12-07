@@ -1332,7 +1332,7 @@ mod handler_tests {
             } else {
                 crate::test_support::BillingMode::hosted()
             };
-            std::env::set_var("JWT_SECRET", "ci-test-secret");
+            crate::test_support::set_jwt_secret();
             EnvGuard(billing)
         }
     }
@@ -2208,7 +2208,7 @@ mod handler_tests {
         let pool = test_pool_or_skip!();
         use crate::sync_notifier::SyncEvent;
         let (uid, here, elsewhere) = signed_in_twice(&pool).await;
-        let legacy = crate::auth::jwt::tests::legacy_token(uid, "refresh", "ci-test-secret");
+        let legacy = crate::auth::jwt::tests::legacy_token(uid, "refresh", crate::test_support::TEST_JWT_SECRET);
         let notifier = SyncNotifier::new();
         let mut events = notifier.subscribe();
 
@@ -2345,7 +2345,7 @@ mod handler_tests {
         let _env = EnvGuard::new(true);
         let pool = test_pool_or_skip!();
         let uid = seed_user_with_credentials(&pool, Uuid::new_v4(), "auth-key-secret").await;
-        let legacy = crate::auth::jwt::tests::legacy_token(uid, "refresh", "ci-test-secret");
+        let legacy = crate::auth::jwt::tests::legacy_token(uid, "refresh", crate::test_support::TEST_JWT_SECRET);
 
         assert!(refresh_with(&pool, &legacy).await.is_ok());
         reset_sessions(&pool, uid, CurrentSession(None)).await.expect("bump");
@@ -2357,7 +2357,7 @@ mod handler_tests {
         let _env = EnvGuard::new(true);
         let pool = test_pool_or_skip!();
         let uid = seed_user_with_credentials(&pool, Uuid::new_v4(), "auth-key-secret").await;
-        let legacy = crate::auth::jwt::tests::legacy_token(uid, "refresh", "ci-test-secret");
+        let legacy = crate::auth::jwt::tests::legacy_token(uid, "refresh", crate::test_support::TEST_JWT_SECRET);
 
         let old_client = refresh_as(&pool, &legacy, None).await.expect("refresh ok");
         assert!(old_client.refresh_token.is_none());
