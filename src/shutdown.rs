@@ -28,19 +28,24 @@ impl Drain {
         self.token.cancel();
     }
 
-    pub async fn serve(self, server: impl Future<Output = std::io::Result<()>>, grace: Duration) {
-        tokio::spawn({
-            let drain = self.clone();
-            async move {
-                stop_signal().await;
-                info!(
-                    grace_secs = grace.as_secs(),
-                    "Stop signal received, draining connections"
-                );
-                drain.begin();
-            }
-        });
+    pub async fn stop_after(
+        &self,
+        signal: impl Future<Output = ()>,
+        announce: impl Future<Output = ()>,
+        delay: Duration,
+    ) {
+        signal.await;
+        info!(delay_secs = delay.as_secs(), "Stop signal received, reporting not ready");
+        let until = tokio::time::Instant::now() + delay;
+        if tokio::time::timeout(delay, announce).await.is_err() {
+            warn!("Draining was not recorded in time; stopping anyway");
+        }
+        tokio::time::sleep_until(until).await;
+        info!("Draining connections");
+        self.begin();
+    }
 
+    pub async fn serve(self, server: impl Future<Output = std::io::Result<()>>, grace: Duration) {
         let drained = async {
             if let Err(error) = server.await {
                 error!(%error, "Server exited with an error");
@@ -60,7 +65,7 @@ impl Drain {
     }
 }
 
-async fn stop_signal() {
+pub async fn stop_signal() {
     let interrupt = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -87,6 +92,48 @@ async fn stop_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    #[tokio::test(start_paused = true)]
+    async fn an_announce_that_hangs_still_stops_after_the_delay() {
+        let drain = Drain::new();
+        tokio::spawn({
+            let drain = drain.clone();
+            async move {
+                drain
+                    .stop_after(async {}, std::future::pending(), Duration::from_secs(3))
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(3) + Duration::from_millis(10)).await;
+        assert!(drain.token.is_cancelled());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn announces_then_waits_the_delay_before_stopping() {
+        let drain = Drain::new();
+        let announced = Arc::new(AtomicBool::new(false));
+        let flag = announced.clone();
+        let stopper = tokio::spawn({
+            let drain = drain.clone();
+            async move {
+                drain
+                    .stop_after(
+                        async {},
+                        async move { flag.store(true, Ordering::SeqCst) },
+                        Duration::from_secs(3),
+                    )
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(announced.load(Ordering::SeqCst));
+        assert!(!drain.token.is_cancelled());
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        stopper.await.unwrap();
+        assert!(drain.token.is_cancelled());
+    }
 
     #[tokio::test]
     async fn waits_for_tracked_sockets_once_the_server_returns() {

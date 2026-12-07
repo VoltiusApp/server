@@ -73,6 +73,36 @@ The Instatus monitor for the server must point at `https://api.voltius.app/healt
 is completely unreachable. This repoint is an operator action in the Instatus dashboard; nothing
 in this repo does it.
 
+## `/ready`
+
+`GET /ready` (`src/routes/health.rs`) is for a load balancer deciding whether to route to this
+instance. It is neither the container healthcheck nor the Instatus probe. It answers 200 with
+`{"ready": true, "instance": "<id>"}`, or 503 with `{"ready": false, "reason": ...}`, checking in
+this order:
+
+- `draining`: the process received SIGTERM. It keeps serving for `READY_DRAIN_DELAY_SECS`
+  (default 3), then stops accepting connections and waits up to `SHUTDOWN_GRACE_SECS`.
+- `lease`: its row in `server_instances` has not been renewed for 15 s, usually because Postgres
+  was unreachable. It recovers on the next successful renewal, without a restart.
+- `database`: `SELECT 1` failed.
+
+## Instance registry
+
+Each server process inserts a row in `server_instances` at boot (random `id`, its
+`internal_url`, `started_at`), renews `lease_until` every 5 s for 15 s, sets `draining` on SIGTERM
+and deletes its row on a clean exit. A row whose lease ran out belongs to a process that crashed or
+was killed; it is deleted an hour after expiry. To read it:
+
+```sh
+docker exec voltius-db sh -c "PGOPTIONS='-c default_transaction_read_only=on' psql -U voltius -d voltius \
+  -c 'SELECT id, internal_url, started_at, lease_until > now() AS live, draining FROM server_instances'"
+```
+
+Periodic jobs (the daily retention run, the 60 s team reconcile, the instance sweep) each take a
+Postgres advisory lock (`src/jobs.rs`), so two instances never run the same job at the same time.
+Each instance still keeps its own schedule, so with N instances a job runs about N times per
+period; every job is idempotent.
+
 ## The heartbeat
 
 `voltius-backup-watch` (service `backup-watch` in `compose.db.yml`) loops every
