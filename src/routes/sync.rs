@@ -313,8 +313,9 @@ pub async fn sync_stream(
 
     let rx = notifier.subscribe();
 
-    let events = BroadcastStream::new(rx).take_while(move |msg| {
-        !matches!(msg, Ok(SyncEvent::LoginSessionsEnded { user_id: uid, ended }) if *uid == user_id && ended.covers(current.0))
+    let events = BroadcastStream::new(rx).take_while(move |msg| match msg {
+        Ok(event) => stream_continues(event, user_id, current.0),
+        Err(_) => true,
     });
 
     let stream = events.filter_map(move |msg| {
@@ -365,6 +366,32 @@ pub async fn sync_stream(
             .interval(Duration::from_secs(30))
             .text("heartbeat"),
     )
+}
+
+fn stream_continues(event: &SyncEvent, user_id: Uuid, session: Option<Uuid>) -> bool {
+    match event {
+        SyncEvent::LoginSessionsEnded { user_id: uid, ended } => *uid != user_id || !ended.covers(session),
+        SyncEvent::ListenerLost => false,
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    use crate::sync_notifier::EndedSessions;
+
+    #[test]
+    fn the_stream_ends_on_listener_loss_and_on_its_own_sign_out_only() {
+        let (user, other, session) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        assert!(!stream_continues(&SyncEvent::ListenerLost, user, Some(session)));
+        assert!(!stream_continues(&SyncEvent::ListenerLost, user, None));
+        let ended = |user_id| SyncEvent::LoginSessionsEnded { user_id, ended: EndedSessions::One(session) };
+        assert!(!stream_continues(&ended(user), user, Some(session)));
+        assert!(stream_continues(&ended(other), user, Some(session)));
+        assert!(stream_continues(&SyncEvent::AccessChanged { team: None }, user, Some(session)));
+        assert!(stream_continues(&SyncEvent::PlanChanged { user_id: user }, user, Some(session)));
+    }
 }
 
 #[cfg(test)]

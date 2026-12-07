@@ -164,13 +164,20 @@ impl SyncNotifier {
     }
 
     /// Resolves once `session` is signed out; never for a connection without one.
-    pub fn signed_out(&self, user_id: Uuid, session: Option<Uuid>) -> impl std::future::Future<Output = ()> {
+    pub fn signed_out(&self, pool: PgPool, user_id: Uuid, session: Option<Uuid>) -> impl std::future::Future<Output = ()> {
         let mut rx = self.subscribe();
         async move {
             loop {
                 match rx.recv().await {
                     Ok(SyncEvent::LoginSessionsEnded { user_id: uid, ended }) if uid == user_id && ended.covers(session) => {
                         return
+                    }
+                    Ok(SyncEvent::ListenerLost) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if let Some(session) = session {
+                            if let Ok(false) = crate::login_sessions::is_live(&pool, user_id, session).await {
+                                return;
+                            }
+                        }
                     }
                     Err(broadcast::error::RecvError::Closed) => std::future::pending::<()>().await,
                     _ => {}
@@ -579,5 +586,37 @@ mod tests {
         notifier.notify_plan_changed(user);
         assert!(next_plan_change(&mut rx, user).await);
         assert!(notifier.is_listening());
+    }
+
+    async fn signed_out_after_listener_loss(pool: &PgPool, session: Option<Uuid>, user: Uuid) -> bool {
+        let notifier = SyncNotifier::new();
+        let waiting = tokio::spawn(notifier.signed_out(pool.clone(), user, session));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        notifier.inject(SyncEvent::ListenerLost);
+        tokio::time::timeout(Duration::from_secs(2), waiting).await.is_ok()
+    }
+
+    #[tokio::test]
+    async fn signed_out_resolves_after_listener_loss_when_the_session_ended() {
+        let pool = test_pool_or_skip!();
+        let user = seed_user(&pool).await;
+        let session = crate::login_sessions::open(&pool, user, &crate::login_sessions::Device::default()).await.unwrap();
+        crate::login_sessions::end(&pool, user, session).await.unwrap();
+        assert!(signed_out_after_listener_loss(&pool, Some(session), user).await);
+    }
+
+    #[tokio::test]
+    async fn signed_out_stays_pending_after_listener_loss_for_a_live_session() {
+        let pool = test_pool_or_skip!();
+        let user = seed_user(&pool).await;
+        let session = crate::login_sessions::open(&pool, user, &crate::login_sessions::Device::default()).await.unwrap();
+        assert!(!signed_out_after_listener_loss(&pool, Some(session), user).await);
+    }
+
+    #[tokio::test]
+    async fn signed_out_never_resolves_for_a_pre_session_token() {
+        let pool = test_pool_or_skip!();
+        let user = seed_user(&pool).await;
+        assert!(!signed_out_after_listener_loss(&pool, None, user).await);
     }
 }

@@ -3,6 +3,7 @@ use std::{collections::{HashMap, VecDeque}, sync::Arc};
 use tokio::sync::{broadcast, mpsc, watch, Mutex};
 use uuid::Uuid;
 use serde::Serialize;
+use crate::sync_notifier::{SyncEvent, SyncNotifier};
 
 pub const BROADCAST_CAPACITY: usize = 512;
 /// Maximum number of encrypted output messages kept per session for late-join replay.
@@ -127,16 +128,32 @@ fn recheck_scope(path: &str) -> Option<Option<Uuid>> {
 }
 
 pub async fn recheck_sessions_after_access_write(
-    Extension(manager): Extension<TerminalManager>,
+    Extension(notifier): Extension<SyncNotifier>,
     req: Request,
     next: Next,
 ) -> Response {
     let scope = (!req.method().is_safe()).then(|| recheck_scope(req.uri().path())).flatten();
     let res = next.run(req).await;
     if let Some(team) = scope.filter(|_| res.status().is_success()) {
-        manager.recheck_sessions(team).await;
+        notifier.notify_access_changed(team);
     }
     res
+}
+
+pub fn spawn_access_rechecks(notifier: &SyncNotifier, manager: TerminalManager) {
+    let mut events = notifier.subscribe();
+    tokio::spawn(async move {
+        loop {
+            match events.recv().await {
+                Ok(SyncEvent::AccessChanged { team }) => manager.recheck_sessions(team).await,
+                Ok(SyncEvent::ListenerLost) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                    manager.recheck_sessions(None).await
+                }
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -189,13 +206,22 @@ mod tests {
         state.access_changed.subscribe()
     }
 
-    async fn send(manager: &TerminalManager, method: Method, path: &str, status: StatusCode) {
+    async fn access_events(method: Method, path: &str, status: StatusCode) -> Vec<Option<Uuid>> {
+        let notifier = SyncNotifier::new();
+        let mut events = notifier.subscribe();
         let app = Router::new()
             .fallback(move || async move { status })
             .layer(from_fn(recheck_sessions_after_access_write))
-            .layer(Extension(manager.clone()));
+            .layer(Extension(notifier));
         let req = Request::builder().method(method).uri(path).body(Body::empty()).unwrap();
         app.oneshot(req).await.unwrap();
+        let mut teams = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let SyncEvent::AccessChanged { team } = event {
+                teams.push(team);
+            }
+        }
+        teams
     }
 
     #[test]
@@ -209,50 +235,67 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_successful_team_write_rechecks_only_that_teams_sessions() {
-        let manager = TerminalManager::new();
-        let (team, other) = (Uuid::new_v4(), Uuid::new_v4());
-        let edited = vault_session(&manager, team).await;
-        let untouched = vault_session(&manager, other).await;
-
-        send(&manager, Method::PATCH, &format!("/v1/teams/{team}/roles/{}", Uuid::new_v4()), StatusCode::OK).await;
-
-        assert!(edited.has_changed().unwrap());
-        assert!(!untouched.has_changed().unwrap());
-    }
-
-    #[tokio::test]
-    async fn reads_failed_writes_and_teamless_paths_recheck_nothing() {
-        let manager = TerminalManager::new();
+    async fn a_successful_team_write_announces_that_team_only() {
         let team = Uuid::new_v4();
-        let rx = vault_session(&manager, team).await;
-        let role_path = format!("/v1/teams/{team}/roles/{}", Uuid::new_v4());
-
-        send(&manager, Method::GET, &role_path, StatusCode::OK).await;
-        send(&manager, Method::PATCH, &role_path, StatusCode::FORBIDDEN).await;
-        send(&manager, Method::PATCH, "/v1/teams", StatusCode::OK).await;
-        send(&manager, Method::GET, &format!("/v1/admin/users/{}", Uuid::new_v4()), StatusCode::OK).await;
-        send(&manager, Method::PUT, "/v1/auth/email", StatusCode::OK).await;
-
-        assert!(!rx.has_changed().unwrap());
+        let path = format!("/v1/teams/{team}/roles/{}", Uuid::new_v4());
+        assert_eq!(access_events(Method::PATCH, &path, StatusCode::OK).await, vec![Some(team)]);
     }
 
     #[tokio::test]
-    async fn account_writes_recheck_every_session() {
-        let manager = TerminalManager::new();
+    async fn reads_failed_writes_and_teamless_paths_announce_nothing() {
+        let team = Uuid::new_v4();
+        let role_path = format!("/v1/teams/{team}/roles/{}", Uuid::new_v4());
+        for (method, path, status) in [
+            (Method::GET, role_path.clone(), StatusCode::OK),
+            (Method::PATCH, role_path, StatusCode::FORBIDDEN),
+            (Method::PATCH, "/v1/teams".to_string(), StatusCode::OK),
+            (Method::GET, format!("/v1/admin/users/{}", Uuid::new_v4()), StatusCode::OK),
+            (Method::PUT, "/v1/auth/email".to_string(), StatusCode::OK),
+        ] {
+            assert!(access_events(method.clone(), &path, status).await.is_empty(), "{method} {path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn account_writes_announce_every_session() {
         let user = Uuid::new_v4();
         for (method, path) in [
             (Method::POST, format!("/v1/admin/users/{user}/ban")),
             (Method::DELETE, format!("/v1/admin/users/{user}")),
             (Method::DELETE, "/v1/auth/account".to_string()),
         ] {
-            let a = vault_session(&manager, Uuid::new_v4()).await;
-            let b = vault_session(&manager, Uuid::new_v4()).await;
-
-            send(&manager, method.clone(), &path, StatusCode::NO_CONTENT).await;
-
-            assert!(a.has_changed().unwrap() && b.has_changed().unwrap(), "{method} {path}");
+            assert_eq!(access_events(method.clone(), &path, StatusCode::NO_CONTENT).await, vec![None], "{method} {path}");
         }
+    }
+
+    async fn changed_within(rx: &mut watch::Receiver<()>) -> bool {
+        tokio::time::timeout(std::time::Duration::from_secs(2), rx.changed()).await.is_ok()
+    }
+
+    #[tokio::test]
+    async fn access_changed_events_recheck_the_named_team_only() {
+        let (notifier, manager) = (SyncNotifier::new(), TerminalManager::new());
+        let (team, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut edited = vault_session(&manager, team).await;
+        let untouched = vault_session(&manager, other).await;
+        spawn_access_rechecks(&notifier, manager.clone());
+
+        notifier.notify_access_changed(Some(team));
+
+        assert!(changed_within(&mut edited).await);
+        assert!(!untouched.has_changed().unwrap());
+    }
+
+    #[tokio::test]
+    async fn listener_loss_rechecks_every_session() {
+        let (notifier, manager) = (SyncNotifier::new(), TerminalManager::new());
+        let mut a = vault_session(&manager, Uuid::new_v4()).await;
+        let mut b = vault_session(&manager, Uuid::new_v4()).await;
+        spawn_access_rechecks(&notifier, manager.clone());
+
+        notifier.inject(SyncEvent::ListenerLost);
+
+        assert!(changed_within(&mut a).await && changed_within(&mut b).await);
     }
 
     #[tokio::test]

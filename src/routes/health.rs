@@ -10,6 +10,7 @@ use serde_json::json;
 use sqlx::PgPool;
 
 use crate::instances::Instance;
+use crate::sync_notifier::SyncNotifier;
 
 pub async fn health() -> &'static str {
     "ok\n"
@@ -36,7 +37,11 @@ pub async fn health_deep(State(pool): State<PgPool>) -> Response {
     }
 }
 
-pub async fn ready(State(pool): State<PgPool>, Extension(instance): Extension<Arc<Instance>>) -> Response {
+pub async fn ready(
+    State(pool): State<PgPool>,
+    Extension(instance): Extension<Arc<Instance>>,
+    Extension(notifier): Extension<SyncNotifier>,
+) -> Response {
     let not_ready = |reason: &str| {
         (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "ready": false, "reason": reason }))).into_response()
     };
@@ -45,6 +50,9 @@ pub async fn ready(State(pool): State<PgPool>, Extension(instance): Extension<Ar
     }
     if !instance.lease_is_fresh() {
         return not_ready("lease");
+    }
+    if !notifier.is_listening() {
+        return not_ready("listener");
     }
     if sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&pool).await.is_err() {
         return not_ready("database");
@@ -131,9 +139,14 @@ mod tests {
     }
 
     async fn ready_response(pool: PgPool, instance: Arc<Instance>) -> (StatusCode, serde_json::Value) {
+        ready_with(pool, instance, SyncNotifier::new()).await
+    }
+
+    async fn ready_with(pool: PgPool, instance: Arc<Instance>, notifier: SyncNotifier) -> (StatusCode, serde_json::Value) {
         let app = Router::new()
             .route("/ready", get(ready))
             .layer(Extension(instance))
+            .layer(Extension(notifier))
             .with_state(pool);
         let resp = app
             .oneshot(Request::builder().uri("/ready").body(Body::empty()).unwrap())
@@ -171,6 +184,30 @@ mod tests {
         let (status, body) = ready_response(pool, Instance::renewed(None)).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body["reason"], "lease");
+    }
+
+    #[tokio::test]
+    async fn ready_is_503_while_the_listener_is_down() {
+        let pool = crate::test_pool_or_skip!();
+        let url = std::env::var("TEST_DATABASE_URL").unwrap();
+        let notifier = SyncNotifier::start(pool.clone(), &url).await;
+        let name = notifier.listener_name().unwrap();
+        let instance = Instance::renewed(Some(tokio::time::Instant::now()));
+        let mut saw_listener_down = false;
+        sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1")
+            .bind(&name)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for _ in 0..200 {
+            let (status, body) = ready_with(pool.clone(), instance.clone(), notifier.clone()).await;
+            if status == StatusCode::SERVICE_UNAVAILABLE && body["reason"] == "listener" {
+                saw_listener_down = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(saw_listener_down, "listener loss reported as not ready");
     }
 
     #[tokio::test]
