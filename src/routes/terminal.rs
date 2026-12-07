@@ -20,7 +20,7 @@ use crate::sync_notifier::{SessionCommand, SyncNotifier};
 use crate::instances::Instance;
 use crate::shutdown::Drain;
 use crate::terminal_relay::SocketIdentity;
-use crate::terminal_manager::{HostAway, Participant, SessionState, TerminalManager};
+use crate::terminal_manager::{DirectSocket, HostAway, Participant, SessionState, TerminalManager};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -1923,14 +1923,14 @@ async fn handle_socket(mut socket: WebSocket, who: SocketIdentity, owner: Sessio
 
     let (mut ws_sender, mut ws_receiver) = socket.split();
 
-    // Participant cap: guests only (host is always allowed)
+    // Participant cap: guests only (host is always allowed). A rejoin replaces the user's own entry.
     if user_id != host_user_id {
         let guest_cap = guest_cap_for(&pool, vault_owner_id, host_user_id).await;
 
         let current_guests = {
             let sessions = manager.sessions.lock().await;
             sessions.get(&session_id).map(|s| {
-                s.participants.values().filter(|p| p.user_id != host_user_id).count()
+                s.participants.keys().filter(|p| **p != host_user_id && **p != user_id).count()
             }).unwrap_or(0)
         };
 
@@ -2192,12 +2192,11 @@ fn join_session(
     conn: Uuid,
 ) -> (tokio::sync::broadcast::Sender<String>, String, bool) {
     state.participants.insert(user_id, Participant::new(user_id, handle.to_string()));
-    state.direct.insert(user_id, direct_tx);
+    state.direct.insert(user_id, DirectSocket { conn, tx: direct_tx });
     let host = state.host_user_id;
     let mut host_back = false;
     if user_id == host {
         state.host_resumes = resume;
-        state.host_socket = Some(conn);
         if let Some(away) = state.host_away.take() {
             host_back = true;
             if away.announced {
@@ -2294,7 +2293,7 @@ enum Departure {
     EndsSession,
     Releases,
     HostAway(Uuid),
-    StaleHostSocket,
+    StaleSocket,
 }
 
 async fn cleanup_participant(
@@ -2307,18 +2306,14 @@ async fn cleanup_participant(
     let departure = {
         let mut sessions = owner.manager.sessions.lock().await;
         match sessions.get_mut(&session_id) {
+            Some(state) if state.host_user_id == user_id && !state.host_resumes => Departure::EndsSession,
+            Some(state) if !state.holds_socket(user_id, conn) => Departure::StaleSocket,
             Some(state) if state.host_user_id == user_id => {
-                if !state.host_resumes {
-                    Departure::EndsSession
-                } else if state.host_socket != Some(conn) {
-                    Departure::StaleHostSocket
-                } else if owner.drain.is_stopping() {
+                if owner.drain.is_stopping() {
                     Departure::Releases
                 } else {
                     let away = Uuid::new_v4();
-                    state.participants.remove(&user_id);
-                    state.direct.remove(&user_id);
-                    state.host_socket = None;
+                    state.detach(user_id);
                     state.host_away = Some(HostAway { id: away, announced: true });
                     state.needs_snapshot = true;
                     let _ = state.tx.send(HOST_AWAY_FRAME.to_string());
@@ -2326,8 +2321,7 @@ async fn cleanup_participant(
                 }
             }
             Some(state) => {
-                state.participants.remove(&user_id);
-                state.direct.remove(&user_id);
+                state.detach(user_id);
                 state.release_control_of(user_id);
                 Departure::Guest
             }
@@ -2347,7 +2341,7 @@ async fn cleanup_participant(
             spawn_host_grace(owner, session_id, away, owner.manager.host_grace);
             info!(session_id = %session_id, "Session host away; waiting for them to return");
         }
-        Departure::StaleHostSocket => {}
+        Departure::StaleSocket => {}
         Departure::Guest => {
             delete_participant_row(&owner.pool, session_id, user_id).await;
             let left_msg = serde_json::json!({
@@ -3261,10 +3255,9 @@ mod tests {
         let manager = TerminalManager { host_grace: Duration::from_millis(200), ..TerminalManager::new() };
         manager.insert_test_session(session_id, host).await;
         grant_invitee(&pool, &notifier, &knocks(), session_id, host, mate, "wrapped").await.unwrap();
-        let conn = Uuid::new_v4();
+        let (conn, _frames) = manager.attach_test_socket(session_id, host).await;
         if let Some(state) = manager.sessions.lock().await.get_mut(&session_id) {
             state.host_resumes = true;
-            state.host_socket = Some(conn);
         }
         let mut events = notifier.subscribe();
         let (tx, _) = tokio::sync::broadcast::channel(BROADCAST_CAPACITY);
@@ -3413,11 +3406,12 @@ mod tests {
             .unwrap();
         }
 
+        let (conn, _frames) = manager.attach_test_socket(session_id, mate).await;
         let mut events = notifier.subscribe();
         let (tx, _keep) = tokio::sync::broadcast::channel(BROADCAST_CAPACITY);
 
         // The guest's socket closes, not the host's.
-        cleanup_participant(&SessionOwner::for_test(&pool, &manager, &notifier), session_id, mate, &tx, Uuid::nil()).await;
+        cleanup_participant(&SessionOwner::for_test(&pool, &manager, &notifier), session_id, mate, &tx, conn).await;
 
         while let Ok(event) = events.try_recv() {
             assert!(
@@ -4547,7 +4541,7 @@ mod live_revoke_tests {
     use crate::test_pool_or_skip;
     use crate::test_support::{
         add_member, eventually, member_with_role, seed_session, seed_team, seed_user, serve_terminals, session_bus, session_row,
-        set_owner, set_user_tier, two_instances, SessionRow, TerminalServer,
+        set_owner, set_user_tier, two_instances, BillingMode, SessionRow, TerminalServer,
     };
     use crate::shutdown::Drain;
     use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -4819,6 +4813,68 @@ mod live_revoke_tests {
         leave_team(&pool, &manager, team_a, mate).await;
 
         assert_still_relayed(&mut host_ws, &mut mate_ws).await;
+    }
+
+    struct Rejoined {
+        manager: TerminalManager,
+        session_id: Uuid,
+        mate: Uuid,
+        host: Client,
+        stale: Client,
+        rejoined: Option<Client>,
+    }
+
+    /// Pro host, so one guest; `mate` joins again while the first socket is still open, as after a network change.
+    async fn rejoin_on_a_pro_plan(pool: &PgPool) -> Rejoined {
+        let host = seed_user(pool).await;
+        let mate = seed_user(pool).await;
+        let team = seed_team(pool, host).await;
+        let (manager, session_id, addr, _) = direct_session_inviting(pool, &[team], host, mate).await;
+        set_user_tier(pool, host, "pro").await;
+        let host_ws = connect(addr, session_id, host).await;
+        let stale = connect(addr, session_id, mate).await;
+        let rejoined = try_connect(addr, session_id, mate).await;
+        Rejoined { manager, session_id, mate, host: host_ws, stale, rejoined }
+    }
+
+    #[tokio::test]
+    async fn a_guest_rejoining_on_a_capped_plan_replaces_their_stale_entry() {
+        let pool = test_pool_or_skip!();
+        let _billing = BillingMode::hosted();
+        let Rejoined { rejoined, .. } = rejoin_on_a_pro_plan(&pool).await;
+        assert!(rejoined.is_some(), "the cap must not count the guest's own stale socket");
+    }
+
+    #[tokio::test]
+    async fn a_stale_guest_socket_closing_late_leaves_the_rejoined_one_alone() {
+        let pool = test_pool_or_skip!();
+        let _billing = BillingMode::hosted();
+        let Rejoined { manager, session_id, mate, mut host, mut stale, rejoined } = rejoin_on_a_pro_plan(&pool).await;
+        let mut rejoined = rejoined.expect("the rejoin is admitted");
+
+        stale.send(WsMessage::Close(None)).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async { while stale.next().await.is_some() {} })
+            .await
+            .expect("the server closes the stale socket");
+        // Nothing to wait on: the stale socket's cleanup must do nothing, so give it time to.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+        assert_still_relayed(&mut host, &mut rejoined).await;
+        rejoined.send(WsMessage::Text(r#"{"type":"request_control"}"#.into())).await.unwrap();
+        let seen = frames_through(&mut host, "control_update").await.expect("the host hears the control request");
+        assert!(
+            !seen.iter().any(|f| f["type"] == "participant_left" && f["user_id"] == mate.to_string()),
+            "the stale socket closing must not announce the guest left: {seen:?}"
+        );
+        let attached = manager.sessions.lock().await.get(&session_id).is_some_and(|s| s.direct.contains_key(&mate) && s.participants.contains_key(&mate));
+        assert!(attached, "the rejoined socket keeps its entries");
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM terminal_session_participants WHERE session_id = $1 AND user_id = $2")
+            .bind(session_id)
+            .bind(mate)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 1, "the rejoined guest's participant row stays");
     }
 
     #[tokio::test]

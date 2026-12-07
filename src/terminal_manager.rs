@@ -37,6 +37,12 @@ impl Participant {
     }
 }
 
+/// One participant's socket: `conn` tells it from a stale socket of the same user.
+pub struct DirectSocket {
+    pub conn: Uuid,
+    pub tx: mpsc::UnboundedSender<String>,
+}
+
 pub struct SessionState {
     /// Vaults whose members are allowed to join (empty only for invite_link sessions)
     pub vault_ids: Vec<Uuid>,
@@ -59,10 +65,9 @@ pub struct SessionState {
     /// Bumped when someone may have lost access; each attached socket re-runs admission.
     pub access_changed: watch::Sender<()>,
     /// Frames for one participant's socket only.
-    pub direct: HashMap<Uuid, mpsc::UnboundedSender<String>>,
+    pub direct: HashMap<Uuid, DirectSocket>,
     /// Whether the host's current, or last, socket sent `resume=1`.
     pub host_resumes: bool,
-    pub host_socket: Option<Uuid>,
     pub host_away: Option<HostAway>,
     /// Guests may be missing output: the history was rebuilt empty, or the host was away.
     pub needs_snapshot: bool,
@@ -100,7 +105,6 @@ impl SessionState {
             access_changed: watch::channel(()).0,
             direct: HashMap::new(),
             host_resumes: false,
-            host_socket: None,
             host_away: None,
             needs_snapshot: false,
             host_gone_writes: Arc::new(Mutex::new(())),
@@ -134,9 +138,18 @@ impl SessionState {
     }
 
     pub fn send_to(&self, user_id: Uuid, frame: String) {
-        if let Some(tx) = self.direct.get(&user_id) {
-            let _ = tx.send(frame);
+        if let Some(socket) = self.direct.get(&user_id) {
+            let _ = socket.tx.send(frame);
         }
+    }
+
+    pub fn holds_socket(&self, user_id: Uuid, conn: Uuid) -> bool {
+        self.direct.get(&user_id).is_some_and(|socket| socket.conn == conn)
+    }
+
+    pub fn detach(&mut self, user_id: Uuid) {
+        self.participants.remove(&user_id);
+        self.direct.remove(&user_id);
     }
 }
 
@@ -330,6 +343,15 @@ impl TerminalManager {
         let state = SessionState::new(host, "direct".to_string(), vec![], vec![], None, HashSet::new());
         self.sessions.lock().await.insert(session_id, state);
     }
+
+    /// Registers a socket for `user` as a join does: its conn, and the frames sent to it.
+    pub async fn attach_test_socket(&self, session_id: Uuid, user: Uuid) -> (Uuid, mpsc::UnboundedReceiver<String>) {
+        let (tx, frames) = mpsc::unbounded_channel();
+        let conn = Uuid::new_v4();
+        let mut sessions = self.sessions.lock().await;
+        sessions.get_mut(&session_id).expect("a test session").direct.insert(user, DirectSocket { conn, tx });
+        (conn, frames)
+    }
 }
 
 #[cfg(test)]
@@ -459,8 +481,7 @@ mod tests {
         let manager = TerminalManager::new();
         let session_id = live_session(&pool, &manager).await;
         let guest = Uuid::new_v4();
-        let (direct, mut frames) = mpsc::unbounded_channel();
-        manager.sessions.lock().await.get_mut(&session_id).unwrap().direct.insert(guest, direct);
+        let (_, mut frames) = manager.attach_test_socket(session_id, guest).await;
         spawn_session_events(&owner, manager.clone(), pool.clone(), Uuid::new_v4());
 
         edge.session_command(session_id, SessionCommand::KeyReady { user: guest });
