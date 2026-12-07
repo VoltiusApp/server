@@ -69,7 +69,7 @@ checkout() {
 
 lay_out() {
   checkout "$ROOT/voltius-db" /compose.db.yml /pg-walg/ /.env.db.example /.gitignore
-  checkout "$ROOT/voltius-server" /compose.prod.yml /.env.example
+  checkout "$ROOT/voltius-server" /compose.prod.yml /Caddyfile /.env.example
   checkout "$ROOT/voltius-tofu" /infra/cloudflare/ /infra/oci/ /ansible/ /scripts/backup-tofu-state.sh /.gitignore
   mkdir -p "$ROOT/cloudflared"
   cat > "$ROOT/cloudflared/compose.yml" <<'YAML'
@@ -144,8 +144,8 @@ start_db() {
 }
 
 start_server() {
-  (cd "$ROOT/voltius-server" && docker compose -p voltius --env-file .env.prod -f compose.prod.yml pull -q server \
-    && docker compose -p voltius --env-file .env.prod -f compose.prod.yml up -d server)
+  (cd "$ROOT/voltius-server" && docker compose -p voltius --env-file .env.prod -f compose.prod.yml pull -q server lb \
+    && docker compose -p voltius --env-file .env.prod -f compose.prod.yml up -d server lb)
 }
 
 start_tunnel() {
@@ -155,11 +155,12 @@ start_tunnel() {
 verify() {
   local fails=0
   for _ in $(seq 1 30); do
-    [ "$(docker inspect -f '{{.State.Health.Status}}' voltius-server 2>/dev/null)" = "healthy" ] && break
+    [ "$(docker inspect -f '{{.State.Health.Status}}' voltius-server voltius-lb 2>/dev/null | sort -u)" = "healthy" ] && break
     sleep 5
   done
-  docker inspect -f '{{.Name}} {{.State.Health.Status}}' voltius-server voltius-db || fails=1
-  curl -fsS -o /dev/null http://127.0.0.1:14372/health || { echo "[bootstrap] local /health failed" >&2; fails=1; }
+  docker inspect -f '{{.Name}} {{.State.Health.Status}}' voltius-server voltius-lb voltius-db || fails=1
+  curl -fsS -o /dev/null http://127.0.0.1:14373/ready || { echo "[bootstrap] instance /ready failed" >&2; fails=1; }
+  curl -fsS -o /dev/null http://127.0.0.1:14372/health || { echo "[bootstrap] /health through voltius-lb failed" >&2; fails=1; }
   docker logs --tail 20 voltius-backup-watch 2>&1 | grep -q 'heartbeat sent' \
     || echo "[bootstrap] backup-watch has not passed a round yet (it runs every BACKUP_WATCH_INTERVAL)" >&2
   return "$fails"

@@ -27,7 +27,7 @@
     - dir: voltius-db
       paths: /compose.db.yml /pg-walg/ /.env.db.example /.gitignore
     - dir: voltius-server
-      paths: /compose.prod.yml /.env.example /scripts/
+      paths: /compose.prod.yml /Caddyfile /.env.example /scripts/
   loop_control:
     loop_var: checkout
 

@@ -93,6 +93,7 @@ live in `/home/ubuntu/fourretout/voltius-server` (`deploy-server.md`), not in a 
 ## Verify
 
 ```sh
+curl -fsS http://127.0.0.1:14373/ready
 curl -fsS http://127.0.0.1:14372/health
 curl -fsS https://api.voltius.app/health/deep
 docker logs --tail 5 voltius-backup-watch

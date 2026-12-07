@@ -7,11 +7,9 @@ services:
     stop_grace_period: 16s
     networks:
       - cloudflare
-    # Loopback only: the tunnel reaches this container over the cloudflare
-    # network by name, so publishing to 0.0.0.0 only exposed the API to the
-    # internet in cleartext, past the proxy.
+    # Loopback only, and per instance: the tunnel reaches voltius-lb by name.
     ports:
-      - "127.0.0.1:14372:8080"
+      - "127.0.0.1:14373:8080"
     environment:
       DATABASE_URL: ${DATABASE_URL}
       JWT_SECRET: ${JWT_SECRET}
@@ -53,6 +51,23 @@ services:
       timeout: 3s
       retries: 5
       start_period: 10s
+
+  lb:
+    image: caddy:2.11.9-alpine
+    container_name: voltius-lb
+    restart: unless-stopped
+    networks:
+      - cloudflare
+    ports:
+      - "127.0.0.1:14372:8080"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8081/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
 
 networks:
   cloudflare:

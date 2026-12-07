@@ -15,7 +15,7 @@ resource "cloudflare_zero_trust_tunnel_cloudflared_config" "voltius_api" {
     ingress = [
       {
         hostname = "api.voltius.app"
-        service  = "http://voltius-server:8080"
+        service  = "http://voltius-lb:8080"
       },
       {
         service = "http_status:404"

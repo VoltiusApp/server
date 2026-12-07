@@ -43,7 +43,7 @@ Unpacks the secrets bundle, restores production into a throwaway volume, counts 
 tables and migrations, then deletes the copy and the secrets. **`archive_mode=off`
 throughout**, and no base-backup, backup-watch, dump, dump-mirror, server or tunnel: a
 rehearsal must not write to R2 or answer to the world. It refuses to run on a host that
-has a `voltius-server` container.
+has a `voltius-server` or `voltius-lb` container.
 
 ### Last migration drill: 2026-09-22
 
@@ -134,12 +134,13 @@ ansible-playbook connector.yml -e voltius_target=oracle
 Adopting it on a host the API still reaches through the shared `oracle` tunnel is two
 steps, in this order: `connector.yml` against that host, then `tofu apply` in
 `voltius-tofu/infra/cloudflare` to point the CNAME at `voltius-api`. Both tunnels reach the
-same `voltius-server` container, so the switch drops nothing.
+same server, so the switch drops nothing. The `voltius-api` tunnel enters at `voltius-lb`, so
+`connector.yml` wants both `voltius-server` and `voltius-lb` healthy.
 
 ## Rollback
 
 Before the target promotes in phase 5: remove its `voltius-restore` container, then start
-the source's database stack, `voltius-server` and `cloudflared-voltius-api`. Nothing has
+the source's database stack, `voltius-server`, `voltius-lb` and `cloudflared-voltius-api`. Nothing has
 moved.
 
 After it: stop the target's connector and database stack, then start the source's —

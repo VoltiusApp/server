@@ -1,0 +1,29 @@
+{
+	admin off
+	auto_https off
+	# Each second's failed health check of an absent voltius-server-b is logged at info.
+	log default {
+		level WARN
+	}
+	# Only cloudflared and loopback reach this proxy; the server takes the rightmost untrusted X-Forwarded-For entry.
+	servers {
+		trusted_proxies static private_ranges
+	}
+}
+
+:8080 {
+	reverse_proxy voltius-server:8080 voltius-server-b:8080 {
+		lb_policy round_robin
+		# Holds requests while no instance is ready (a single instance restarting) instead of answering 503.
+		lb_try_duration 10s
+		lb_try_interval 250ms
+		health_uri /ready
+		health_interval 1s
+		health_timeout 2s
+		flush_interval -1
+	}
+}
+
+:8081 {
+	respond /health 200
+}

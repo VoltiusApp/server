@@ -9,16 +9,16 @@
   hosts: "{{ voltius_target }}"
   gather_facts: false
   tasks:
-    - name: Read the server's health
-      ansible.builtin.command: docker inspect -f '{{ "{{" }}.State.Health.Status{{ "}}" }}' voltius-server
+    - name: Read the server's and the load balancer's health
+      ansible.builtin.command: docker inspect -f '{{ "{{" }}.State.Health.Status{{ "}}" }}' voltius-server voltius-lb
       register: voltius_connector_server
       changed_when: false
       failed_when: false
 
     - name: Only a host that serves may take the API's traffic
       ansible.builtin.assert:
-        that: voltius_connector_server.stdout | trim == "healthy"
-        fail_msg: "voltius-server on {{ inventory_hostname }} is not healthy: {{ voltius_connector_server.stdout | default('') }}{{ voltius_connector_server.stderr | default('') }}"
+        that: voltius_connector_server.stdout_lines | unique == ["healthy"]
+        fail_msg: "voltius-server or voltius-lb on {{ inventory_hostname }} is not healthy: {{ voltius_connector_server.stdout | default('') }}{{ voltius_connector_server.stderr | default('') }}"
 
     - name: Start the connector
       ansible.builtin.include_tasks: tasks/api-connector.yml

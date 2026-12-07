@@ -23,7 +23,7 @@
       block:
         - name: Read the source container health
           ansible.builtin.command: >-
-            docker inspect -f '{{ "{{" }}.State.Health.Status{{ "}}" }}' voltius-server voltius-db
+            docker inspect -f '{{ "{{" }}.State.Health.Status{{ "}}" }}' voltius-server voltius-lb voltius-db
           register: voltius_src_health
           changed_when: false
 
@@ -336,27 +336,32 @@
   hosts: "{{ voltius_target }}"
   gather_facts: false
   tasks:
-    - name: Pull the pinned image
+    - name: Pull the pinned image and the load balancer
       ansible.builtin.command:
-        cmd: docker compose -p voltius --env-file .env.prod -f compose.prod.yml pull -q server
+        cmd: docker compose -p voltius --env-file .env.prod -f compose.prod.yml pull -q server lb
         chdir: "{{ voltius_root }}/voltius-server"
       changed_when: true
 
-    - name: Start it
+    - name: Start them
       ansible.builtin.command:
-        cmd: docker compose -p voltius --env-file .env.prod -f compose.prod.yml up -d server
+        cmd: docker compose -p voltius --env-file .env.prod -f compose.prod.yml up -d server lb
         chdir: "{{ voltius_root }}/voltius-server"
       changed_when: true
 
     - name: Wait for health
-      ansible.builtin.command: docker inspect -f '{{ "{{" }}.State.Health.Status{{ "}}" }}' voltius-server
+      ansible.builtin.command: docker inspect -f '{{ "{{" }}.State.Health.Status{{ "}}" }}' voltius-server voltius-lb
       register: voltius_server_health
-      until: voltius_server_health.stdout | trim == "healthy"
+      until: voltius_server_health.stdout_lines | unique == ["healthy"]
       retries: 30
       delay: 5
       changed_when: false
 
-    - name: Answer locally before any traffic is sent here
+    - name: The instance is ready
+      ansible.builtin.uri:
+        url: http://127.0.0.1:14373/ready
+        status_code: 200
+
+    - name: Answer locally through the load balancer before any traffic is sent here
       ansible.builtin.uri:
         url: http://127.0.0.1:14372/health
         status_code: 200
