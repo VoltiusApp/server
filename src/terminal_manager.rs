@@ -1,8 +1,8 @@
 use axum::{extract::Request, middleware::Next, response::Response, Extension};
-use std::{collections::{HashMap, HashSet, VecDeque}, sync::Arc};
+use std::{collections::{HashMap, HashSet, VecDeque}, sync::Arc, time::Duration};
 use sqlx::PgPool;
 use tokio::sync::{broadcast, mpsc, watch, Mutex};
-use tracing::warn;
+use tracing::{info, warn};
 use uuid::Uuid;
 use serde::Serialize;
 use crate::sync_notifier::{SessionCommand, SyncEvent, SyncNotifier};
@@ -10,6 +10,9 @@ use crate::sync_notifier::{SessionCommand, SyncEvent, SyncNotifier};
 pub const BROADCAST_CAPACITY: usize = 512;
 const KEY_READY_FRAME: &str = r#"{"type":"key_ready"}"#;
 const SESSION_ENDED_FRAME: &str = r#"{"type":"session_ended"}"#;
+const RECONCILE_EVERY: Duration = Duration::from_secs(15);
+const RECONCILE_WITHIN: Duration = Duration::from_secs(10);
+const ORPHANED_AFTER: Duration = Duration::from_secs(30);
 /// Maximum number of encrypted output messages kept per session for late-join replay.
 pub const OUTPUT_HISTORY_MAX: usize = 500;
 
@@ -133,12 +136,11 @@ impl TerminalManager {
         }
     }
 
-    /// Catches up on commands a listener outage may have lost: an `End`, or a `Readmit`.
-    async fn reconcile(&self, pool: &PgPool) -> Result<(), sqlx::Error> {
-        let held: Vec<Uuid> = self.sessions.lock().await.keys().copied().collect();
-        if held.is_empty() {
-            return Ok(());
-        }
+    /// Ends this instance's sessions whose row and memory disagree, and drops removals a lost `Readmit` left cached.
+    async fn reconcile(&self, pool: &PgPool, notifier: &SyncNotifier, own: Uuid) -> Result<u64, sqlx::Error> {
+        let cached: HashMap<Uuid, HashSet<Uuid>> =
+            self.sessions.lock().await.iter().map(|(id, state)| (*id, state.removed.clone())).collect();
+        let held: Vec<Uuid> = cached.keys().copied().collect();
         let live: HashSet<Uuid> =
             sqlx::query_scalar("SELECT id FROM terminal_sessions WHERE id = ANY($1) AND ended_at IS NULL")
                 .bind(&held)
@@ -153,15 +155,50 @@ impl TerminalManager {
                 .await?
                 .into_iter()
                 .collect();
+        let owned: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT id, host_user_id FROM terminal_sessions \
+             WHERE owner_instance = $1 AND ended_at IS NULL AND created_at < now() - make_interval(secs => $2)",
+        )
+        .bind(own)
+        .bind(ORPHANED_AFTER.as_secs_f64())
+        .fetch_all(pool)
+        .await?;
+
         for &session_id in held.iter().filter(|id| !live.contains(*id)) {
             self.apply(session_id, SessionCommand::End).await;
         }
-        for (session_id, state) in self.sessions.lock().await.iter_mut() {
-            if held.contains(session_id) {
-                state.removed.retain(|user| removed.contains(&(*session_id, *user)));
+        let still_held: HashSet<Uuid> = {
+            let mut sessions = self.sessions.lock().await;
+            for (session_id, state) in sessions.iter_mut() {
+                if let Some(seen) = cached.get(session_id) {
+                    state.removed.retain(|user| !seen.contains(user) || removed.contains(&(*session_id, *user)));
+                }
+            }
+            sessions.keys().copied().collect()
+        };
+        let mut ended = 0;
+        for (session_id, host_user_id) in owned.into_iter().filter(|(id, _)| !still_held.contains(id)) {
+            if let Ok(true) = crate::routes::terminal::end_active_session(pool, notifier, session_id, host_user_id).await {
+                ended += 1;
             }
         }
-        Ok(())
+        Ok(ended)
+    }
+
+    fn spawn_reconcile(&self, pool: &PgPool, notifier: &SyncNotifier, own: Uuid) {
+        let (manager, pool, notifier) = (self.clone(), pool.clone(), notifier.clone());
+        tokio::spawn(async move {
+            let error = match tokio::time::timeout(RECONCILE_WITHIN, manager.reconcile(&pool, &notifier, own)).await {
+                Ok(Ok(0)) => return,
+                Ok(Ok(n)) => {
+                    info!(sessions = n, "Ended sessions this server no longer holds");
+                    return;
+                }
+                Ok(Err(e)) => e.to_string(),
+                Err(_) => "timed out".to_string(),
+            };
+            warn!(%error, "Terminal sessions not checked against the database");
+        });
     }
 }
 
@@ -191,18 +228,25 @@ pub async fn recheck_sessions_after_access_write(
     res
 }
 
-pub fn spawn_session_events(notifier: &SyncNotifier, manager: TerminalManager, pool: PgPool) {
+pub fn spawn_session_events(notifier: &SyncNotifier, manager: TerminalManager, pool: PgPool, own: Uuid) {
     let mut events = notifier.subscribe();
+    let notifier = notifier.clone();
     tokio::spawn(async move {
+        let mut reconcile_every = tokio::time::interval(RECONCILE_EVERY);
         loop {
-            match events.recv().await {
+            let event = tokio::select! {
+                _ = reconcile_every.tick() => {
+                    manager.spawn_reconcile(&pool, &notifier, own);
+                    continue;
+                }
+                event = events.recv() => event,
+            };
+            match event {
                 Ok(SyncEvent::AccessChanged { team }) => manager.recheck_sessions(team).await,
                 Ok(SyncEvent::SessionCommand { session, command }) => manager.apply(session, command).await,
                 Ok(SyncEvent::ListenerLost) | Err(broadcast::error::RecvError::Lagged(_)) => {
                     manager.recheck_sessions(None).await;
-                    if let Err(e) = manager.reconcile(&pool).await {
-                        warn!(error = %e, "Terminal sessions not checked against the database after missed events");
-                    }
+                    manager.spawn_reconcile(&pool, &notifier, own);
                 }
                 Ok(_) => {}
                 Err(broadcast::error::RecvError::Closed) => return,
@@ -331,7 +375,7 @@ mod tests {
         let (team, other) = (Uuid::new_v4(), Uuid::new_v4());
         let mut edited = vault_session(&manager, team).await;
         let untouched = vault_session(&manager, other).await;
-        spawn_session_events(&notifier, manager.clone(), crate::test_support::dead_pool().await);
+        spawn_session_events(&notifier, manager.clone(), crate::test_support::dead_pool().await, Uuid::new_v4());
 
         notifier.notify_access_changed(Some(team));
 
@@ -344,7 +388,7 @@ mod tests {
         let (notifier, manager) = (SyncNotifier::new(), TerminalManager::new());
         let mut a = vault_session(&manager, Uuid::new_v4()).await;
         let mut b = vault_session(&manager, Uuid::new_v4()).await;
-        spawn_session_events(&notifier, manager.clone(), crate::test_support::dead_pool().await);
+        spawn_session_events(&notifier, manager.clone(), crate::test_support::dead_pool().await, Uuid::new_v4());
 
         notifier.inject(SyncEvent::ListenerLost);
 
@@ -367,7 +411,7 @@ mod tests {
         let guest = Uuid::new_v4();
         let (direct, mut frames) = mpsc::unbounded_channel();
         manager.sessions.lock().await.get_mut(&session_id).unwrap().direct.insert(guest, direct);
-        spawn_session_events(&owner, manager.clone(), pool.clone());
+        spawn_session_events(&owner, manager.clone(), pool.clone(), Uuid::new_v4());
 
         edge.session_command(session_id, SessionCommand::KeyReady { user: guest });
 
@@ -386,7 +430,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        spawn_session_events(&notifier, manager.clone(), pool.clone());
+        spawn_session_events(&notifier, manager.clone(), pool.clone(), Uuid::new_v4());
 
         notifier.inject(SyncEvent::ListenerLost);
 
@@ -394,6 +438,61 @@ mod tests {
         assert_eq!(frame.ok().and_then(Result::ok).as_deref(), Some(SESSION_ENDED_FRAME));
         assert!(!manager.sessions.lock().await.contains_key(&ended));
         assert!(manager.sessions.lock().await.contains_key(&running));
+    }
+
+    async fn ended(pool: &sqlx::PgPool, session_id: Uuid) -> bool {
+        sqlx::query_scalar("SELECT ended_at IS NOT NULL FROM terminal_sessions WHERE id = $1")
+            .bind(session_id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn owned_row(pool: &sqlx::PgPool, own: Uuid, age: &str) -> Uuid {
+        let session_id = crate::test_support::seed_session(pool, crate::test_support::seed_user(pool).await, "direct").await;
+        sqlx::query("UPDATE terminal_sessions SET owner_instance = $2, created_at = now() - $3::interval WHERE id = $1")
+            .bind(session_id)
+            .bind(own)
+            .bind(age)
+            .execute(pool)
+            .await
+            .unwrap();
+        session_id
+    }
+
+    #[tokio::test]
+    async fn rows_this_instance_owns_but_no_longer_holds_are_ended() {
+        let pool = crate::test_pool_or_skip!();
+        let (notifier, manager, own) = (SyncNotifier::new(), TerminalManager::new(), Uuid::new_v4());
+        let orphan = owned_row(&pool, own, "1 minute").await;
+        let held = owned_row(&pool, own, "1 minute").await;
+        let just_created = owned_row(&pool, own, "0 seconds").await;
+        manager.insert_test_session(held, Uuid::new_v4()).await;
+
+        assert_eq!(manager.reconcile(&pool, &notifier, own).await.unwrap(), 1);
+
+        assert!(ended(&pool, orphan).await);
+        assert!(!ended(&pool, held).await && !ended(&pool, just_created).await);
+    }
+
+    #[tokio::test]
+    async fn a_lost_end_is_caught_up_without_a_listener_outage() {
+        let pool = crate::test_pool_or_skip!();
+        let (notifier, manager) = (SyncNotifier::new(), TerminalManager::new());
+        let session_id = live_session(&pool, &manager).await;
+        sqlx::query("UPDATE terminal_sessions SET ended_at = now() WHERE id = $1")
+            .bind(session_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        spawn_session_events(&notifier, manager.clone(), pool.clone(), Uuid::new_v4());
+
+        let manager = &manager;
+        crate::test_support::eventually("the periodic reconcile ends it", || async move {
+            !manager.sessions.lock().await.contains_key(&session_id)
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -409,7 +508,7 @@ mod tests {
             .await
             .unwrap();
         manager.sessions.lock().await.get_mut(&session_id).unwrap().removed.extend([readmitted, still_removed]);
-        spawn_session_events(&notifier, manager.clone(), pool.clone());
+        spawn_session_events(&notifier, manager.clone(), pool.clone(), Uuid::new_v4());
 
         notifier.inject(SyncEvent::ListenerLost);
 

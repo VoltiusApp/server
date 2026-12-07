@@ -237,7 +237,7 @@ mod tests {
         let pool = test_pool_or_skip!();
         let manager = TerminalManager::new();
         let notifier = SyncNotifier::new();
-        crate::terminal_manager::spawn_session_events(&notifier, manager.clone(), pool.clone());
+        crate::terminal_manager::spawn_session_events(&notifier, manager.clone(), pool.clone(), Uuid::new_v4());
         let host = seed_user(&pool).await;
         let session = seed_session(&pool, host).await;
         manager.insert_test_session(session, host).await;

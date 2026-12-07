@@ -758,26 +758,22 @@ pub async fn create_session(
         {
             // A partially-granted session must not linger as "active": it would
             // count against the host's own concurrency limit forever, and the
-            // client never learned its id to end it itself. Only drop the
-            // in-memory entry once the row is confirmed ended — otherwise the
-            // session would be both still-counted AND unreachable.
+            // client never learned its id to end it itself. If the UPDATE fails,
+            // the owner's periodic reconcile ends the row it no longer holds.
             // Not mark_session_ended + announce: nobody was told about this
             // session yet, so there is nothing to fan out.
-            match sqlx::query("UPDATE terminal_sessions SET ended_at = now(), session_key_bytes = NULL WHERE id = $1")
-                .bind(session_id)
-                .execute(&pool)
-                .await
+            manager.sessions.lock().await.remove(&session_id);
+            if let Err(update_err) =
+                sqlx::query("UPDATE terminal_sessions SET ended_at = now(), session_key_bytes = NULL WHERE id = $1")
+                    .bind(session_id)
+                    .execute(&pool)
+                    .await
             {
-                Ok(_) => {
-                    manager.sessions.lock().await.remove(&session_id);
-                }
-                Err(update_err) => {
-                    error!(
-                        error = %update_err,
-                        session_id = %session_id,
-                        "Failed to end orphaned session after a failed grant; it remains live and reachable"
-                    );
-                }
+                error!(
+                    error = %update_err,
+                    session_id = %session_id,
+                    "Failed to end orphaned session after a failed grant; the reconcile will end it"
+                );
             }
             return Err(e);
         }
@@ -1976,8 +1972,8 @@ pub(crate) async fn remove_participant(
         state.release_control_of(target);
         state.recheck_access();
     }
-    stored?;
-    revoke_one_grant(pool, notifier, session_id, target).await
+    let revoked = revoke_one_grant(pool, notifier, session_id, target).await;
+    stored.map(drop).and(revoked)
 }
 
 async fn cleanup_participant(
@@ -2007,11 +2003,14 @@ async fn cleanup_participant(
         // Host disconnected: end the session entirely. Unlike an explicit end,
         // a failed UPDATE is logged and the live state still goes: the host's
         // socket is gone, so nobody can keep using it.
-        if let Err(e) = mark_session_ended(pool, session_id).await {
+        let marked = mark_session_ended(pool, session_id).await;
+        if let Err(e) = &marked {
             error!(error = %e, session_id = %session_id, "Failed to mark session ended on host disconnect");
         }
         manager.apply(session_id, SessionCommand::End).await;
-        announce_session_ended(pool, notifier, session_id, user_id).await;
+        if !matches!(marked, Ok(false)) {
+            announce_session_ended(pool, notifier, session_id, user_id).await;
+        }
 
         info!(session_id = %session_id, "Session ended: host disconnected");
     } else {
@@ -2887,6 +2886,49 @@ mod tests {
                 .unwrap();
         assert!(ended_at.is_some(), "host disconnect must mark the session ended");
         assert!(manager.sessions.lock().await.get(&session_id).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_host_leaving_a_session_already_ended_announces_nothing_again() {
+        let pool = test_pool_or_skip!();
+        let (host, mate, session_id) = direct_session_with_teammate(&pool).await;
+        let (notifier, manager) = test_notifier_and_manager(session_id, host).await;
+        grant_invitee(&pool, &notifier, &knocks(), session_id, host, mate, "wrapped").await.unwrap();
+        sqlx::query("UPDATE terminal_sessions SET ended_at = now() WHERE id = $1")
+            .bind(session_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut events = notifier.subscribe();
+        let (tx, _) = tokio::sync::broadcast::channel(BROADCAST_CAPACITY);
+
+        cleanup_participant(&manager, session_id, host, &tx, &pool, &notifier).await;
+
+        assert!(manager.sessions.lock().await.get(&session_id).is_none());
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok())
+                .all(|e| !matches!(e, crate::sync_notifier::SyncEvent::SessionEnded { .. })),
+            "the end that already happened announced it"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_removal_row_still_withdraws_the_grant() {
+        let pool = test_pool_or_skip!();
+        let (host, mate) = (seed_user(&pool).await, seed_user(&pool).await);
+        let (notifier, manager) = test_notifier_and_manager(Uuid::new_v4(), host).await;
+        let session_id = *manager.sessions.lock().await.keys().next().unwrap();
+        let mut events = notifier.subscribe();
+
+        let removed = remove_participant(&pool, &manager, &notifier, session_id, host, mate).await;
+
+        assert!(removed.is_err(), "the removal row has no session row to reference");
+        assert!(manager.sessions.lock().await[&session_id].removed.contains(&mate));
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok()).any(|e| matches!(e,
+                crate::sync_notifier::SyncEvent::SessionCommand { session, command: SessionCommand::Recheck } if session == session_id)),
+            "the grant was revoked anyway"
+        );
     }
 
     #[tokio::test]
@@ -4105,7 +4147,7 @@ mod live_revoke_tests {
     /// A notifier whose commands reach `manager`, as the owner's bus consumer delivers them.
     fn bus(pool: &PgPool, manager: &TerminalManager) -> SyncNotifier {
         let notifier = SyncNotifier::new();
-        crate::terminal_manager::spawn_session_events(&notifier, manager.clone(), pool.clone());
+        crate::terminal_manager::spawn_session_events(&notifier, manager.clone(), pool.clone(), Uuid::new_v4());
         notifier
     }
 

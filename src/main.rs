@@ -257,7 +257,7 @@ async fn main() {
 
     let notifier = SyncNotifier::start(pool.clone(), &database_url).await;
     let terminal_manager = TerminalManager::new();
-    terminal_manager::spawn_session_events(&notifier, terminal_manager.clone(), pool.clone());
+    terminal_manager::spawn_session_events(&notifier, terminal_manager.clone(), pool.clone(), instance.id());
     let ready_notifier = notifier.clone();
     {
         let (pool, notifier) = (pool.clone(), notifier.clone());

@@ -155,9 +155,16 @@ about 60 s after it died; a draining one keeps a fresh lease and is never swept.
 - `Session sweep ended sessions whose server is gone` (info, with `sessions`): normal after a crash,
   a kill or a restart.
 - `Session sweep failed` (error): usually Postgres unreachable; the next sweep retries.
-- `Terminal sessions not checked against the database after missed events` (warn): after a listener
-  reconnect the owner could not look up which of its sessions ended meanwhile; the next reconnect or
-  the sweeper catches up.
+Every 15 s, and after each listener reconnect, each instance also reconciles its own sessions
+without a job lock: it ends locally the ones whose row has ended or is gone (an `End` the bus lost),
+and ends through the normal path the live rows it owns, older than 30 s, that it does not hold
+(a failed creation or a failed end). A lost `End` is therefore caught up within about 15 s once
+Postgres answers.
+
+- `Ended sessions this server no longer holds` (info, with `sessions`): a creation or an end failed
+  halfway earlier; normal in small numbers.
+- `Terminal sessions not checked against the database` (warn, with `error`): the reconcile failed or
+  took over 10 s; the next one, 15 s later, retries.
 
 Read-only check:
 
