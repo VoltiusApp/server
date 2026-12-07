@@ -213,11 +213,17 @@ async def join(base, session, user, within=40):
 
 
 async def closed_with(ws, within=30):
+    """The close code the server sent, None if it dropped the connection without one."""
+    async def code():
+        try:
+            while True:
+                await ws.recv()
+        except ConnectionClosed as e:
+            return e.rcvd.code if e.rcvd else None
     try:
-        await asyncio.wait_for(ws.wait_closed(), within)
+        return await asyncio.wait_for(code(), within)
     except asyncio.TimeoutError:
         return "still open"
-    return ws.close_code
 
 
 async def output(host, guest, data):

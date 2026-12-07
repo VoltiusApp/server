@@ -106,7 +106,7 @@ check_forwarded_for() {
 }
 
 check_drain_with_stream() {
-  local u t holder other moved
+  local u t holder other
   u=$(uuid); t=$(uuid)
   seed_team "$u" "$t"
   client drain drain-sse "$u" "$t" 45
@@ -119,10 +119,15 @@ check_drain_with_stream() {
   log "stopping $holder, which holds the stream"
   compose stop "$holder" >/dev/null
   touch "$WORK/stopped"
-  if finished drain; then pass "no failed request and no offline while $holder drained"; else fail "no failed request and no offline while $holder drained"; fi
-  moved=$(sql "SELECT count(*) FROM presence_streams s JOIN server_instances i ON i.id = s.instance_id
-               WHERE s.user_id = '$u' AND s.closed_at IS NULL AND i.internal_url = 'http://$other:8081'")
+  # Read while the client still holds the stream: its exit closes the row.
+  local deadline=$((SECONDS + 15)) moved=0
+  until [ "$moved" != 0 ] || [ "$SECONDS" -ge "$deadline" ]; do
+    moved=$(sql "SELECT count(*) FROM presence_streams s JOIN server_instances i ON i.id = s.instance_id
+                 WHERE s.user_id = '$u' AND s.closed_at IS NULL AND i.internal_url = 'http://$other:8081'")
+    sleep 1
+  done
   if [ "$moved" != 0 ]; then pass "the stream reconnected to $other"; else fail "the stream reconnected to $other"; fi
+  if finished drain; then pass "no failed request and no offline while $holder drained"; else fail "no failed request and no offline while $holder drained"; fi
 }
 
 check_terminal() {
