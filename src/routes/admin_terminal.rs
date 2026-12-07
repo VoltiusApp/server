@@ -201,13 +201,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO terminal_session_participants (session_id, user_id, instance_id) VALUES ($1, $2, $3)")
-            .bind(live)
-            .bind(host)
-            .bind(owner.id())
-            .execute(&pool)
-            .await
-            .unwrap();
+        crate::routes::terminal::record_participant(&pool, live, host, owner.id()).await;
         // Vault sessions name their teams in terminal_session_vaults, not in team_id.
         let team = seed_team(&pool, host).await;
         sqlx::query("INSERT INTO terminal_session_vaults (session_id, team_id) VALUES ($1, $2)")

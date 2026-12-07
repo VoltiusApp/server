@@ -128,6 +128,18 @@ pub async fn dead_pool() -> PgPool {
         .expect("build lazy pool")
 }
 
+/// A `server_instances` row whose lease ran out `ago` (a Postgres interval) ago.
+pub async fn expired_instance(pool: &PgPool, ago: &str) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query("INSERT INTO server_instances (id, internal_url, lease_until) VALUES ($1, 'http://gone:8081', now() - $2::interval)")
+        .bind(id)
+        .bind(ago)
+        .execute(pool)
+        .await
+        .expect("insert expired instance");
+    id
+}
+
 pub async fn eventually<F, Fut>(what: &str, mut check: F)
 where
     F: FnMut() -> Fut,

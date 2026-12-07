@@ -59,20 +59,7 @@ mod tests {
     use super::*;
     use crate::sync_notifier::{SessionCommand, SyncEvent};
     use crate::test_pool_or_skip;
-    use crate::test_support::{seed_session, seed_user};
-
-    async fn dead_instance(pool: &PgPool, expired_ago: &str) -> Uuid {
-        let id = Uuid::new_v4();
-        sqlx::query(
-            "INSERT INTO server_instances (id, internal_url, lease_until) VALUES ($1, 'http://gone:8081', now() - $2::interval)",
-        )
-        .bind(id)
-        .bind(expired_ago)
-        .execute(pool)
-        .await
-        .unwrap();
-        id
-    }
+    use crate::test_support::{expired_instance, seed_session, seed_user};
 
     async fn owned_session(pool: &PgPool, owner: Option<Uuid>) -> Uuid {
         let session_id = seed_session(pool, seed_user(pool).await, "direct").await;
@@ -118,7 +105,7 @@ mod tests {
     #[tokio::test]
     async fn the_sweeping_instance_keeps_its_sessions_through_a_lease_lapse() {
         let pool = test_pool_or_skip!();
-        let me = dead_instance(&pool, "20 seconds").await;
+        let me = expired_instance(&pool, "20 seconds").await;
         let session_id = owned_session(&pool, Some(me)).await;
         let recovered = crate::instances::register(&pool, "http://c:8081".into()).await;
         let stale = owned_session(&pool, Some(recovered.id())).await;
@@ -140,7 +127,7 @@ mod tests {
     #[tokio::test]
     async fn a_dead_owner_starts_the_grace_clock_at_its_lease_expiry() {
         let pool = test_pool_or_skip!();
-        let owner = dead_instance(&pool, "10 seconds").await;
+        let owner = expired_instance(&pool, "10 seconds").await;
         let session_id = owned_session(&pool, Some(owner)).await;
 
         sweep_only(&pool, &SyncNotifier::new(), &[session_id]).await.unwrap();
@@ -161,7 +148,7 @@ mod tests {
     #[tokio::test]
     async fn a_session_past_its_grace_is_ended_for_everyone() {
         let pool = test_pool_or_skip!();
-        let owner = dead_instance(&pool, "1 minute").await;
+        let owner = expired_instance(&pool, "1 minute").await;
         let session_id = owned_session(&pool, Some(owner)).await;
         let guest = seed_user(&pool).await;
         sqlx::query(

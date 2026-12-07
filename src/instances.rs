@@ -263,18 +263,8 @@ mod tests {
     #[tokio::test]
     async fn sweep_removes_only_rows_expired_for_over_an_hour() {
         let pool = test_pool_or_skip!();
-        let (old, recent) = (Uuid::new_v4(), Uuid::new_v4());
-        for (id, ago) in [(old, "2 hours"), (recent, "10 minutes")] {
-            sqlx::query(
-                "INSERT INTO server_instances (id, internal_url, lease_until) \
-                 VALUES ($1, 'http://x:8081', now() - $2::interval)",
-            )
-            .bind(id)
-            .bind(ago)
-            .execute(&pool)
-            .await
-            .unwrap();
-        }
+        let old = crate::test_support::expired_instance(&pool, "2 hours").await;
+        let recent = crate::test_support::expired_instance(&pool, "10 minutes").await;
         sweep_expired(&pool).await.unwrap();
         let left: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM server_instances WHERE id = ANY($1)")
             .bind(vec![old, recent])

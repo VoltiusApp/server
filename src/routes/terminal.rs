@@ -1907,7 +1907,7 @@ async fn handle_socket(
     info!(session_id = %session_id, user_id = %user_id, "WS participant left");
 }
 
-async fn record_participant(pool: &PgPool, session_id: Uuid, user_id: Uuid, instance_id: Uuid) {
+pub(crate) async fn record_participant(pool: &PgPool, session_id: Uuid, user_id: Uuid, instance_id: Uuid) {
     if let Err(e) = sqlx::query(
         "INSERT INTO terminal_session_participants (session_id, user_id, instance_id) VALUES ($1, $2, $3) \
          ON CONFLICT (session_id, user_id) DO UPDATE SET instance_id = EXCLUDED.instance_id, joined_at = now()",
@@ -3642,8 +3642,7 @@ mod tests {
         sqlx::query("INSERT INTO terminal_session_invitees (session_id, user_id, invited_by) VALUES ($1, $2, $3)")
             .bind(session_id).bind(stranger).bind(host).execute(&pool).await.unwrap();
 
-        sqlx::query("INSERT INTO terminal_session_participants (session_id, user_id, instance_id) VALUES ($1, $2, $3)")
-            .bind(session_id).bind(host).bind(Uuid::new_v4()).execute(&pool).await.unwrap();
+        record_participant(&pool, session_id, host, Uuid::new_v4()).await;
 
         let Json(sessions) = list_active_sessions(State(pool.clone()), Extension(AuthUser(stranger))).await.unwrap();
         let row = sessions.iter().find(|s| s.id == session_id).expect("the knock must be listed");
@@ -3668,8 +3667,7 @@ mod tests {
         sqlx::query("UPDATE terminal_sessions SET host_public_key = 'key-at-share-time' WHERE id = $1")
             .bind(session_id).execute(&pool).await.unwrap();
         for user in [host, mate] {
-            sqlx::query("INSERT INTO terminal_session_participants (session_id, user_id, instance_id) VALUES ($1, $2, $3)")
-                .bind(session_id).bind(user).bind(Uuid::new_v4()).execute(&pool).await.unwrap();
+            record_participant(&pool, session_id, user, Uuid::new_v4()).await;
         }
 
         let Json(sessions) = list_active_sessions(State(pool.clone()), Extension(AuthUser(mate))).await.unwrap();
