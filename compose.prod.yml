@@ -4,60 +4,79 @@ x-logging: &logging
     max-size: "10m"
     max-file: "5"
 
+x-server-env: &server-env
+  DATABASE_URL: ${DATABASE_URL}
+  JWT_SECRET: ${JWT_SECRET}
+  PORT: "8080"
+  RUST_LOG: info
+  # Without this the proxy is the only peer the server sees, so every user
+  # shares one rate-limit bucket. Must cover the proxy's container network.
+  TRUSTED_PROXIES: ${TRUSTED_PROXIES:?set the reverse proxy network, e.g. 172.22.0.0/16}
+  AUTH_RATE_LIMIT: ${AUTH_RATE_LIMIT:-10}
+  SYNC_RATE_LIMIT: ${SYNC_RATE_LIMIT:-10000}
+  SYNC_BLOB_RETENTION_DAYS: ${SYNC_BLOB_RETENTION_DAYS:-}
+  REGISTRATION_ENABLED: ${REGISTRATION_ENABLED:-true}
+  TEAM_INVITES_ENABLED: ${TEAM_INVITES_ENABLED:-true}
+  REGISTER_RATE_LIMIT: ${REGISTER_RATE_LIMIT:-20}
+  INVITE_RATE_LIMIT: ${INVITE_RATE_LIMIT:-20}
+  WAITLIST_RATE_LIMIT: ${WAITLIST_RATE_LIMIT:-10}
+  RATE_LIMIT_SHORT_SOURCE: ${RATE_LIMIT_SHORT_SOURCE:-shadow}
+  ADMIN_SECRET: ${ADMIN_SECRET}
+  TOTP_ENC_KEY: ${TOTP_ENC_KEY:-}
+  WEBAUTHN_RP_ID: ${WEBAUTHN_RP_ID:-}
+  CORS_ORIGINS: ${CORS_ORIGINS:-https://voltius.app,https://www.voltius.app,https://app.voltius.app,tauri://localhost,https://tauri.localhost,http://localhost:1420,http://localhost:1421}
+  LEMONSQUEEZY_SIGNING_SECRET: ${LEMONSQUEEZY_SIGNING_SECRET}
+  LEMONSQUEEZY_STORE_ID: ${LEMONSQUEEZY_STORE_ID}
+  LEMONSQUEEZY_API_KEY: ${LEMONSQUEEZY_API_KEY}
+  LS_VARIANT_PRO_MONTHLY: ${LS_VARIANT_PRO_MONTHLY}
+  LS_VARIANT_PRO_YEARLY: ${LS_VARIANT_PRO_YEARLY}
+  LS_VARIANT_TEAMS_MONTHLY: ${LS_VARIANT_TEAMS_MONTHLY}
+  LS_VARIANT_TEAMS_YEARLY: ${LS_VARIANT_TEAMS_YEARLY}
+  LS_VARIANT_BUSINESS_MONTHLY: ${LS_VARIANT_BUSINESS_MONTHLY}
+  LS_VARIANT_BUSINESS_YEARLY: ${LS_VARIANT_BUSINESS_YEARLY}
+  LS_TEST_MODE: ${LS_TEST_MODE:-false}
+  RESEND_API_KEY: ${RESEND_API_KEY}
+  RESEND_WEBHOOK_SECRET: ${RESEND_WEBHOOK_SECRET:-}
+  DATABASE_MAX_CONNECTIONS: ${DATABASE_MAX_CONNECTIONS:-}
+  READY_DRAIN_DELAY_SECS: ${READY_DRAIN_DELAY_SECS:-}
+  ALLOW_MULTIPLE_INSTANCES: ${ALLOW_MULTIPLE_INSTANCES:-}
+
+x-server: &server
+  image: ${SERVER_IMAGE:-ghcr.io/voltiusapp/voltius-server}:${SERVER_TAG:?pin an immutable sha-<short> tag, never latest}
+  restart: unless-stopped
+  logging: *logging
+  # READY_DRAIN_DELAY_SECS + SHUTDOWN_GRACE_SECS + 5; Docker's 10 s default kills the drain.
+  stop_grace_period: 16s
+  networks:
+    - cloudflare
+  healthcheck:
+    test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/health || exit 1"]
+    interval: 5s
+    timeout: 3s
+    retries: 5
+    start_period: 10s
+
 services:
   server:
-    image: ${SERVER_IMAGE:-ghcr.io/voltiusapp/voltius-server}:${SERVER_TAG:?pin an immutable sha-<short> tag, never latest}
+    <<: *server
     container_name: voltius-server
-    restart: unless-stopped
-    logging: *logging
-    # READY_DRAIN_DELAY_SECS + SHUTDOWN_GRACE_SECS + 5; Docker's 10 s default kills the drain.
-    stop_grace_period: 16s
-    networks:
-      - cloudflare
     # Loopback only, and per instance: the tunnel reaches voltius-lb by name.
     ports:
       - "127.0.0.1:14373:8080"
     environment:
-      DATABASE_URL: ${DATABASE_URL}
-      JWT_SECRET: ${JWT_SECRET}
-      PORT: "8080"
-      RUST_LOG: info
-      # Without this the proxy is the only peer the server sees, so every user
-      # shares one rate-limit bucket. Must cover the proxy's container network.
-      TRUSTED_PROXIES: ${TRUSTED_PROXIES:?set the reverse proxy network, e.g. 172.22.0.0/16}
-      AUTH_RATE_LIMIT: ${AUTH_RATE_LIMIT:-10}
-      SYNC_RATE_LIMIT: ${SYNC_RATE_LIMIT:-10000}
-      SYNC_BLOB_RETENTION_DAYS: ${SYNC_BLOB_RETENTION_DAYS:-}
-      REGISTRATION_ENABLED: ${REGISTRATION_ENABLED:-true}
-      TEAM_INVITES_ENABLED: ${TEAM_INVITES_ENABLED:-true}
-      REGISTER_RATE_LIMIT: ${REGISTER_RATE_LIMIT:-20}
-      INVITE_RATE_LIMIT: ${INVITE_RATE_LIMIT:-20}
-      WAITLIST_RATE_LIMIT: ${WAITLIST_RATE_LIMIT:-10}
-      RATE_LIMIT_SHORT_SOURCE: ${RATE_LIMIT_SHORT_SOURCE:-shadow}
-      ADMIN_SECRET: ${ADMIN_SECRET}
-      TOTP_ENC_KEY: ${TOTP_ENC_KEY:-}
-      WEBAUTHN_RP_ID: ${WEBAUTHN_RP_ID:-}
-      CORS_ORIGINS: ${CORS_ORIGINS:-https://voltius.app,https://www.voltius.app,https://app.voltius.app,tauri://localhost,https://tauri.localhost,http://localhost:1420,http://localhost:1421}
-      LEMONSQUEEZY_SIGNING_SECRET: ${LEMONSQUEEZY_SIGNING_SECRET}
-      LEMONSQUEEZY_STORE_ID: ${LEMONSQUEEZY_STORE_ID}
-      LEMONSQUEEZY_API_KEY: ${LEMONSQUEEZY_API_KEY}
-      LS_VARIANT_PRO_MONTHLY: ${LS_VARIANT_PRO_MONTHLY}
-      LS_VARIANT_PRO_YEARLY: ${LS_VARIANT_PRO_YEARLY}
-      LS_VARIANT_TEAMS_MONTHLY: ${LS_VARIANT_TEAMS_MONTHLY}
-      LS_VARIANT_TEAMS_YEARLY: ${LS_VARIANT_TEAMS_YEARLY}
-      LS_VARIANT_BUSINESS_MONTHLY: ${LS_VARIANT_BUSINESS_MONTHLY}
-      LS_VARIANT_BUSINESS_YEARLY: ${LS_VARIANT_BUSINESS_YEARLY}
-      LS_TEST_MODE: ${LS_TEST_MODE:-false}
-      RESEND_API_KEY: ${RESEND_API_KEY}
-      RESEND_WEBHOOK_SECRET: ${RESEND_WEBHOOK_SECRET:-}
-      DATABASE_MAX_CONNECTIONS: ${DATABASE_MAX_CONNECTIONS:-}
-      READY_DRAIN_DELAY_SECS: ${READY_DRAIN_DELAY_SECS:-}
-    healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/health || exit 1"]
-      interval: 5s
-      timeout: 3s
-      retries: 5
-      start_period: 10s
+      <<: *server-env
+      INTERNAL_URL: http://voltius-server:8081
+
+  # Off unless started with --profile multi; scripts/rolling-deploy.sh recreates it after server.
+  server-b:
+    <<: *server
+    profiles: [multi]
+    container_name: voltius-server-b
+    ports:
+      - "127.0.0.1:14374:8080"
+    environment:
+      <<: *server-env
+      INTERNAL_URL: http://voltius-server-b:8081
 
   lb:
     image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
