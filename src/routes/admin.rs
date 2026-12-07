@@ -16,7 +16,6 @@ use crate::auth::AdminEmail;
 use crate::lemonsqueezy::{LsCache, LsSummaryResponse};
 use crate::sync_notifier::SyncNotifier;
 use crate::user_purge::RELEASED_EMAIL;
-use crate::PresenceMap;
 
 // ─── Audit helper ─────────────────────────────────────────────────────────────
 
@@ -1803,13 +1802,14 @@ pub struct PresenceResponse {
     count: usize,
 }
 
-/// GET /v1/admin/presence — snapshot of users with at least one active sync SSE.
-pub async fn get_presence(
-    Extension(presence): Extension<PresenceMap>,
-) -> Json<PresenceResponse> {
-    let online: Vec<Uuid> = presence.iter().map(|e| *e.key()).collect();
+/// GET /v1/admin/presence — users with a sync stream open, or closed less than the grace period ago.
+pub async fn get_presence(State(pool): State<PgPool>) -> Result<Json<PresenceResponse>, StatusCode> {
+    let online = crate::presence::online_users(&pool).await.map_err(|e| {
+        error!(error = %e, "Failed to read presence");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
     let count = online.len();
-    Json(PresenceResponse { online, count })
+    Ok(Json(PresenceResponse { online, count }))
 }
 
 // ─── CSV export ───────────────────────────────────────────────────────────────
