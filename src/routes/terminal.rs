@@ -1950,7 +1950,7 @@ async fn handle_socket(mut socket: WebSocket, who: SocketIdentity, owner: Sessio
             Some(state) => Ok(join_session(state, user_id, &handle, direct_tx, resume, conn)),
         }
     };
-    let (tx, participant_list_json, host_back) = match joined {
+    let (tx, opening, host_back) = match joined {
         Ok(joined) => joined,
         Err(code) => {
             end_socket(&mut ws_sender, None, Some(code)).await;
@@ -1975,17 +1975,8 @@ async fn handle_socket(mut socket: WebSocket, who: SocketIdentity, owner: Sessio
             .unwrap_or_default()
     };
 
-    if ws_sender
-        .send(Message::Text(participant_list_json.clone()))
-        .await
-        .is_err()
-    {
-        cleanup_participant(&owner, session_id, user_id, &tx, conn).await;
-        return;
-    }
-
     // Replay terminal history so the new joiner sees what happened before they joined.
-    for msg in history_snapshot {
+    for msg in opening.into_iter().chain(history_snapshot) {
         if ws_sender.send(Message::Text(msg)).await.is_err() {
             cleanup_participant(&owner, session_id, user_id, &tx, conn).await;
             return;
@@ -2182,7 +2173,7 @@ async fn handle_socket(mut socket: WebSocket, who: SocketIdentity, owner: Sessio
     info!(session_id = %session_id, user_id = %user_id, "WS participant left");
 }
 
-/// Adds the socket's user to the session: the channel, the participant list frame, and whether a waited-for host is back.
+/// Adds the socket's user to the session: the channel, the participant list and control frames, and whether a waited-for host is back.
 fn join_session(
     state: &mut SessionState,
     user_id: Uuid,
@@ -2190,7 +2181,7 @@ fn join_session(
     direct_tx: tokio::sync::mpsc::UnboundedSender<String>,
     resume: bool,
     conn: Uuid,
-) -> (tokio::sync::broadcast::Sender<String>, String, bool) {
+) -> (tokio::sync::broadcast::Sender<String>, [String; 2], bool) {
     state.participants.insert(user_id, Participant::new(user_id, handle.to_string()));
     state.direct.insert(user_id, DirectSocket { conn, tx: direct_tx });
     let host = state.host_user_id;
@@ -2216,7 +2207,7 @@ fn join_session(
         "participants": participant_list
     })
     .to_string();
-    (state.tx.clone(), list_json, host_back)
+    (state.tx.clone(), [list_json, state.control_frame()], host_back)
 }
 
 pub(crate) async fn record_participant(pool: &PgPool, session_id: Uuid, user_id: Uuid, instance_id: Uuid) {
@@ -4572,9 +4563,15 @@ mod live_revoke_tests {
         tokio_tungstenite::connect_async(url).await.unwrap().0
     }
 
+    /// An admitted socket's opening frames: the participant list, then the control state, which it returns.
+    async fn joined(ws: &mut Client) -> Option<serde_json::Value> {
+        next_of_type(ws, "participant_list").await?;
+        next_of_type(ws, "control_update").await
+    }
+
     async fn try_connect_with(addr: std::net::SocketAddr, session_id: Uuid, user: Uuid, query: &str) -> Option<Client> {
         let mut ws = open(addr, session_id, user, query).await;
-        next_of_type(&mut ws, "participant_list").await.map(|_| ws)
+        joined(&mut ws).await.map(|_| ws)
     }
 
     async fn connect(addr: std::net::SocketAddr, session_id: Uuid, user: Uuid) -> Client {
@@ -4821,19 +4818,24 @@ mod live_revoke_tests {
         mate: Uuid,
         host: Client,
         stale: Client,
-        rejoined: Option<Client>,
+        /// The rejoined socket and the control state it was sent on joining.
+        rejoined: Option<(Client, serde_json::Value)>,
     }
 
-    /// Pro host, so one guest; `mate` joins again while the first socket is still open, as after a network change.
+    /// Pro host, so one guest; `mate`, holding control, joins again while the first socket is still open, as after a
+    /// network change.
     async fn rejoin_on_a_pro_plan(pool: &PgPool) -> Rejoined {
         let host = seed_user(pool).await;
         let mate = seed_user(pool).await;
         let team = seed_team(pool, host).await;
         let (manager, session_id, addr, _) = direct_session_inviting(pool, &[team], host, mate).await;
         set_user_tier(pool, host, "pro").await;
-        let host_ws = connect(addr, session_id, host).await;
-        let stale = connect(addr, session_id, mate).await;
-        let rejoined = try_connect(addr, session_id, mate).await;
+        let mut host_ws = connect(addr, session_id, host).await;
+        let mut stale = connect(addr, session_id, mate).await;
+        grant(&mut host_ws, &mut stale, mate).await;
+        next_of_type(&mut host_ws, "control_update").await.expect("the host hears the grant");
+        let mut ws = open(addr, session_id, mate, "").await;
+        let rejoined = joined(&mut ws).await.map(|control| (ws, control));
         Rejoined { manager, session_id, mate, host: host_ws, stale, rejoined }
     }
 
@@ -4846,11 +4848,20 @@ mod live_revoke_tests {
     }
 
     #[tokio::test]
+    async fn a_rejoined_guest_is_told_they_still_hold_control() {
+        let pool = test_pool_or_skip!();
+        let _billing = BillingMode::hosted();
+        let Rejoined { mate, rejoined, .. } = rejoin_on_a_pro_plan(&pool).await;
+        let (_, control) = rejoined.expect("the rejoin is admitted");
+        assert_eq!(control["holder"], mate.to_string());
+    }
+
+    #[tokio::test]
     async fn a_stale_guest_socket_closing_late_leaves_the_rejoined_one_alone() {
         let pool = test_pool_or_skip!();
         let _billing = BillingMode::hosted();
         let Rejoined { manager, session_id, mate, mut host, mut stale, rejoined } = rejoin_on_a_pro_plan(&pool).await;
-        let mut rejoined = rejoined.expect("the rejoin is admitted");
+        let (mut rejoined, _) = rejoined.expect("the rejoin is admitted");
 
         stale.send(WsMessage::Close(None)).await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async { while stale.next().await.is_some() {} })
@@ -4859,15 +4870,18 @@ mod live_revoke_tests {
         // Nothing to wait on: the stale socket's cleanup must do nothing, so give it time to.
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
+        let attached = manager.sessions.lock().await.get(&session_id).is_some_and(|s| {
+            s.direct.contains_key(&mate) && s.participants.contains_key(&mate) && s.control_holder == mate
+        });
+        assert!(attached, "the rejoined socket keeps its entries and control");
         assert_still_relayed(&mut host, &mut rejoined).await;
-        rejoined.send(WsMessage::Text(r#"{"type":"request_control"}"#.into())).await.unwrap();
-        let seen = frames_through(&mut host, "control_update").await.expect("the host hears the control request");
+        send_json(&mut host, serde_json::json!({"type": "grant_control", "target_user_id": mate})).await;
+        let seen = frames_through(&mut host, "control_update").await.expect("the host hears the grant");
         assert!(
             !seen.iter().any(|f| f["type"] == "participant_left" && f["user_id"] == mate.to_string()),
             "the stale socket closing must not announce the guest left: {seen:?}"
         );
-        let attached = manager.sessions.lock().await.get(&session_id).is_some_and(|s| s.direct.contains_key(&mate) && s.participants.contains_key(&mate));
-        assert!(attached, "the rejoined socket keeps its entries");
+        assert_eq!(seen.last().unwrap()["holder"], mate.to_string(), "nothing handed control back first: {seen:?}");
         let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM terminal_session_participants WHERE session_id = $1 AND user_id = $2")
             .bind(session_id)
             .bind(mate)

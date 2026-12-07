@@ -115,13 +115,17 @@ impl SessionState {
         self.access_changed.send_replace(());
     }
 
-    pub fn broadcast_control(&self) {
-        let update = serde_json::json!({
+    pub fn control_frame(&self) -> String {
+        serde_json::json!({
             "type": "control_update",
             "holder": self.control_holder,
             "requester": self.pending_control_request,
-        });
-        let _ = self.tx.send(update.to_string());
+        })
+        .to_string()
+    }
+
+    pub fn broadcast_control(&self) {
+        let _ = self.tx.send(self.control_frame());
     }
 
     /// Hands control back to the host if `user` holds it, and drops their pending request.
