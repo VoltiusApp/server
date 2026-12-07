@@ -155,7 +155,8 @@ start_tunnel() {
 verify() {
   local fails=0
   for _ in $(seq 1 30); do
-    [ "$(docker inspect -f '{{.State.Health.Status}}' voltius-server voltius-lb 2>/dev/null | sort -u)" = "healthy" ] && break
+    health=$(docker inspect -f '{{.State.Health.Status}}' voltius-server voltius-lb 2>/dev/null) \
+      && [ "$(echo "$health" | sort -u)" = "healthy" ] && break
     sleep 5
   done
   docker inspect -f '{{.Name}} {{.State.Health.Status}}' voltius-server voltius-lb voltius-db || fails=1

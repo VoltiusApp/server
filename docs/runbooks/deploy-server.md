@@ -106,13 +106,22 @@ instance drains and restarts it holds incoming requests (up to 10 s, `lb_try_dur
 SSE streams are closed by the drain and reconnect on their own.
 
 Recreating `voltius-lb` itself (a `Caddyfile` change, a new Caddy image) cuts every open SSE
-stream and terminal socket at once; the apps reconnect. Validate a `Caddyfile` change first:
+stream and terminal socket at once; the apps reconnect. Compose does not notice a changed
+`Caddyfile` (it is a bind mount), so a plain `up -d lb` keeps the old config, and the next restart
+of the container would load the new one unvalidated. Validate, then force the recreate right away:
 
 ```sh
-docker run --rm -v "$PWD/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2.11.9-alpine \
+docker run --rm -v "$PWD/Caddyfile:/etc/caddy/Caddyfile:ro" "$(docker inspect -f '{{.Config.Image}}' voltius-lb)" \
   caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
-docker compose -p voltius --env-file .env.prod -f compose.prod.yml up -d lb
+docker compose -p voltius --env-file .env.prod -f compose.prod.yml up -d --force-recreate lb
 ```
+
+To take the load balancer out of the path, point the tunnel back at the server first:
+`service = "http://voltius-server:8080"` in `infra/cloudflare/tunnel_api.tf`, then `tofu apply` in
+`voltius-tofu/infra/cloudflare`. The server answers on its container port whatever its host port,
+so that alone bypasses Caddy. Only if an older `compose.prod.yml` that publishes the server on
+14372 must come back: `docker stop voltius-lb && docker rm voltius-lb` first, then `up -d server`
+with that file; otherwise the server cannot bind 14372 and stays down.
 
 The upstream list already names `voltius-server-b`. While it does not exist, Caddy counts it as
 unhealthy and routes everything to `voltius-server`; turning on a second instance needs no

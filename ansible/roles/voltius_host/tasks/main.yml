@@ -1,7 +1,7 @@
 ---
 - name: Refuse to reshape a host that is already serving
   ansible.builtin.shell:
-    cmd: docker ps --filter name=^voltius-server$ --filter status=running --format '{{ "{{" }}.Names{{ "}}" }}'
+    cmd: docker ps {% for c in voltius_serving_containers %}--filter name=^{{ c }}$ {% endfor %}--filter status=running --format '{{ "{{" }}.Names{{ "}}" }}'
   register: voltius_host_running
   changed_when: false
 
@@ -9,7 +9,7 @@
   ansible.builtin.assert:
     that: voltius_host_running.stdout == "" or voltius_host_allow_live | default(false)
     fail_msg: >-
-      voltius-server is running here. site.yml prepares an idle host; pass
+      {{ voltius_serving_containers | join(' or ') }} is running here. site.yml prepares an idle host; pass
       -e voltius_host_allow_live=true only to re-run it against a live one.
 
 - name: Create the directories

@@ -140,7 +140,8 @@ same server, so the switch drops nothing. The `voltius-api` tunnel enters at `vo
 ## Rollback
 
 Before the target promotes in phase 5: remove its `voltius-restore` container, then start
-the source's database stack, `voltius-server`, `voltius-lb` and `cloudflared-voltius-api`. Nothing has
+the source's database stack, `voltius-server` and `cloudflared-voltius-api` (`voltius-lb` was
+never stopped). Nothing has
 moved.
 
 After it: stop the target's connector and database stack, then start the source's —

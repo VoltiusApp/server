@@ -80,7 +80,8 @@ in this repo does it.
 ## `/ready`
 
 `GET /ready` (`src/routes/health.rs`) is for a load balancer deciding whether to route to this
-instance; `voltius-lb` asks it every second. It is neither the container healthcheck nor the Instatus probe. It answers 200 with
+instance; `voltius-lb` asks it every second. It is neither the container healthcheck nor the
+Instatus probe. It answers 200 with
 `{"ready": true, "instance": "<id>"}`, or 503 with `{"ready": false, "reason": ...}`, checking in
 this order:
 

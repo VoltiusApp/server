@@ -37,14 +37,14 @@
   tasks:
     - name: Refuse to rehearse on a host that serves
       ansible.builtin.shell:
-        cmd: docker ps -a --filter name=^voltius-server$ --filter name=^voltius-lb$ --format '{{ "{{" }}.Names{{ "}}" }}'
+        cmd: docker ps -a {% for c in voltius_serving_containers %}--filter name=^{{ c }}$ {% endfor %}--format '{{ "{{" }}.Names{{ "}}" }}'
       register: voltius_rehearse_guard
       changed_when: false
 
     - name: Stop if this is a production host
       ansible.builtin.assert:
         that: voltius_rehearse_guard.stdout == ""
-        fail_msg: "{{ inventory_hostname }} has a voltius-server or voltius-lb container — rehearse on a throwaway host"
+        fail_msg: "{{ inventory_hostname }} has a {{ voltius_serving_containers | join(' or ') }} container — rehearse on a throwaway host"
 
     # A non-interactive run passes voltius_age_key_file, a path on the
     # controller — ideally under /dev/shm, so the key never reaches a disk.

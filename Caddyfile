@@ -1,11 +1,11 @@
 {
 	admin off
 	auto_https off
-	# Each second's failed health check of an absent voltius-server-b is logged at info.
+	# An absent voltius-server-b fails a health check every second, logged at info.
 	log default {
 		level WARN
 	}
-	# Only cloudflared and loopback reach this proxy; the server takes the rightmost untrusted X-Forwarded-For entry.
+	# Only the cloudflare network and the host reach this proxy; the server takes the rightmost untrusted X-Forwarded-For entry.
 	servers {
 		trusted_proxies static private_ranges
 	}
@@ -20,6 +20,8 @@
 		health_uri /ready
 		health_interval 1s
 		health_timeout 2s
+		# One slow /ready must not take the only instance out; drain still shows within READY_DRAIN_DELAY_SECS.
+		health_fails 3
 		flush_interval -1
 	}
 }
