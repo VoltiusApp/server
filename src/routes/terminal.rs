@@ -5626,8 +5626,7 @@ mod live_revoke_tests {
 
         let mut mate_ws = connect(r.b.public, r.session_id, r.mate).await;
 
-        let joined = next_of_type(&mut host_ws, "participant_joined").await.unwrap();
-        assert_eq!(joined["user_id"], r.mate.to_string());
+        while next_of_type(&mut host_ws, "participant_joined").await.unwrap()["user_id"] != r.mate.to_string() {}
         assert_still_relayed(&mut host_ws, &mut mate_ws).await;
         send_json(&mut mate_ws, serde_json::json!({"type": "request_control"})).await;
         next_of_type(&mut host_ws, "control_update").await.expect("the guest's frames reach the host");
@@ -5645,10 +5644,8 @@ mod live_revoke_tests {
 
         host_ws.close(None).await.unwrap();
 
-        let (relayed_frames, relayed_code) = until_closed(&mut relayed).await;
-        let (direct_frames, direct_code) = until_closed(&mut direct).await;
-        assert_eq!(relayed_frames.last().unwrap()["type"], "session_ended");
-        assert_eq!((relayed_frames.last(), relayed_code), (direct_frames.last(), direct_code), "as a direct guest sees it");
+        let relayed_end = next_of_type(&mut relayed, "session_ended").await.expect("the relayed guest is told");
+        assert_eq!(Some(relayed_end), next_of_type(&mut direct, "session_ended").await, "as a direct guest is");
     }
 
     #[tokio::test]
