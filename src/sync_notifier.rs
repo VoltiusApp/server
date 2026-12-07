@@ -1,9 +1,20 @@
+use serde::{Deserialize, Serialize};
+use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions};
 use sqlx::PgPool;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::broadcast;
+use std::time::Duration;
+use tokio::sync::{broadcast, mpsc};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
-#[derive(Clone, Debug)]
+const CHANNEL: &str = "voltius_events";
+const MAX_PAYLOAD: usize = 8000;
+const PUBLISH_FOR: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "t")]
 pub enum SyncEvent {
     /// Another device pushed a blob for this user.
     BlobPushed { user_id: Uuid, device_id: String },
@@ -36,9 +47,14 @@ pub enum SyncEvent {
     SessionEnded { recipient: Uuid, session_id: Uuid },
     /// Some of this user's login sessions were signed out.
     LoginSessionsEnded { user_id: Uuid, ended: EndedSessions },
+    /// Terminal sessions of this team (every session when `None`) must re-run admission.
+    AccessChanged { team: Option<Uuid> },
+    /// Local only: the listener reconnected, so events may have been missed.
+    #[serde(skip)]
+    ListenerLost,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EndedSessions {
     One(Uuid),
     AllBut(Option<Uuid>),
@@ -60,32 +76,85 @@ pub struct SyncNotifier(Arc<Inner>);
 
 struct Inner {
     tx: broadcast::Sender<SyncEvent>,
+    bus: Option<Bus>,
+}
+
+struct Bus {
+    queue: mpsc::UnboundedSender<SyncEvent>,
+    listening: Arc<AtomicBool>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    listener_name: String,
 }
 
 impl SyncNotifier {
     pub fn new() -> Self {
         let (tx, _) = broadcast::channel(512);
-        Self(Arc::new(Inner { tx }))
+        Self(Arc::new(Inner { tx, bus: None }))
+    }
+
+    pub async fn start(pool: PgPool, database_url: &str) -> Self {
+        let (tx, _) = broadcast::channel(512);
+        let (queue, pending) = mpsc::unbounded_channel();
+        let listening = Arc::new(AtomicBool::new(false));
+        let listener_name = format!("voltius-listener-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        tokio::spawn(publish(pool, pending));
+        tokio::spawn(listen(database_url.to_string(), listener_name.clone(), tx.clone(), listening.clone()));
+        for _ in 0..200 {
+            if listening.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Self(Arc::new(Inner { tx, bus: Some(Bus { queue, listening, listener_name }) }))
+    }
+
+    pub fn is_listening(&self) -> bool {
+        self.0.bus.as_ref().is_none_or(|bus| bus.listening.load(Ordering::SeqCst))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn listener_name(&self) -> Option<String> {
+        self.0.bus.as_ref().map(|bus| bus.listener_name.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject(&self, event: SyncEvent) {
+        let _ = self.0.tx.send(event);
+    }
+
+    fn send(&self, event: SyncEvent) {
+        match &self.0.bus {
+            Some(bus) => {
+                let _ = bus.queue.send(event);
+            }
+            None => {
+                let _ = self.0.tx.send(event);
+            }
+        }
+    }
+
+    pub fn notify_access_changed(&self, team: Option<Uuid>) {
+        self.send(SyncEvent::AccessChanged { team });
     }
 
     pub fn notify(&self, user_id: Uuid, pusher_device_id: String) {
-        let _ = self.0.tx.send(SyncEvent::BlobPushed {
+        self.send(SyncEvent::BlobPushed {
             user_id,
             device_id: pusher_device_id,
         });
     }
 
     pub fn notify_membership_changed(&self, user_id: Uuid, team_id: Uuid, added: bool) {
-        let _ = self.0.tx.send(SyncEvent::MembershipChanged { user_id, team_id, added });
+        self.send(SyncEvent::MembershipChanged { user_id, team_id, added });
     }
 
     /// Not a membership change — see `SyncEvent::VaultKeyChanged`.
     pub fn notify_vault_key_changed(&self, user_id: Uuid) {
-        let _ = self.0.tx.send(SyncEvent::VaultKeyChanged { user_id });
+        self.send(SyncEvent::VaultKeyChanged { user_id });
     }
 
     pub fn notify_login_sessions_ended(&self, user_id: Uuid, ended: EndedSessions) {
-        let _ = self.0.tx.send(SyncEvent::LoginSessionsEnded { user_id, ended });
+        self.send(SyncEvent::LoginSessionsEnded { user_id, ended });
     }
 
     /// After a token-version bump: devices refresh, and streams of every other session close.
@@ -111,7 +180,7 @@ impl SyncNotifier {
     }
 
     pub fn notify_plan_changed(&self, user_id: Uuid) {
-        let _ = self.0.tx.send(SyncEvent::PlanChanged { user_id });
+        self.send(SyncEvent::PlanChanged { user_id });
     }
 
     /// Tell this user's own devices to refetch `/my/pending-invitations`, after
@@ -130,7 +199,7 @@ impl SyncNotifier {
     }
 
     pub fn notify_presence_changed(&self, recipient: Uuid, subject: Uuid, online: bool) {
-        let _ = self.0.tx.send(SyncEvent::PresenceChanged {
+        self.send(SyncEvent::PresenceChanged {
             recipient,
             subject,
             online,
@@ -144,7 +213,7 @@ impl SyncNotifier {
         connection_id: String,
         in_use: bool,
     ) {
-        let _ = self.0.tx.send(SyncEvent::ConnectionUsageChanged {
+        self.send(SyncEvent::ConnectionUsageChanged {
             recipient,
             subject,
             connection_id,
@@ -153,7 +222,7 @@ impl SyncNotifier {
     }
 
     pub fn notify_session_shared(&self, recipient: Uuid, session_id: Uuid, host_user_id: Uuid) {
-        let _ = self.0.tx.send(SyncEvent::SessionShared {
+        self.send(SyncEvent::SessionShared {
             recipient,
             session_id,
             host_user_id,
@@ -161,7 +230,7 @@ impl SyncNotifier {
     }
 
     pub fn notify_session_ended(&self, recipient: Uuid, session_id: Uuid) {
-        let _ = self.0.tx.send(SyncEvent::SessionEnded {
+        self.send(SyncEvent::SessionEnded {
             recipient,
             session_id,
         });
@@ -169,6 +238,104 @@ impl SyncNotifier {
 
     pub fn subscribe(&self) -> broadcast::Receiver<SyncEvent> {
         self.0.tx.subscribe()
+    }
+}
+
+fn encode(event: &SyncEvent) -> Option<String> {
+    match serde_json::to_string(event) {
+        Ok(payload) if payload.len() <= MAX_PAYLOAD => Some(payload),
+        Ok(payload) => {
+            error!(bytes = payload.len(), "Bus event too large for NOTIFY; dropped");
+            None
+        }
+        Err(e) => {
+            error!(error = %e, ?event, "Bus event could not be encoded; dropped");
+            None
+        }
+    }
+}
+
+fn count_dropped() {
+    metrics::counter!("voltius_bus_events_dropped_total").increment(1);
+}
+
+async fn publish(pool: PgPool, mut pending: mpsc::UnboundedReceiver<SyncEvent>) {
+    while let Some(event) = pending.recv().await {
+        let Some(payload) = encode(&event) else {
+            count_dropped();
+            continue;
+        };
+        let deadline = tokio::time::Instant::now() + PUBLISH_FOR;
+        let mut wait = Duration::from_millis(100);
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let sent = tokio::time::timeout(
+                left,
+                sqlx::query("SELECT pg_notify($1, $2)").bind(CHANNEL).bind(&payload).execute(&pool),
+            )
+            .await;
+            let error = match sent {
+                Ok(Ok(_)) => break,
+                Ok(Err(e)) => e.to_string(),
+                Err(_) => "timed out".to_string(),
+            };
+            if tokio::time::Instant::now() + wait >= deadline {
+                error!(%error, ?event, "Bus event not published; dropped");
+                count_dropped();
+                break;
+            }
+            tokio::time::sleep(wait).await;
+            wait *= 2;
+        }
+    }
+}
+
+async fn connect_listener(database_url: &str, name: &str) -> Result<PgListener, sqlx::Error> {
+    let options = PgConnectOptions::from_str(database_url)?.application_name(name);
+    let pool = PgPoolOptions::new().max_connections(1).connect_with(options).await?;
+    let mut listener = PgListener::connect_with(&pool).await?;
+    listener.listen(CHANNEL).await?;
+    Ok(listener)
+}
+
+async fn listen(database_url: String, name: String, tx: broadcast::Sender<SyncEvent>, listening: Arc<AtomicBool>) {
+    let mut reconnecting = false;
+    let mut backoff = Duration::from_millis(250);
+    loop {
+        match connect_listener(&database_url, &name).await {
+            Ok(mut listener) => {
+                listening.store(true, Ordering::SeqCst);
+                backoff = Duration::from_millis(250);
+                if reconnecting {
+                    info!("Event listener reconnected; closing streams so clients catch up");
+                    let _ = tx.send(SyncEvent::ListenerLost);
+                }
+                loop {
+                    match listener.try_recv().await {
+                        Ok(Some(notification)) => match serde_json::from_str::<SyncEvent>(notification.payload()) {
+                            Ok(event) => {
+                                let _ = tx.send(event);
+                            }
+                            Err(e) => warn!(error = %e, "Skipped an unreadable bus event"),
+                        },
+                        Ok(None) => {
+                            warn!("Event listener connection lost");
+                            break;
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "Event listener failed");
+                            break;
+                        }
+                    }
+                }
+                listening.store(false, Ordering::SeqCst);
+                metrics::counter!("voltius_bus_listener_reconnects_total").increment(1);
+            }
+            Err(e) => warn!(error = %e, "Event listener could not connect"),
+        }
+        reconnecting = true;
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(5));
     }
 }
 
@@ -292,5 +459,125 @@ mod tests {
         assert!(EndedSessions::AllBut(None).covers(Some(a)));
         assert!(!EndedSessions::AllBut(None).covers(None));
         assert!(!EndedSessions::One(a).covers(None));
+    }
+
+    fn every_published_variant() -> Vec<SyncEvent> {
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        vec![
+            SyncEvent::BlobPushed { user_id: a, device_id: "device".into() },
+            SyncEvent::MembershipChanged { user_id: a, team_id: b, added: true },
+            SyncEvent::VaultKeyChanged { user_id: a },
+            SyncEvent::PlanChanged { user_id: a },
+            SyncEvent::PresenceChanged { recipient: a, subject: b, online: false },
+            SyncEvent::ConnectionUsageChanged { recipient: a, subject: b, connection_id: "c".into(), in_use: true },
+            SyncEvent::SessionShared { recipient: a, session_id: b, host_user_id: a },
+            SyncEvent::SessionEnded { recipient: a, session_id: b },
+            SyncEvent::LoginSessionsEnded { user_id: a, ended: EndedSessions::One(b) },
+            SyncEvent::LoginSessionsEnded { user_id: a, ended: EndedSessions::AllBut(None) },
+            SyncEvent::AccessChanged { team: Some(b) },
+            SyncEvent::AccessChanged { team: None },
+        ]
+    }
+
+    #[test]
+    fn every_published_variant_round_trips_through_json() {
+        for event in every_published_variant() {
+            let payload = encode(&event).expect("encodes");
+            assert!(payload.len() < MAX_PAYLOAD);
+            let back: SyncEvent = serde_json::from_str(&payload).unwrap();
+            assert_eq!(format!("{back:?}"), format!("{event:?}"));
+        }
+    }
+
+    #[test]
+    fn listener_loss_and_oversized_events_are_never_published() {
+        assert!(encode(&SyncEvent::ListenerLost).is_none());
+        let big = SyncEvent::BlobPushed { user_id: Uuid::new_v4(), device_id: "x".repeat(9000) };
+        assert!(encode(&big).is_none());
+    }
+
+    #[test]
+    fn an_unknown_variant_fails_to_parse_without_panicking() {
+        assert!(serde_json::from_str::<SyncEvent>(r#"{"t":"Future","x":1}"#).is_err());
+        assert!(serde_json::from_str::<SyncEvent>("not json").is_err());
+    }
+
+    async fn started(pool: &PgPool) -> SyncNotifier {
+        let notifier = SyncNotifier::start(pool.clone(), &std::env::var("TEST_DATABASE_URL").unwrap()).await;
+        assert!(notifier.is_listening());
+        notifier
+    }
+
+    async fn next_plan_change(rx: &mut broadcast::Receiver<SyncEvent>, user: Uuid) -> bool {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match rx.recv().await {
+                    Ok(SyncEvent::PlanChanged { user_id }) if user_id == user => return,
+                    Err(broadcast::error::RecvError::Closed) => std::future::pending::<()>().await,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    async fn terminate_listener(pool: &PgPool, notifier: &SyncNotifier) {
+        let name = notifier.listener_name().unwrap();
+        let ended: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM (SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1) t",
+        )
+        .bind(&name)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(ended, 1, "exactly one listener connection named {name}");
+    }
+
+    #[tokio::test]
+    async fn an_event_reaches_subscribers_of_both_instances_through_postgres() {
+        let pool = test_pool_or_skip!();
+        let (a, b) = (started(&pool).await, started(&pool).await);
+        let (mut on_a, mut on_b) = (a.subscribe(), b.subscribe());
+        let user = Uuid::new_v4();
+        a.notify_plan_changed(user);
+        assert!(next_plan_change(&mut on_a, user).await, "the emitter hears it through LISTEN");
+        assert!(next_plan_change(&mut on_b, user).await, "the other instance hears it");
+    }
+
+    #[tokio::test]
+    async fn listener_loss_is_reported_after_relisten() {
+        let pool = test_pool_or_skip!();
+        let notifier = started(&pool).await;
+        let mut rx = notifier.subscribe();
+        terminate_listener(&pool, &notifier).await;
+        let lost = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(SyncEvent::ListenerLost) = rx.recv().await {
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(lost.is_ok(), "ListenerLost after the listener came back");
+        assert!(notifier.is_listening());
+        let user = Uuid::new_v4();
+        notifier.notify_plan_changed(user);
+        assert!(next_plan_change(&mut rx, user).await);
+    }
+
+    #[tokio::test]
+    async fn a_foreign_payload_is_skipped() {
+        let pool = test_pool_or_skip!();
+        let notifier = started(&pool).await;
+        let mut rx = notifier.subscribe();
+        sqlx::query("SELECT pg_notify('voltius_events', 'not json')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let user = Uuid::new_v4();
+        notifier.notify_plan_changed(user);
+        assert!(next_plan_change(&mut rx, user).await);
+        assert!(notifier.is_listening());
     }
 }
