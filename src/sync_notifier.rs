@@ -12,6 +12,8 @@ use uuid::Uuid;
 const CHANNEL: &str = "voltius_events";
 const MAX_PAYLOAD: usize = 8000;
 const PUBLISH_FOR: Duration = Duration::from_secs(5);
+const HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
+const LISTENER_SILENCE: Duration = Duration::from_secs(90);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "t")]
@@ -49,7 +51,9 @@ pub enum SyncEvent {
     LoginSessionsEnded { user_id: Uuid, ended: EndedSessions },
     /// Terminal sessions of this team (every session when `None`) must re-run admission.
     AccessChanged { team: Option<Uuid> },
-    /// Local only: the listener reconnected, so events may have been missed.
+    /// Keeps a silent listener connection provably alive; never forwarded.
+    Heartbeat,
+    /// Local only: events may have been missed (listener reconnected or a publish failed).
     #[serde(skip)]
     ListenerLost,
 }
@@ -94,12 +98,28 @@ impl SyncNotifier {
     }
 
     pub async fn start(pool: PgPool, database_url: &str) -> Self {
+        Self::start_with(pool, database_url, HEARTBEAT_EVERY, LISTENER_SILENCE).await
+    }
+
+    async fn start_with(pool: PgPool, database_url: &str, heartbeat: Duration, silence: Duration) -> Self {
         let (tx, _) = broadcast::channel(512);
         let (queue, pending) = mpsc::unbounded_channel();
         let listening = Arc::new(AtomicBool::new(false));
         let listener_name = format!("voltius-listener-{}", &Uuid::new_v4().simple().to_string()[..8]);
-        tokio::spawn(publish(pool, pending));
-        tokio::spawn(listen(database_url.to_string(), listener_name.clone(), tx.clone(), listening.clone()));
+        tokio::spawn(publish(pool, pending, tx.clone()));
+        tokio::spawn(listen(database_url.to_string(), listener_name.clone(), tx.clone(), listening.clone(), silence));
+        tokio::spawn({
+            let queue = queue.clone();
+            async move {
+                let mut interval = tokio::time::interval(heartbeat);
+                loop {
+                    interval.tick().await;
+                    if queue.send(SyncEvent::Heartbeat).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
         for _ in 0..200 {
             if listening.load(Ordering::SeqCst) {
                 break;
@@ -251,7 +271,7 @@ impl SyncNotifier {
 
 fn encode(event: &SyncEvent) -> Option<String> {
     match serde_json::to_string(event) {
-        Ok(payload) if payload.len() <= MAX_PAYLOAD => Some(payload),
+        Ok(payload) if payload.len() < MAX_PAYLOAD => Some(payload),
         Ok(payload) => {
             error!(bytes = payload.len(), "Bus event too large for NOTIFY; dropped");
             None
@@ -267,7 +287,7 @@ fn count_dropped() {
     metrics::counter!("voltius_bus_events_dropped_total").increment(1);
 }
 
-async fn publish(pool: PgPool, mut pending: mpsc::UnboundedReceiver<SyncEvent>) {
+async fn publish(pool: PgPool, mut pending: mpsc::UnboundedReceiver<SyncEvent>, local: broadcast::Sender<SyncEvent>) {
     while let Some(event) = pending.recv().await {
         let Some(payload) = encode(&event) else {
             count_dropped();
@@ -282,14 +302,16 @@ async fn publish(pool: PgPool, mut pending: mpsc::UnboundedReceiver<SyncEvent>) 
                 sqlx::query("SELECT pg_notify($1, $2)").bind(CHANNEL).bind(&payload).execute(&pool),
             )
             .await;
-            let error = match sent {
+            let (error, retry) = match sent {
                 Ok(Ok(_)) => break,
-                Ok(Err(e)) => e.to_string(),
-                Err(_) => "timed out".to_string(),
+                Ok(Err(e @ sqlx::Error::Database(_))) => (e.to_string(), false),
+                Ok(Err(e)) => (e.to_string(), true),
+                Err(_) => ("timed out".to_string(), true),
             };
-            if tokio::time::Instant::now() + wait >= deadline {
-                error!(%error, ?event, "Bus event not published; dropped");
+            if !retry || tokio::time::Instant::now() + wait >= deadline {
+                error!(%error, ?event, "Bus event not published; dropped, closing streams so clients catch up");
                 count_dropped();
+                let _ = local.send(SyncEvent::ListenerLost);
                 break;
             }
             tokio::time::sleep(wait).await;
@@ -300,38 +322,51 @@ async fn publish(pool: PgPool, mut pending: mpsc::UnboundedReceiver<SyncEvent>) 
 
 async fn connect_listener(database_url: &str, name: &str) -> Result<PgListener, sqlx::Error> {
     let options = PgConnectOptions::from_str(database_url)?.application_name(name);
-    let pool = PgPoolOptions::new().max_connections(1).connect_with(options).await?;
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect_with(options)
+        .await?;
     let mut listener = PgListener::connect_with(&pool).await?;
+    listener.eager_reconnect(false);
     listener.listen(CHANNEL).await?;
     Ok(listener)
 }
 
-async fn listen(database_url: String, name: String, tx: broadcast::Sender<SyncEvent>, listening: Arc<AtomicBool>) {
-    let mut reconnecting = false;
+async fn listen(
+    database_url: String,
+    name: String,
+    tx: broadcast::Sender<SyncEvent>,
+    listening: Arc<AtomicBool>,
+    silence: Duration,
+) {
     let mut backoff = Duration::from_millis(250);
     loop {
         match connect_listener(&database_url, &name).await {
             Ok(mut listener) => {
                 listening.store(true, Ordering::SeqCst);
                 backoff = Duration::from_millis(250);
-                if reconnecting {
-                    info!("Event listener reconnected; closing streams so clients catch up");
-                    let _ = tx.send(SyncEvent::ListenerLost);
-                }
+                info!("Event listener connected; closing streams so clients catch up");
+                let _ = tx.send(SyncEvent::ListenerLost);
                 loop {
-                    match listener.try_recv().await {
-                        Ok(Some(notification)) => match serde_json::from_str::<SyncEvent>(notification.payload()) {
+                    match tokio::time::timeout(silence, listener.try_recv()).await {
+                        Ok(Ok(Some(notification))) => match serde_json::from_str::<SyncEvent>(notification.payload()) {
+                            Ok(SyncEvent::Heartbeat) => {}
                             Ok(event) => {
                                 let _ = tx.send(event);
                             }
                             Err(e) => warn!(error = %e, "Skipped an unreadable bus event"),
                         },
-                        Ok(None) => {
+                        Ok(Ok(None)) => {
                             warn!("Event listener connection lost");
                             break;
                         }
-                        Err(e) => {
+                        Ok(Err(e)) => {
                             warn!(error = %e, "Event listener failed");
+                            break;
+                        }
+                        Err(_) => {
+                            warn!(silent_secs = silence.as_secs(), "Event listener heard nothing, not even a heartbeat");
                             break;
                         }
                     }
@@ -341,7 +376,6 @@ async fn listen(database_url: String, name: String, tx: broadcast::Sender<SyncEv
             }
             Err(e) => warn!(error = %e, "Event listener could not connect"),
         }
-        reconnecting = true;
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(Duration::from_secs(5));
     }
@@ -484,6 +518,7 @@ mod tests {
             SyncEvent::LoginSessionsEnded { user_id: a, ended: EndedSessions::AllBut(None) },
             SyncEvent::AccessChanged { team: Some(b) },
             SyncEvent::AccessChanged { team: None },
+            SyncEvent::Heartbeat,
         ]
     }
 
@@ -505,22 +540,27 @@ mod tests {
     }
 
     #[test]
+    fn a_payload_at_the_postgres_limit_is_dropped() {
+        let user_id = Uuid::new_v4();
+        let overhead = encode(&SyncEvent::BlobPushed { user_id, device_id: String::new() }).unwrap().len();
+        let at = |len| SyncEvent::BlobPushed { user_id, device_id: "x".repeat(len - overhead) };
+        assert_eq!(encode(&at(MAX_PAYLOAD - 1)).map(|p| p.len()), Some(MAX_PAYLOAD - 1));
+        assert!(encode(&at(MAX_PAYLOAD)).is_none());
+    }
+
+    #[test]
     fn an_unknown_variant_fails_to_parse_without_panicking() {
         assert!(serde_json::from_str::<SyncEvent>(r#"{"t":"Future","x":1}"#).is_err());
         assert!(serde_json::from_str::<SyncEvent>("not json").is_err());
     }
 
-    async fn started(pool: &PgPool) -> SyncNotifier {
-        let notifier = SyncNotifier::start(pool.clone(), &std::env::var("TEST_DATABASE_URL").unwrap()).await;
-        assert!(notifier.is_listening());
-        notifier
-    }
+    use crate::test_support::{started_notifier as started, terminate_listener};
 
-    async fn next_plan_change(rx: &mut broadcast::Receiver<SyncEvent>, user: Uuid) -> bool {
-        tokio::time::timeout(Duration::from_secs(5), async {
+    async fn next_matching(rx: &mut broadcast::Receiver<SyncEvent>, wait: Duration, want: impl Fn(&SyncEvent) -> bool) -> bool {
+        tokio::time::timeout(wait, async {
             loop {
                 match rx.recv().await {
-                    Ok(SyncEvent::PlanChanged { user_id }) if user_id == user => return,
+                    Ok(event) if want(&event) => return,
                     Err(broadcast::error::RecvError::Closed) => std::future::pending::<()>().await,
                     _ => {}
                 }
@@ -530,16 +570,12 @@ mod tests {
         .is_ok()
     }
 
-    async fn terminate_listener(pool: &PgPool, notifier: &SyncNotifier) {
-        let name = notifier.listener_name().unwrap();
-        let ended: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM (SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1) t",
-        )
-        .bind(&name)
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        assert_eq!(ended, 1, "exactly one listener connection named {name}");
+    async fn next_plan_change(rx: &mut broadcast::Receiver<SyncEvent>, user: Uuid) -> bool {
+        next_matching(rx, Duration::from_secs(5), |e| matches!(e, SyncEvent::PlanChanged { user_id } if *user_id == user)).await
+    }
+
+    async fn next_listener_lost(rx: &mut broadcast::Receiver<SyncEvent>) -> bool {
+        next_matching(rx, Duration::from_secs(10), |e| matches!(e, SyncEvent::ListenerLost)).await
     }
 
     #[tokio::test]
@@ -559,15 +595,7 @@ mod tests {
         let notifier = started(&pool).await;
         let mut rx = notifier.subscribe();
         terminate_listener(&pool, &notifier).await;
-        let lost = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if let Ok(SyncEvent::ListenerLost) = rx.recv().await {
-                    return;
-                }
-            }
-        })
-        .await;
-        assert!(lost.is_ok(), "ListenerLost after the listener came back");
+        assert!(next_listener_lost(&mut rx).await, "ListenerLost after the listener came back");
         assert!(notifier.is_listening());
         let user = Uuid::new_v4();
         notifier.notify_plan_changed(user);
@@ -587,6 +615,26 @@ mod tests {
         notifier.notify_plan_changed(user);
         assert!(next_plan_change(&mut rx, user).await);
         assert!(notifier.is_listening());
+    }
+
+    #[tokio::test]
+    async fn a_failed_publish_closes_local_streams() {
+        let _pool = test_pool_or_skip!();
+        let url = std::env::var("TEST_DATABASE_URL").unwrap();
+        let notifier = SyncNotifier::start(crate::test_support::dead_pool().await, &url).await;
+        let mut rx = notifier.subscribe();
+        notifier.notify_plan_changed(Uuid::new_v4());
+        assert!(next_listener_lost(&mut rx).await);
+    }
+
+    #[tokio::test]
+    async fn a_silent_listener_reconnects() {
+        let pool = test_pool_or_skip!();
+        let url = std::env::var("TEST_DATABASE_URL").unwrap();
+        let notifier =
+            SyncNotifier::start_with(pool, &url, Duration::from_secs(3600), Duration::from_millis(500)).await;
+        let mut rx = notifier.subscribe();
+        assert!(next_listener_lost(&mut rx).await);
     }
 
     async fn signed_out_after_listener_loss(pool: &PgPool, session: Option<Uuid>, user: Uuid) -> bool {

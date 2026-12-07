@@ -84,6 +84,7 @@ this order:
   (default 3), then stops accepting connections and waits up to `SHUTDOWN_GRACE_SECS`.
 - `lease`: its row in `server_instances` has not been renewed for 15 s, usually because Postgres
   was unreachable. It recovers on the next successful renewal, without a restart.
+- `listener`: the event bus listener is down (see below).
 - `database`: `SELECT 1` failed.
 
 ## Event bus
@@ -93,14 +94,18 @@ access rechecks) is published with `pg_notify('voltius_events', <json>)` and rea
 and terminal sockets of every instance, the emitting one included, only through a dedicated
 `LISTEN` connection named `voltius-listener-<8 hex>` in `pg_stat_activity`.
 
-- `Event listener connection lost` / `Event listener could not connect`: the listener is down;
-  `/ready` answers 503 with reason `listener` until it is back. It retries with a backoff capped
-  at 5 s.
-- `Event listener reconnected; closing streams so clients catch up`: every SSE stream on that
+- `Event listener connection lost`, `Event listener failed`, `Event listener could not connect`,
+  or `Event listener heard nothing, not even a heartbeat` (every instance publishes a heartbeat
+  every 30 s; 90 s of silence means a dead connection): the listener is down, and `/ready` answers
+  503 with reason `listener` until it is back. Each attempt waits at most 5 s for a connection,
+  with a backoff capped at 5 s between attempts.
+- `Event listener connected; closing streams so clients catch up`: every SSE stream on that
   instance is closed and every app reconnects and runs its full catch-up, and terminal sockets
   whose login session ended meanwhile are closed. Expect a burst of stream reconnects in the logs.
-- `Bus event not published; dropped` and `voltius_bus_events_dropped_total`: `pg_notify` kept
-  failing for 5 s. The event is lost; clients fix themselves on their next catch-up.
+  At boot it closes nothing.
+- `Bus event not published; dropped, closing streams so clients catch up` and
+  `voltius_bus_events_dropped_total`: `pg_notify` kept failing for 5 s, or Postgres rejected it.
+  The instance then does what a listener reconnect does, so no client keeps a stale view.
 - `voltius_bus_listener_reconnects_total` counts listener losses.
 
 ## Instance registry

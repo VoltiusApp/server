@@ -189,16 +189,10 @@ mod tests {
     #[tokio::test]
     async fn ready_is_503_while_the_listener_is_down() {
         let pool = crate::test_pool_or_skip!();
-        let url = std::env::var("TEST_DATABASE_URL").unwrap();
-        let notifier = SyncNotifier::start(pool.clone(), &url).await;
-        let name = notifier.listener_name().unwrap();
+        let notifier = crate::test_support::started_notifier(&pool).await;
         let instance = Instance::renewed(Some(tokio::time::Instant::now()));
+        crate::test_support::terminate_listener(&pool, &notifier).await;
         let mut saw_listener_down = false;
-        sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1")
-            .bind(&name)
-            .execute(&pool)
-            .await
-            .unwrap();
         for _ in 0..200 {
             let (status, body) = ready_with(pool.clone(), instance.clone(), notifier.clone()).await;
             if status == StatusCode::SERVICE_UNAVAILABLE && body["reason"] == "listener" {
