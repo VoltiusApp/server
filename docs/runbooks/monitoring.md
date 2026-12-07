@@ -115,16 +115,19 @@ is open or closed less than 30 s ago, so a reconnect (a deploy, a network blip, 
 reconnect) never shows them offline to teammates. `user_presence.online` is what teammates were
 last told; `connection_usage` holds the connections a user announced as in use.
 
-A sweeper runs every 5 s on one instance at a time. It closes the open streams of an instance whose
-lease expired more than 30 s ago (at the lease expiry) or whose row is gone (now), turns users with
-no live stream offline, clears their connection usage, and deletes closed streams older than 30 s.
+A sweeper runs every 5 s on one instance at a time. It closes the open streams of another instance
+whose lease expired more than 30 s ago (at the lease expiry) or whose row is gone (now), turns users
+with no live stream offline, clears their connection usage, and deletes closed streams older than
+30 s. Apps re-post their connection usage on every stream open, so a usage row older than the
+user's oldest open stream that was not re-posted within 15 s (an app that quit and relaunched) is
+dropped and its viewers told.
 
 - `Presence sweep turned users offline` (info, with `users`): normal.
 - `Presence sweep failed` (error): usually Postgres unreachable; the next sweep retries.
-- `Presence stream not recorded` (error): a stream opened without a row; that user may show
-  offline to teammates until they reconnect.
-- `Presence stream not marked closed; retrying` (warn): retried for about a minute; if it never
-  succeeds the user shows online until the instance restarts.
+- `Presence stream not recorded; refusing the stream so the app retries` (error): the stream is
+  answered 503 and the app reconnects a few seconds later.
+- `Presence stream not marked closed; retrying until it is` (warn), then `Presence stream marked
+  closed after retries` (info): the user shows online until the close lands.
 
 Read-only check:
 

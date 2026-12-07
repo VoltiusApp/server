@@ -1802,7 +1802,7 @@ pub struct PresenceResponse {
     count: usize,
 }
 
-/// GET /v1/admin/presence — users with a sync stream open, or closed less than the grace period ago.
+/// GET /v1/admin/presence — users teammates were last told are online.
 pub async fn get_presence(State(pool): State<PgPool>) -> Result<Json<PresenceResponse>, StatusCode> {
     let online = crate::presence::online_users(&pool).await.map_err(|e| {
         error!(error = %e, "Failed to read presence");

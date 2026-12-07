@@ -2385,8 +2385,7 @@ mod authz_tests {
         add_team_member(&pool, team, owner).await;
         let mate = seed_user(&pool).await;
         add_team_member(&pool, team, mate).await;
-        let instance = crate::presence::live_instance(&pool).await;
-        crate::presence::open_stream(&pool, &crate::sync_notifier::SyncNotifier::new(), mate, instance).await.unwrap();
+        crate::presence::online_now(&pool, mate).await;
 
         let members = list_members(State(pool.clone()), Extension(AuthUser(owner)), Path(team)).await.unwrap().0;
         let online = |id: Uuid| members.iter().find(|m| m.member.user_id == id).unwrap().is_online;

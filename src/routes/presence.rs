@@ -165,8 +165,7 @@ mod authz_tests {
     use axum::{Extension, Json};
 
     async fn with_stream(pool: &sqlx::PgPool, user: Uuid) {
-        let instance = crate::presence::live_instance(pool).await;
-        crate::presence::open_stream(pool, &SyncNotifier::new(), user, instance).await.unwrap();
+        crate::presence::online_now(pool, user).await;
     }
 
     async fn post(pool: &sqlx::PgPool, notifier: &SyncNotifier, user: Uuid, connection_id: &str, in_use: bool) -> Result<StatusCode, StatusCode> {
@@ -236,6 +235,21 @@ mod authz_tests {
         assert_eq!(post(&pool, &notifier, member, &connection, true).await.unwrap(), StatusCode::NO_CONTENT);
         assert!(usage_of(&pool, member).await.is_empty());
         assert!(rx.try_recv().is_err(), "nothing announced");
+    }
+
+    #[tokio::test]
+    async fn get_online_teammates_lists_only_online_teammates() {
+        let pool = test_pool_or_skip!();
+        let owner = seed_user(&pool).await;
+        let team = seed_team(&pool, owner).await;
+        let me = member_with_role(&pool, team, 0).await;
+        let mate = member_with_role(&pool, team, 0).await;
+        member_with_role(&pool, team, 0).await;
+        with_stream(&pool, mate).await;
+        with_stream(&pool, seed_user(&pool).await).await;
+
+        let Json(body) = get_online_teammates(State(pool.clone()), Extension(AuthUser(me))).await.unwrap();
+        assert_eq!(body.online, vec![mate]);
     }
 
     #[tokio::test]

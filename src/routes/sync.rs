@@ -211,15 +211,13 @@ pub async fn delete_blob(
 // ─── SSE stream ──────────────────────────────────────────────────────────────
 
 struct PresenceGuard {
-    stream: Option<Uuid>,
+    stream: crate::presence::Stream,
     pool: PgPool,
 }
 
 impl Drop for PresenceGuard {
     fn drop(&mut self) {
-        if let Some(stream) = self.stream {
-            crate::presence::close_stream(self.pool.clone(), stream);
-        }
+        crate::presence::close_stream(self.pool.clone(), self.stream);
     }
 }
 
@@ -233,18 +231,18 @@ pub async fn sync_stream(
     axum::Extension(notifier): axum::Extension<SyncNotifier>,
     axum::Extension(instance): axum::Extension<std::sync::Arc<crate::instances::Instance>>,
     axum::Extension(drain): axum::Extension<crate::shutdown::Drain>,
-) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+) -> Result<Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>>, StatusCode> {
     let user_id = auth.0;
 
     // Opening the stream is the app starting up or reconnecting — the coarsest
     // honest "this account is still in use" signal we have. Fire-and-forget.
     crate::last_seen::touch(&pool, user_id);
 
-    let stream = crate::presence::open_stream(&pool, &notifier, user_id, instance.id())
-        .await
-        .map_err(|e| error!(error = %e, %user_id, "Presence stream not recorded"))
-        .ok();
-    let guard = PresenceGuard { stream, pool: pool.clone() };
+    let guard = PresenceGuard { stream: crate::presence::Stream::new(user_id, instance.id()), pool: pool.clone() };
+    if let Err(e) = crate::presence::open_stream(&pool, &notifier, &guard.stream).await {
+        error!(error = %e, %user_id, "Presence stream not recorded; refusing the stream so the app retries");
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
 
     let rx = notifier.subscribe();
 
@@ -296,11 +294,11 @@ pub async fn sync_stream(
 
     // Ending the stream is what lets a draining server finish this response.
     let stream = futures_util::StreamExt::take_until(stream, drain.stopping());
-    Sse::new(stream).keep_alive(
+    Ok(Sse::new(stream).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(30))
             .text("heartbeat"),
-    )
+    ))
 }
 
 fn stream_continues(event: &SyncEvent, user_id: Uuid, session: Option<Uuid>) -> bool {
@@ -314,6 +312,20 @@ fn stream_continues(event: &SyncEvent, user_id: Uuid, session: Option<Uuid>) -> 
 #[cfg(test)]
 mod stream_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_stream_whose_presence_cannot_be_recorded_is_refused() {
+        let refused = sync_stream(
+            State(crate::test_support::dead_pool().await),
+            axum::Extension(AuthUser(Uuid::new_v4())),
+            axum::Extension(crate::auth::CurrentSession(None)),
+            axum::Extension(SyncNotifier::new()),
+            axum::Extension(crate::instances::Instance::renewed(None)),
+            axum::Extension(crate::shutdown::Drain::new()),
+        )
+        .await;
+        assert_eq!(refused.err(), Some(StatusCode::SERVICE_UNAVAILABLE));
+    }
     use crate::sync_notifier::EndedSessions;
 
     #[test]

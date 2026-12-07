@@ -282,13 +282,13 @@ async fn main() {
         });
     }
     {
-        let (pool, notifier) = (pool.clone(), notifier.clone());
+        let (pool, notifier, own_instance) = (pool.clone(), notifier.clone(), instance.id());
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(presence::SWEEP_EVERY);
             loop {
                 interval.tick().await;
                 jobs::exclusive(&pool, jobs::Job::Presence, || async {
-                    match presence::sweep(&pool, &notifier).await {
+                    match presence::sweep(&pool, &notifier, own_instance).await {
                         Ok(0) => {}
                         Ok(n) => tracing::info!(users = n, "Presence sweep turned users offline"),
                         Err(e) => tracing::error!(error = %e, "Presence sweep failed"),
