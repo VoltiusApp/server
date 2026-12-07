@@ -215,7 +215,7 @@ async fn sweep_users(
     ))
     .bind(only)
     .execute(pool)
-        .await?;
+    .await?;
     Ok(went_offline)
 }
 
