@@ -93,6 +93,21 @@ mod tests {
     use std::sync::Arc;
 
     #[tokio::test(start_paused = true)]
+    async fn an_announce_that_hangs_still_stops_after_the_delay() {
+        let drain = Drain::new();
+        tokio::spawn({
+            let drain = drain.clone();
+            async move {
+                drain
+                    .stop_after(async {}, std::future::pending(), Duration::from_secs(3))
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(3) + Duration::from_millis(10)).await;
+        assert!(drain.token.is_cancelled());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn announces_then_waits_the_delay_before_stopping() {
         let drain = Drain::new();
         let announced = Arc::new(AtomicBool::new(false));
