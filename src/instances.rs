@@ -21,6 +21,7 @@ pub struct Instance {
     stopped: AtomicBool,
     failing: AtomicBool,
     renewed_at: Mutex<Option<Instant>>,
+    writes: tokio::sync::Mutex<()>,
 }
 
 impl Instance {
@@ -32,6 +33,7 @@ impl Instance {
             stopped: AtomicBool::new(false),
             failing: AtomicBool::new(false),
             renewed_at: Mutex::new(None),
+            writes: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -58,6 +60,7 @@ impl Instance {
     }
 
     pub async fn renew(&self, pool: &PgPool) -> Result<(), sqlx::Error> {
+        let _writing = self.writes.lock().await;
         if self.stopped.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -114,9 +117,13 @@ impl Instance {
 
     pub async fn deregister(&self, pool: &PgPool) {
         self.stopped.store(true, Ordering::SeqCst);
-        let delete = sqlx::query("DELETE FROM server_instances WHERE id = $1")
-            .bind(self.id)
-            .execute(pool);
+        let delete = async {
+            let _writing = self.writes.lock().await;
+            sqlx::query("DELETE FROM server_instances WHERE id = $1")
+                .bind(self.id)
+                .execute(pool)
+                .await
+        };
         let error = match tokio::time::timeout(DEREGISTER_WITHIN, delete).await {
             Ok(Ok(_)) => return,
             Ok(Err(e)) => e.to_string(),
@@ -231,6 +238,21 @@ mod tests {
         assert!(row(&pool, instance.id()).await.is_none());
         instance.renew(&pool).await.unwrap();
         assert!(row(&pool, instance.id()).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn renew_after_deregister_never_recreates_the_row() {
+        let pool = test_pool_or_skip!();
+        for _ in 0..20 {
+            let instance = register(&pool, "http://a:8081".into()).await;
+            let renewing = {
+                let (instance, pool) = (instance.clone(), pool.clone());
+                tokio::spawn(async move { instance.renew(&pool).await })
+            };
+            instance.deregister(&pool).await;
+            renewing.await.unwrap().unwrap();
+            assert!(row(&pool, instance.id()).await.is_none());
+        }
     }
 
     #[tokio::test]
