@@ -8,34 +8,40 @@ use crate::sync_notifier::SyncNotifier;
 pub const SWEEP_EVERY: Duration = Duration::from_secs(5);
 const GRACE: Duration = Duration::from_secs(45);
 
-pub async fn sweep(pool: &PgPool, notifier: &SyncNotifier) -> Result<u64, sqlx::Error> {
-    sweep_sessions(pool, notifier, None).await
+pub async fn sweep(pool: &PgPool, notifier: &SyncNotifier, own: Uuid) -> Result<u64, sqlx::Error> {
+    sweep_sessions(pool, notifier, own, None).await
 }
 
 #[cfg(test)]
 async fn sweep_only(pool: &PgPool, notifier: &SyncNotifier, sessions: &[Uuid]) -> Result<u64, sqlx::Error> {
-    sweep_sessions(pool, notifier, Some(sessions)).await
+    sweep_sessions(pool, notifier, Uuid::new_v4(), Some(sessions)).await
 }
 
-async fn sweep_sessions(pool: &PgPool, notifier: &SyncNotifier, only: Option<&[Uuid]>) -> Result<u64, sqlx::Error> {
+// The running instance is alive whatever its lease says (a lapse during a Postgres outage).
+async fn sweep_sessions(pool: &PgPool, notifier: &SyncNotifier, own: Uuid, only: Option<&[Uuid]>) -> Result<u64, sqlx::Error> {
+    let owner_gone = format!(
+        "ts.owner_instance IS DISTINCT FROM $2 AND NOT {}",
+        crate::instances::holds_fresh_lease("ts.owner_instance")
+    );
     sqlx::query(&format!(
         "UPDATE terminal_sessions ts \
          SET host_gone_at = COALESCE((SELECT i.lease_until FROM server_instances i WHERE i.id = ts.owner_instance), now()) \
          WHERE ts.ended_at IS NULL AND ts.host_gone_at IS NULL AND ($1::uuid[] IS NULL OR ts.id = ANY($1)) \
-           AND NOT {}",
-        crate::instances::holds_fresh_lease("ts.owner_instance")
+           AND {owner_gone}"
     ))
     .bind(only)
+    .bind(own)
     .execute(pool)
     .await?;
 
-    let gone: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT id, host_user_id FROM terminal_sessions \
-         WHERE ended_at IS NULL AND host_gone_at < now() - make_interval(secs => $1) \
-           AND ($2::uuid[] IS NULL OR id = ANY($2))",
-    )
-    .bind(GRACE.as_secs_f64())
+    let gone: Vec<(Uuid, Uuid)> = sqlx::query_as(&format!(
+        "SELECT ts.id, ts.host_user_id FROM terminal_sessions ts \
+         WHERE ts.ended_at IS NULL AND ts.host_gone_at < now() - make_interval(secs => $3) \
+           AND ($1::uuid[] IS NULL OR ts.id = ANY($1)) AND {owner_gone}"
+    ))
     .bind(only)
+    .bind(own)
+    .bind(GRACE.as_secs_f64())
     .fetch_all(pool)
     .await?;
 
@@ -107,6 +113,28 @@ mod tests {
         for session_id in sessions {
             assert_eq!(state(&pool, session_id).await, (false, false));
         }
+    }
+
+    #[tokio::test]
+    async fn the_sweeping_instance_keeps_its_sessions_through_a_lease_lapse() {
+        let pool = test_pool_or_skip!();
+        let me = dead_instance(&pool, "20 seconds").await;
+        let session_id = owned_session(&pool, Some(me)).await;
+        let recovered = crate::instances::register(&pool, "http://c:8081".into()).await;
+        let stale = owned_session(&pool, Some(recovered.id())).await;
+        sqlx::query("UPDATE terminal_sessions SET host_gone_at = now() - interval '2 minutes' WHERE id = $1")
+            .bind(stale)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let ended = sweep_sessions(&pool, &SyncNotifier::new(), me, Some(&[session_id, stale])).await.unwrap();
+
+        recovered.deregister(&pool).await;
+        forget_instance(&pool, me).await;
+        assert_eq!(ended, 0);
+        assert_eq!(state(&pool, session_id).await, (false, false));
+        assert_eq!(state(&pool, stale).await, (true, false), "a recovered owner keeps its session");
     }
 
     #[tokio::test]

@@ -302,11 +302,11 @@ async fn main() {
         });
     }
     {
-        let notifier = notifier.clone();
+        let (notifier, own) = (notifier.clone(), instance.id());
         jobs::spawn_every(pool.clone(), jobs::Job::Sessions, terminal_sessions_sweep::SWEEP_EVERY, move |pool| {
             let notifier = notifier.clone();
             async move {
-                match terminal_sessions_sweep::sweep(&pool, &notifier).await {
+                match terminal_sessions_sweep::sweep(&pool, &notifier, own).await {
                     Ok(0) => {}
                     Ok(n) => tracing::info!(sessions = n, "Session sweep ended sessions whose server is gone"),
                     Err(e) => tracing::error!(error = %e, "Session sweep failed"),
