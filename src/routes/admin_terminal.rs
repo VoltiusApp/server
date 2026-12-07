@@ -17,7 +17,6 @@ use uuid::Uuid;
 
 use crate::auth::AdminEmail;
 use crate::sync_notifier::SyncNotifier;
-use crate::terminal_manager::TerminalManager;
 
 /// How many sessions one listing returns; `total` says how many there are.
 const LIST_LIMIT: i64 = 500;
@@ -123,7 +122,6 @@ pub async fn list_terminal_sessions(
 pub async fn end_terminal_session(
     State(pool): State<PgPool>,
     Extension(AdminEmail(admin_email)): Extension<AdminEmail>,
-    Extension(manager): Extension<TerminalManager>,
     Extension(notifier): Extension<SyncNotifier>,
     Path(session_id): Path<Uuid>,
 ) -> Result<StatusCode, StatusCode> {
@@ -141,9 +139,7 @@ pub async fn end_terminal_session(
 
     // False when the host ended it (or disconnected) since the lookup: then it
     // is already announced, and there is nothing for the admin to audit.
-    if !crate::routes::terminal::end_active_session(&pool, &manager, &notifier, session_id, host)
-        .await?
-    {
+    if !crate::routes::terminal::end_active_session(&pool, &notifier, session_id, host).await? {
         return Err(StatusCode::NOT_FOUND);
     }
     crate::routes::admin::write_audit(
@@ -161,6 +157,7 @@ pub async fn end_terminal_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::terminal_manager::TerminalManager;
     use crate::test_pool_or_skip;
     use crate::test_support::{seed_team, seed_user};
 
@@ -239,6 +236,7 @@ mod tests {
         let pool = test_pool_or_skip!();
         let manager = TerminalManager::new();
         let notifier = SyncNotifier::new();
+        crate::terminal_manager::spawn_session_events(&notifier, manager.clone(), pool.clone());
         let host = seed_user(&pool).await;
         let session = seed_session(&pool, host).await;
         manager.insert_test_session(session, host).await;
@@ -251,15 +249,9 @@ mod tests {
             .tx
             .subscribe();
 
-        let status = end_terminal_session(
-            State(pool.clone()),
-            admin(),
-            Extension(manager.clone()),
-            Extension(notifier.clone()),
-            Path(session),
-        )
-        .await
-        .unwrap();
+        let status = end_terminal_session(State(pool.clone()), admin(), Extension(notifier.clone()), Path(session))
+            .await
+            .unwrap();
         assert_eq!(status, StatusCode::NO_CONTENT);
 
         // The row is ended and its key dropped, the live state is gone and an
@@ -272,8 +264,9 @@ mod tests {
         .await
         .unwrap();
         assert!(ended.is_some() && key.is_none());
+        let heard = tokio::time::timeout(std::time::Duration::from_secs(5), attached.recv()).await;
+        assert!(heard.ok().and_then(Result::ok).is_some_and(|frame| frame.contains("session_ended")));
         assert!(!manager.sessions.lock().await.contains_key(&session));
-        assert!(attached.try_recv().unwrap().contains("session_ended"));
         assert!(!listed(&pool)
             .await
             .iter()
@@ -293,14 +286,7 @@ mod tests {
 
         // Ending it again is a 404 and writes no second audit entry.
         assert_eq!(
-            end_terminal_session(
-                State(pool.clone()),
-                admin(),
-                Extension(manager),
-                Extension(notifier),
-                Path(session)
-            )
-            .await,
+            end_terminal_session(State(pool.clone()), admin(), Extension(notifier), Path(session)).await,
             Err(StatusCode::NOT_FOUND)
         );
         assert_eq!(audits(pool.clone()).await.len(), 1);

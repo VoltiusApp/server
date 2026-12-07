@@ -51,11 +51,21 @@ pub enum SyncEvent {
     LoginSessionsEnded { user_id: Uuid, ended: EndedSessions },
     /// Terminal sessions of this team (every session when `None`) must re-run admission.
     AccessChanged { team: Option<Uuid> },
+    /// Applied by the instance holding this terminal session in memory; never forwarded.
+    SessionCommand { session: Uuid, command: SessionCommand },
     /// Keeps a silent listener connection provably alive; never forwarded.
     Heartbeat,
     /// Local only: events may have been missed (listener reconnected or a publish failed).
     #[serde(skip)]
     ListenerLost,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionCommand {
+    KeyReady { user: Uuid },
+    Readmit { user: Uuid },
+    Recheck,
+    End,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +166,10 @@ impl SyncNotifier {
 
     pub fn notify_access_changed(&self, team: Option<Uuid>) {
         self.send(SyncEvent::AccessChanged { team });
+    }
+
+    pub fn session_command(&self, session: Uuid, command: SessionCommand) {
+        self.send(SyncEvent::SessionCommand { session, command });
     }
 
     pub fn notify(&self, user_id: Uuid, pusher_device_id: String) {
@@ -518,6 +532,10 @@ mod tests {
             SyncEvent::LoginSessionsEnded { user_id: a, ended: EndedSessions::AllBut(None) },
             SyncEvent::AccessChanged { team: Some(b) },
             SyncEvent::AccessChanged { team: None },
+            SyncEvent::SessionCommand { session: a, command: SessionCommand::KeyReady { user: b } },
+            SyncEvent::SessionCommand { session: a, command: SessionCommand::Readmit { user: b } },
+            SyncEvent::SessionCommand { session: a, command: SessionCommand::Recheck },
+            SyncEvent::SessionCommand { session: a, command: SessionCommand::End },
             SyncEvent::Heartbeat,
         ]
     }

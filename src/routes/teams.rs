@@ -619,7 +619,6 @@ pub async fn remove_member(
     State(pool): State<PgPool>,
     axum::Extension(auth): axum::Extension<AuthUser>,
     axum::Extension(notifier): axum::Extension<SyncNotifier>,
-    axum::Extension(manager): axum::Extension<crate::terminal_manager::TerminalManager>,
     axum::extract::Path((team_id, user_id)): axum::extract::Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, StatusCode> {
     if auth.0 != user_id {
@@ -683,7 +682,7 @@ pub async fn remove_member(
     // Best effort, after commit: the membership row is already gone, so a
     // failure here must not fail the request.
     if let Err(e) =
-        crate::routes::terminal::revoke_grants_for_departed_members(&pool, &manager, &[user_id]).await
+        crate::routes::terminal::revoke_grants_for_departed_members(&pool, &notifier, &[user_id]).await
     {
         error!(error = %e, team_id = %team_id, user_id = %user_id, "Failed to revoke session invitee grants");
     }
@@ -763,7 +762,6 @@ pub async fn delete_team(
     State(pool): State<PgPool>,
     axum::Extension(auth): axum::Extension<AuthUser>,
     axum::Extension(notifier): axum::Extension<SyncNotifier>,
-    axum::Extension(manager): axum::Extension<crate::terminal_manager::TerminalManager>,
     Path(team_id): Path<Uuid>,
 ) -> Result<StatusCode, StatusCode> {
     let is_owner = sqlx::query_scalar::<_, bool>(
@@ -808,7 +806,7 @@ pub async fn delete_team(
         .map_err(|e| { error!(error = %e, team_id = %team_id, "Failed to delete team"); StatusCode::INTERNAL_SERVER_ERROR })?;
 
     if let Err(e) =
-        crate::routes::terminal::revoke_grants_for_departed_members(&pool, &manager, &member_ids).await
+        crate::routes::terminal::revoke_grants_for_departed_members(&pool, &notifier, &member_ids).await
     {
         error!(error = %e, team_id = %team_id, "Failed to revoke session invitee grants");
     }
@@ -1984,7 +1982,6 @@ mod authz_tests {
         PERM_INVITE_MEMBERS, PERM_MANAGE_MEMBERS, PERM_MANAGE_ROLES, PERM_VIEW_SECRETS,
     };
     use crate::sync_notifier::SyncNotifier;
-    use crate::terminal_manager::TerminalManager;
     use crate::test_pool_or_skip;
     use crate::test_support::{
         add_member as add_team_member, env_lock, inviter_with, member_with_role, seed_role, seed_team,
@@ -2026,18 +2023,11 @@ mod authz_tests {
     }
 
     /// Seeds a live session plus a real grant through `grant_invitee`.
-    async fn seed_live_session_with_grant(
-        pool: &PgPool,
-        host: Uuid,
-        invitee: Uuid,
-    ) -> (Uuid, TerminalManager) {
+    async fn seed_live_session_with_grant(pool: &PgPool, host: Uuid, invitee: Uuid) -> Uuid {
         let session_id = seed_direct_session(pool, host).await;
-        let manager = TerminalManager::new();
-        manager.insert_test_session(session_id, host).await;
         crate::routes::terminal::grant_invitee(
             pool,
             &SyncNotifier::new(),
-            &manager,
             &crate::test_support::default_knock_limiter(),
             session_id,
             host,
@@ -2046,7 +2036,7 @@ mod authz_tests {
         )
         .await
         .expect("grant");
-        (session_id, manager)
+        session_id
     }
 
     async fn key_count(pool: &PgPool, session_id: Uuid, user_id: Uuid) -> i64 {
@@ -2446,7 +2436,6 @@ mod authz_tests {
             State(pool.clone()),
             Extension(AuthUser(caller)),
             Extension(SyncNotifier::new()),
-            Extension(TerminalManager::new()),
             Path((team, victim)),
         )
         .await;
@@ -2466,7 +2455,6 @@ mod authz_tests {
             State(pool.clone()),
             Extension(AuthUser(caller)),
             Extension(SyncNotifier::new()),
-            Extension(TerminalManager::new()),
             Path((team, caller)),
         )
         .await;
@@ -2485,7 +2473,6 @@ mod authz_tests {
             State(pool.clone()),
             Extension(AuthUser(owner)),
             Extension(SyncNotifier::new()),
-            Extension(TerminalManager::new()),
             Path((team, victim)),
         )
         .await;
@@ -2512,7 +2499,6 @@ mod authz_tests {
             State(pool.clone()),
             Extension(AuthUser(owner)),
             Extension(SyncNotifier::new()),
-            Extension(TerminalManager::new()),
             Path((team, victim)),
         )
         .await;
@@ -2544,7 +2530,6 @@ mod authz_tests {
             State(pool.clone()),
             Extension(AuthUser(mate)),
             Extension(SyncNotifier::new()),
-            Extension(TerminalManager::new()),
             Path((team, mate)),
         )
         .await;
@@ -2575,7 +2560,6 @@ mod authz_tests {
             State(pool.clone()),
             Extension(AuthUser(mate)),
             Extension(SyncNotifier::new()),
-            Extension(TerminalManager::new()),
             Path((team_a, mate)),
         )
         .await;
@@ -2606,7 +2590,6 @@ mod authz_tests {
             State(pool.clone()),
             Extension(AuthUser(mate)),
             Extension(SyncNotifier::new()),
-            Extension(TerminalManager::new()),
             Path((team, mate)),
         )
         .await;
@@ -2627,14 +2610,13 @@ mod authz_tests {
         let team = seed_team(&pool, host).await;
         add_team_member(&pool, team, host).await;
         add_team_member(&pool, team, mate).await;
-        let (session_id, manager) = seed_live_session_with_grant(&pool, host, mate).await;
+        let session_id = seed_live_session_with_grant(&pool, host, mate).await;
         assert!(admits_over_ws(&pool, session_id, host, mate).await);
 
         let res = remove_member(
             State(pool.clone()),
             Extension(AuthUser(mate)),
             Extension(SyncNotifier::new()),
-            Extension(manager.clone()),
             Path((team, mate)),
         )
         .await;
@@ -2661,7 +2643,7 @@ mod authz_tests {
         let guest = seed_user(&pool).await;
         add_team_member(&pool, team, host).await;
         add_team_member(&pool, team, guest).await;
-        let (session_id, manager) = seed_live_session_with_grant(&pool, host, guest).await;
+        let session_id = seed_live_session_with_grant(&pool, host, guest).await;
 
         // The *inviter* leaves the only team they share with their guest —
         // `grant_invitee` would now refuse the invite, so the grant must go too.
@@ -2669,7 +2651,6 @@ mod authz_tests {
             State(pool.clone()),
             Extension(AuthUser(host)),
             Extension(SyncNotifier::new()),
-            Extension(manager.clone()),
             Path((team, host)),
         )
         .await;
@@ -3333,7 +3314,7 @@ mod authz_tests {
         .await;
         crate::test_support::point_object(&pool, team, "o-1", Some(set)).await;
 
-        let res = delete_team(State(pool.clone()), Extension(AuthUser(owner)), Extension(SyncNotifier::new()), Extension(TerminalManager::new()), Path(team)).await;
+        let res = delete_team(State(pool.clone()), Extension(AuthUser(owner)), Extension(SyncNotifier::new()), Path(team)).await;
 
         assert_eq!(res.unwrap(), StatusCode::NO_CONTENT);
         let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM team_rule_sets WHERE team_id = $1")
@@ -3363,7 +3344,7 @@ mod authz_tests {
         let notifier = SyncNotifier::new();
         let mut rx = notifier.subscribe();
 
-        delete_team(State(pool.clone()), Extension(AuthUser(owner)), Extension(notifier), Extension(TerminalManager::new()), Path(team))
+        delete_team(State(pool.clone()), Extension(AuthUser(owner)), Extension(notifier), Path(team))
             .await
             .unwrap();
 
@@ -4008,7 +3989,6 @@ mod rule_set_era_tests {
     use crate::auth::AuthUser;
     use crate::permissions::*;
     use crate::sync_notifier::SyncNotifier;
-    use crate::terminal_manager::TerminalManager;
     use crate::test_pool_or_skip;
     use crate::test_support::{
         add_member as add_team_member, assign_role, env_lock, member_with_role, rule_set_client_headers,
@@ -4039,7 +4019,6 @@ mod rule_set_era_tests {
             State(pool.clone()),
             Extension(AuthUser(owner)),
             Extension(SyncNotifier::new()),
-            Extension(TerminalManager::new()),
             Path((team, member)),
         )
         .await
@@ -4142,7 +4121,6 @@ mod rule_set_era_tests {
 mod ownership_tests {
     use super::*;
     use crate::permissions::{ALL_PERMISSIONS, PERM_ADMINISTRATOR, PERM_INVITE_MEMBERS, PERM_MANAGE_MEMBERS, PERM_MANAGE_ROLES};
-    use crate::terminal_manager::TerminalManager;
     use crate::test_support::{
         add_member as seed_member, grant_builtin_role, rule_set_client_headers, seed_role, seed_team_with_roles,
         seed_user, BillingMode,
@@ -4202,7 +4180,6 @@ mod ownership_tests {
                 State(self.pool.clone()),
                 Extension(AuthUser(actor)),
                 Extension(SyncNotifier::new()),
-                Extension(TerminalManager::new()),
                 Path((self.id, target)),
             )
             .await

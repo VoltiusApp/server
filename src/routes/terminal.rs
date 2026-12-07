@@ -15,6 +15,7 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::auth::{AuthClaims, AuthUser};
+use crate::sync_notifier::{SessionCommand, SyncNotifier};
 use crate::terminal_manager::{Participant, TerminalManager, BROADCAST_CAPACITY};
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -191,11 +192,9 @@ async fn stranger_knock_allowed(
 /// only on the recipient's terms — their opt-out, their block list, and a
 /// per-sender knock budget — and a refusal on those terms is reported back as
 /// `Suppressed`, identical to success, so a blocked sender can never learn it.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn grant_invitee(
     pool: &PgPool,
-    notifier: &crate::sync_notifier::SyncNotifier,
-    manager: &TerminalManager,
+    notifier: &SyncNotifier,
     knocks: &crate::rate_limit::KnockRateLimiter,
     session_id: Uuid,
     host_user_id: Uuid,
@@ -212,9 +211,7 @@ pub(crate) async fn grant_invitee(
         })?;
     if link_guest {
         store_session_key(pool, session_id, user_id, wrapped_key).await?;
-        if let Some(state) = manager.sessions.lock().await.get(&session_id) {
-            state.send_to(user_id, KEY_READY_FRAME.to_string());
-        }
+        notifier.session_command(session_id, SessionCommand::KeyReady { user: user_id });
         return Ok(GrantOutcome::Granted);
     }
 
@@ -277,9 +274,7 @@ pub(crate) async fn grant_invitee(
             error!(error = %e, session_id = %session_id, "Failed to readmit a removed invitee");
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
-    if let Some(state) = manager.sessions.lock().await.get_mut(&session_id) {
-        state.removed.remove(&user_id);
-    }
+    notifier.session_command(session_id, SessionCommand::Readmit { user: user_id });
 
     // Only push on a genuinely new grant — the ON CONFLICT above means a repeat
     // invite of someone already granted must not re-knock them.
@@ -288,8 +283,6 @@ pub(crate) async fn grant_invitee(
     }
     Ok(GrantOutcome::Granted)
 }
-
-const KEY_READY_FRAME: &str = r#"{"type":"key_ready"}"#;
 
 /// Refreshed rather than skipped: a recipient whose X25519 keypair changed
 /// after an earlier grant can no longer open the stored wrapping.
@@ -367,7 +360,7 @@ async fn delete_grant_side_rows(
 // teammate check per row.
 pub(crate) async fn revoke_grants_for_departed_members(
     pool: &PgPool,
-    manager: &TerminalManager,
+    notifier: &SyncNotifier,
     departed: &[Uuid],
 ) -> Result<(), sqlx::Error> {
     let revoked: Vec<(Uuid, Uuid)> = sqlx::query_as(
@@ -390,17 +383,16 @@ pub(crate) async fn revoke_grants_for_departed_members(
         }
     }
 
-    let sessions = manager.sessions.lock().await;
-    for (session_id, _) in revoked {
-        if let Some(state) = sessions.get(&session_id) {
-            state.recheck_access();
-        }
-    }
     // Vault-share participants hold no grant row; leaving the team is their revoke.
-    for state in sessions.values() {
-        if state.participants.keys().any(|p| departed.contains(p)) {
-            state.recheck_access();
-        }
+    let attached: Vec<Uuid> =
+        sqlx::query_scalar("SELECT DISTINCT session_id FROM terminal_session_participants WHERE user_id = ANY($1)")
+            .bind(departed)
+            .fetch_all(pool)
+            .await?;
+    let affected: std::collections::HashSet<Uuid> =
+        revoked.into_iter().map(|(session_id, _)| session_id).chain(attached).collect();
+    for session_id in affected {
+        notifier.session_command(session_id, SessionCommand::Recheck);
     }
     Ok(())
 }
@@ -411,7 +403,7 @@ pub(crate) async fn revoke_grants_for_departed_members(
 /// `visible_sessions` reports back to the host as still-invited.
 pub(crate) async fn revoke_one_grant(
     pool: &PgPool,
-    manager: &TerminalManager,
+    notifier: &SyncNotifier,
     session_id: Uuid,
     user_id: Uuid,
 ) -> Result<(), sqlx::Error> {
@@ -423,15 +415,13 @@ pub(crate) async fn revoke_one_grant(
     for table in GRANT_SIDE_TABLES {
         delete_grant_side_row(pool, table, session_id, user_id).await?;
     }
-    if let Some(state) = manager.sessions.lock().await.get(&session_id) {
-        state.recheck_access();
-    }
+    notifier.session_command(session_id, SessionCommand::Recheck);
     Ok(())
 }
 
 pub(crate) async fn decline_invite_inner(
     pool: &PgPool,
-    manager: &TerminalManager,
+    notifier: &SyncNotifier,
     session_id: Uuid,
     user_id: Uuid,
     permanent: bool,
@@ -449,7 +439,7 @@ pub(crate) async fn decline_invite_inner(
     })?
     .flatten();
 
-    revoke_one_grant(pool, manager, session_id, user_id)
+    revoke_one_grant(pool, notifier, session_id, user_id)
         .await
         .map_err(|e| {
             error!(error = %e, "Failed to revoke declined invite");
@@ -484,13 +474,13 @@ pub(crate) async fn decline_invite_inner(
 
 pub(crate) async fn uninvite_inner(
     pool: &PgPool,
-    manager: &TerminalManager,
+    notifier: &SyncNotifier,
     session_id: Uuid,
     caller: Uuid,
     target: Uuid,
 ) -> Result<(), StatusCode> {
     require_active_session_host(pool, session_id, caller).await?;
-    revoke_one_grant(pool, manager, session_id, target)
+    revoke_one_grant(pool, notifier, session_id, target)
         .await
         .map_err(|e| {
             error!(error = %e, "Failed to un-invite");
@@ -758,7 +748,6 @@ pub async fn create_session(
         if let Err(e) = grant_invitee(
             &pool,
             &notifier,
-            &manager,
             &knocks,
             session_id,
             auth.0,
@@ -1275,12 +1264,11 @@ async fn fan_out_session_ended(
 pub async fn end_session(
     State(pool): State<PgPool>,
     Extension(auth): Extension<AuthUser>,
-    Extension(manager): Extension<TerminalManager>,
-    Extension(notifier): Extension<crate::sync_notifier::SyncNotifier>,
+    Extension(notifier): Extension<SyncNotifier>,
     Path(session_id): Path<Uuid>,
 ) -> Result<StatusCode, StatusCode> {
     require_active_session_host(&pool, session_id, auth.0).await?;
-    end_active_session(&pool, &manager, &notifier, session_id, auth.0).await?;
+    end_active_session(&pool, &notifier, session_id, auth.0).await?;
     info!(session_id = %session_id, "Terminal session ended");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1299,18 +1287,10 @@ async fn mark_session_ended(pool: &PgPool, session_id: Uuid) -> Result<bool, sql
     Ok(done.rows_affected() > 0)
 }
 
-/// Drops the session's live state (attached sockets get `session_ended`) and
-/// tells everyone who could see it.
-async fn announce_session_ended(
-    pool: &PgPool,
-    manager: &TerminalManager,
-    notifier: &crate::sync_notifier::SyncNotifier,
-    session_id: Uuid,
-    host_user_id: Uuid,
-) {
-    if let Some(state) = manager.sessions.lock().await.remove(&session_id) {
-        let _ = state.tx.send(r#"{"type":"session_ended"}"#.to_string());
-    }
+/// Has the owner drop the session's live state (attached sockets get
+/// `session_ended`) and tells everyone who could see it.
+async fn announce_session_ended(pool: &PgPool, notifier: &SyncNotifier, session_id: Uuid, host_user_id: Uuid) {
+    notifier.session_command(session_id, SessionCommand::End);
     fan_out_session_ended(pool, notifier, session_id, host_user_id).await;
 }
 
@@ -1318,8 +1298,7 @@ async fn announce_session_ended(
 /// admin API go through here. Returns false when the session had already ended.
 pub(crate) async fn end_active_session(
     pool: &PgPool,
-    manager: &TerminalManager,
-    notifier: &crate::sync_notifier::SyncNotifier,
+    notifier: &SyncNotifier,
     session_id: Uuid,
     host_user_id: Uuid,
 ) -> Result<bool, StatusCode> {
@@ -1328,7 +1307,7 @@ pub(crate) async fn end_active_session(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
     if ended {
-        announce_session_ended(pool, manager, notifier, session_id, host_user_id).await;
+        announce_session_ended(pool, notifier, session_id, host_user_id).await;
     }
     Ok(ended)
 }
@@ -1344,8 +1323,7 @@ pub struct InviteToSessionRequest {
 pub async fn invite_to_session(
     State(pool): State<PgPool>,
     Extension(auth): Extension<AuthUser>,
-    Extension(manager): Extension<TerminalManager>,
-    Extension(notifier): Extension<crate::sync_notifier::SyncNotifier>,
+    Extension(notifier): Extension<SyncNotifier>,
     Extension(knocks): Extension<crate::rate_limit::KnockRateLimiter>,
     Path(session_id): Path<Uuid>,
     Json(body): Json<InviteToSessionRequest>,
@@ -1357,7 +1335,6 @@ pub async fn invite_to_session(
     grant_invitee(
         &pool,
         &notifier,
-        &manager,
         &knocks,
         session_id,
         auth.0,
@@ -1380,12 +1357,12 @@ pub struct DeclineQuery {
 pub async fn decline_invite(
     State(pool): State<PgPool>,
     Extension(auth): Extension<AuthUser>,
-    Extension(manager): Extension<TerminalManager>,
+    Extension(notifier): Extension<SyncNotifier>,
     Path(session_id): Path<Uuid>,
     Query(query): Query<DeclineQuery>,
 ) -> Result<StatusCode, StatusCode> {
     let permanent = query.block.as_deref() == Some("permanent");
-    decline_invite_inner(&pool, &manager, session_id, auth.0, permanent).await?;
+    decline_invite_inner(&pool, &notifier, session_id, auth.0, permanent).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1394,10 +1371,10 @@ pub async fn decline_invite(
 pub async fn uninvite(
     State(pool): State<PgPool>,
     Extension(auth): Extension<AuthUser>,
-    Extension(manager): Extension<TerminalManager>,
+    Extension(notifier): Extension<SyncNotifier>,
     Path((session_id, user_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, StatusCode> {
-    uninvite_inner(&pool, &manager, session_id, auth.0, user_id).await?;
+    uninvite_inner(&pool, &notifier, session_id, auth.0, user_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1919,7 +1896,7 @@ async fn handle_socket(
 
             "remove_participant" => {
                 if let Some(target) = target_user(&parsed) {
-                    if let Err(e) = remove_participant(&pool, &manager, session_id, user_id, target).await {
+                    if let Err(e) = remove_participant(&pool, &manager, &notifier, session_id, user_id, target).await {
                         error!(error = %e, session_id = %session_id, "Failed to withdraw a removed participant's grant");
                     }
                 }
@@ -1979,6 +1956,7 @@ fn target_user(frame: &serde_json::Value) -> Option<Uuid> {
 pub(crate) async fn remove_participant(
     pool: &PgPool,
     manager: &TerminalManager,
+    notifier: &SyncNotifier,
     session_id: Uuid,
     caller: Uuid,
     target: Uuid,
@@ -1999,7 +1977,7 @@ pub(crate) async fn remove_participant(
         state.recheck_access();
     }
     stored?;
-    revoke_one_grant(pool, manager, session_id, target).await
+    revoke_one_grant(pool, notifier, session_id, target).await
 }
 
 async fn cleanup_participant(
@@ -2032,7 +2010,8 @@ async fn cleanup_participant(
         if let Err(e) = mark_session_ended(pool, session_id).await {
             error!(error = %e, session_id = %session_id, "Failed to mark session ended on host disconnect");
         }
-        announce_session_ended(pool, manager, notifier, session_id, user_id).await;
+        manager.apply(session_id, SessionCommand::End).await;
+        announce_session_ended(pool, notifier, session_id, user_id).await;
 
         info!(session_id = %session_id, "Session ended: host disconnected");
     } else {
@@ -2399,7 +2378,6 @@ mod authz_tests {
         let res = end_session(
             State(pool.clone()),
             Extension(AuthUser(attacker)),
-            Extension(TerminalManager::new()),
             Extension(SyncNotifier::new()),
             axum::extract::Path(session_id),
         )
@@ -2544,12 +2522,11 @@ mod tests {
         let pool = test_pool_or_skip!();
         let (host, mate, session_id) = direct_session_with_teammate(&pool).await;
 
-        let (notifier, manager) = test_notifier_and_manager(session_id, host).await;
+        let notifier = SyncNotifier::new();
         for _ in 0..2 {
             grant_invitee(
                 &pool,
                 &notifier,
-                &manager,
                 &knocks(),
                 session_id,
                 host,
@@ -2583,14 +2560,13 @@ mod tests {
     async fn grant_invitee_refreshes_a_stale_wrapped_key() {
         let pool = test_pool_or_skip!();
         let (host, mate, session_id) = direct_session_with_teammate(&pool).await;
-        let (notifier, manager) = test_notifier_and_manager(session_id, host).await;
+        let notifier = SyncNotifier::new();
 
         // The recipient rotates their keypair between the two grants, so the
         // first wrapping can no longer be opened; the re-invite must replace it.
         grant_invitee(
             &pool,
             &notifier,
-            &manager,
             &knocks(),
             session_id,
             host,
@@ -2602,7 +2578,6 @@ mod tests {
         grant_invitee(
             &pool,
             &notifier,
-            &manager,
             &knocks(),
             session_id,
             host,
@@ -2628,10 +2603,10 @@ mod tests {
         let pool = test_pool_or_skip!();
         let (host, mate, session_id) = direct_session_with_teammate(&pool).await;
 
-        let (notifier, manager) = test_notifier_and_manager(session_id, host).await;
+        let notifier = SyncNotifier::new();
         let mut events = notifier.subscribe();
         for _ in 0..2 {
-            grant_invitee(&pool, &notifier, &manager, &knocks(), session_id, host, mate, "wrapped")
+            grant_invitee(&pool, &notifier, &knocks(), session_id, host, mate, "wrapped")
                 .await
                 .expect("grant");
         }
@@ -2657,11 +2632,10 @@ mod tests {
             .unwrap();
         let session_id = seed_session(&pool, host, "direct").await;
 
-        let (notifier, manager) = test_notifier_and_manager(session_id, host).await;
+        let notifier = SyncNotifier::new();
         let outcome = grant_invitee(
             &pool,
             &notifier,
-            &manager,
             &knocks(),
             session_id,
             host,
@@ -2686,8 +2660,8 @@ mod tests {
     async fn ws_authorizes_an_invitee_of_a_vaultless_session() {
         let pool = test_pool_or_skip!();
         let (host, mate, session_id) = direct_session_with_teammate(&pool).await;
-        let (notifier, manager) = test_notifier_and_manager(session_id, host).await;
-        grant_invitee(&pool, &notifier, &manager, &knocks(), session_id, host, mate, "wrapped")
+        let notifier = SyncNotifier::new();
+        grant_invitee(&pool, &notifier, &knocks(), session_id, host, mate, "wrapped")
             .await
             .unwrap();
 
@@ -2711,8 +2685,8 @@ mod tests {
         let pool = test_pool_or_skip!();
         let (host, mate, session_id) = direct_session_with_teammate(&pool).await;
         let stranger = seed_user(&pool).await;
-        let (notifier, manager) = test_notifier_and_manager(session_id, host).await;
-        grant_invitee(&pool, &notifier, &manager, &knocks(), session_id, host, mate, "wrapped")
+        let notifier = SyncNotifier::new();
+        grant_invitee(&pool, &notifier, &knocks(), session_id, host, mate, "wrapped")
             .await
             .unwrap();
 
@@ -2732,8 +2706,8 @@ mod tests {
     async fn list_query_reveals_invitee_ids_only_to_the_host() {
         let pool = test_pool_or_skip!();
         let (host, mate, session_id) = direct_session_with_teammate(&pool).await;
-        let (notifier, manager) = test_notifier_and_manager(session_id, host).await;
-        grant_invitee(&pool, &notifier, &manager, &knocks(), session_id, host, mate, "wrapped")
+        let notifier = SyncNotifier::new();
+        grant_invitee(&pool, &notifier, &knocks(), session_id, host, mate, "wrapped")
             .await
             .unwrap();
 
@@ -2858,8 +2832,8 @@ mod tests {
     async fn end_session_recipients_include_invitees_of_a_vaultless_session() {
         let pool = test_pool_or_skip!();
         let (host, mate, session_id) = direct_session_with_teammate(&pool).await;
-        let (notifier, manager) = test_notifier_and_manager(session_id, host).await;
-        grant_invitee(&pool, &notifier, &manager, &knocks(), session_id, host, mate, "wrapped")
+        let notifier = SyncNotifier::new();
+        grant_invitee(&pool, &notifier, &knocks(), session_id, host, mate, "wrapped")
             .await
             .unwrap();
 
@@ -2872,7 +2846,7 @@ mod tests {
         let pool = test_pool_or_skip!();
         let (host, mate, session_id) = direct_session_with_teammate(&pool).await;
         let (notifier, manager) = test_notifier_and_manager(session_id, host).await;
-        grant_invitee(&pool, &notifier, &manager, &knocks(), session_id, host, mate, "wrapped")
+        grant_invitee(&pool, &notifier, &knocks(), session_id, host, mate, "wrapped")
             .await
             .unwrap();
 
@@ -2886,17 +2860,13 @@ mod tests {
         // on a session that no longer exists.
         cleanup_participant(&manager, session_id, host, &tx, &pool, &notifier).await;
 
-        let event = tokio::time::timeout(std::time::Duration::from_secs(1), events.recv())
-            .await
-            .expect("SessionEnded must be pushed within 1s of host disconnect")
-            .expect("notifier channel must not close");
-        match event {
-            crate::sync_notifier::SyncEvent::SessionEnded { recipient, session_id: ended } => {
-                assert_eq!(recipient, mate, "the invitee, not the host, is the recipient");
-                assert_eq!(ended, session_id);
-            }
-            other => panic!("expected SessionEnded, got {other:?}"),
-        }
+        let pushed: Vec<(Uuid, Uuid)> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|e| match e {
+                crate::sync_notifier::SyncEvent::SessionEnded { recipient, session_id } => Some((recipient, session_id)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pushed, vec![(mate, session_id)], "the invitee, not the host, is told");
     }
 
     #[tokio::test]
@@ -2923,8 +2893,8 @@ mod tests {
     async fn ending_a_session_clears_its_invitee_grants_but_still_notifies_them() {
         let pool = test_pool_or_skip!();
         let (host, mate, session_id) = direct_session_with_teammate(&pool).await;
-        let (notifier, manager) = test_notifier_and_manager(session_id, host).await;
-        grant_invitee(&pool, &notifier, &manager, &knocks(), session_id, host, mate, "wrapped")
+        let notifier = SyncNotifier::new();
+        grant_invitee(&pool, &notifier, &knocks(), session_id, host, mate, "wrapped")
             .await
             .unwrap();
 
@@ -2981,7 +2951,6 @@ mod tests {
             grant_invitee(
                 &pool,
                 &notifier,
-                &manager,
                 &knocks(),
                 session_id,
                 host,
@@ -3027,7 +2996,7 @@ mod tests {
         let pool = test_pool_or_skip!();
         let (host, mate, session_id) = direct_session_with_teammate(&pool).await;
         let (notifier, manager) = test_notifier_and_manager(session_id, host).await;
-        grant_invitee(&pool, &notifier, &manager, &knocks(), session_id, host, mate, "wrapped")
+        grant_invitee(&pool, &notifier, &knocks(), session_id, host, mate, "wrapped")
             .await
             .unwrap();
         let (tx, _) = tokio::sync::broadcast::channel(BROADCAST_CAPACITY);
@@ -3057,13 +3026,12 @@ mod tests {
     #[tokio::test]
     async fn grant_invitee_accepts_a_stranger_and_leaves_acceptance_unset() {
         let pool = test_pool_or_skip!();
-        let (notifier, manager) = harness();
+        let notifier = SyncNotifier::new();
         let (host, stranger, session_id) = direct_session_with_stranger(&pool).await;
 
         let outcome = grant_invitee(
             &pool,
             &notifier,
-            &manager,
             &knocks(),
             session_id,
             host,
@@ -3083,10 +3051,10 @@ mod tests {
     #[tokio::test]
     async fn a_teammate_grant_is_accepted_on_creation() {
         let pool = test_pool_or_skip!();
-        let (notifier, manager) = harness();
+        let notifier = SyncNotifier::new();
         let (host, mate, session_id) = direct_session_with_teammate(&pool).await;
 
-        grant_invitee(&pool, &notifier, &manager, &knocks(), session_id, host, mate, "wrapped")
+        grant_invitee(&pool, &notifier, &knocks(), session_id, host, mate, "wrapped")
             .await
             .unwrap();
         let accepted: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
@@ -3121,7 +3089,7 @@ mod tests {
     #[tokio::test]
     async fn a_block_suppresses_the_grant_without_reporting_failure() {
         let pool = test_pool_or_skip!();
-        let (notifier, manager) = harness();
+        let notifier = SyncNotifier::new();
         let (host, stranger, session_id) = direct_session_with_stranger(&pool).await;
         sqlx::query("INSERT INTO user_blocks (blocker_id, blocked_id, expires_at) VALUES ($1, $2, now() + interval '7 days')")
             .bind(stranger).bind(host).execute(&pool).await.unwrap();
@@ -3129,7 +3097,6 @@ mod tests {
         let outcome = grant_invitee(
             &pool,
             &notifier,
-            &manager,
             &knocks(),
             session_id,
             host,
@@ -3157,7 +3124,7 @@ mod tests {
     #[tokio::test]
     async fn a_suppressed_knock_still_appears_in_the_hosts_invitee_ids() {
         let pool = test_pool_or_skip!();
-        let (notifier, manager) = harness();
+        let notifier = SyncNotifier::new();
         let (host, stranger, session_id) = direct_session_with_stranger(&pool).await;
         sqlx::query("UPDATE users SET allow_stranger_invites = FALSE WHERE id = $1")
             .bind(stranger)
@@ -3165,7 +3132,7 @@ mod tests {
             .await
             .unwrap();
 
-        let outcome = grant_invitee(&pool, &notifier, &manager, &knocks(), session_id, host, stranger, "wrapped")
+        let outcome = grant_invitee(&pool, &notifier, &knocks(), session_id, host, stranger, "wrapped")
             .await
             .unwrap();
         assert_eq!(outcome, GrantOutcome::Suppressed);
@@ -3179,7 +3146,7 @@ mod tests {
     #[tokio::test]
     async fn a_suppressed_stranger_cannot_see_the_session_themselves() {
         let pool = test_pool_or_skip!();
-        let (notifier, manager) = harness();
+        let notifier = SyncNotifier::new();
         let (host, stranger, session_id) = direct_session_with_stranger(&pool).await;
         sqlx::query("UPDATE users SET allow_stranger_invites = FALSE WHERE id = $1")
             .bind(stranger)
@@ -3187,7 +3154,7 @@ mod tests {
             .await
             .unwrap();
 
-        grant_invitee(&pool, &notifier, &manager, &knocks(), session_id, host, stranger, "wrapped")
+        grant_invitee(&pool, &notifier, &knocks(), session_id, host, stranger, "wrapped")
             .await
             .unwrap();
 
@@ -3201,11 +3168,11 @@ mod tests {
     async fn a_suppressed_stranger_is_not_an_authorized_participant() {
         let pool = test_pool_or_skip!();
         let (host, stranger, session_id) = direct_session_with_stranger(&pool).await;
-        let (notifier, manager) = test_notifier_and_manager(session_id, host).await;
+        let notifier = SyncNotifier::new();
         sqlx::query("INSERT INTO user_blocks (blocker_id, blocked_id, expires_at) VALUES ($1, $2, NULL)")
             .bind(stranger).bind(host).execute(&pool).await.unwrap();
 
-        grant_invitee(&pool, &notifier, &manager, &knocks(), session_id, host, stranger, "wrapped")
+        grant_invitee(&pool, &notifier, &knocks(), session_id, host, stranger, "wrapped")
             .await
             .unwrap();
 
@@ -3218,7 +3185,7 @@ mod tests {
     #[tokio::test]
     async fn an_expired_block_no_longer_suppresses() {
         let pool = test_pool_or_skip!();
-        let (notifier, manager) = harness();
+        let notifier = SyncNotifier::new();
         let (host, stranger, session_id) = direct_session_with_stranger(&pool).await;
         sqlx::query("INSERT INTO user_blocks (blocker_id, blocked_id, expires_at) VALUES ($1, $2, now() - interval '1 day')")
             .bind(stranger).bind(host).execute(&pool).await.unwrap();
@@ -3227,7 +3194,6 @@ mod tests {
             grant_invitee(
                 &pool,
                 &notifier,
-                &manager,
                 &knocks(),
                 session_id,
                 host,
@@ -3243,7 +3209,7 @@ mod tests {
     #[tokio::test]
     async fn opting_out_suppresses_the_grant() {
         let pool = test_pool_or_skip!();
-        let (notifier, manager) = harness();
+        let notifier = SyncNotifier::new();
         let (host, stranger, session_id) = direct_session_with_stranger(&pool).await;
         sqlx::query("UPDATE users SET allow_stranger_invites = FALSE WHERE id = $1")
             .bind(stranger)
@@ -3255,7 +3221,6 @@ mod tests {
             grant_invitee(
                 &pool,
                 &notifier,
-                &manager,
                 &knocks(),
                 session_id,
                 host,
@@ -3271,19 +3236,19 @@ mod tests {
     #[tokio::test]
     async fn the_knock_rate_limit_trips_and_teammates_are_exempt() {
         let pool = test_pool_or_skip!();
-        let (notifier, manager) = harness();
+        let notifier = SyncNotifier::new();
         let limiter =
             crate::rate_limit::KnockRateLimiter(RateLimiter::new(1, Duration::from_secs(3600)));
         let (host, stranger_a, session_id) = direct_session_with_stranger(&pool).await;
         let stranger_b = mk_stranger(&pool).await;
 
         grant_invitee(
-            &pool, &notifier, &manager, &limiter, session_id, host, stranger_a, "w",
+            &pool, &notifier, &limiter, session_id, host, stranger_a, "w",
         )
         .await
         .unwrap();
         let err = grant_invitee(
-            &pool, &notifier, &manager, &limiter, session_id, host, stranger_b, "w",
+            &pool, &notifier, &limiter, session_id, host, stranger_b, "w",
         )
         .await
         .unwrap_err();
@@ -3292,7 +3257,7 @@ mod tests {
         // A teammate invite must not consume or be refused by the stranger budget.
         let (host2, mate, session2) = direct_session_with_teammate(&pool).await;
         grant_invitee(
-            &pool, &notifier, &manager, &limiter, session2, host2, mate, "w",
+            &pool, &notifier, &limiter, session2, host2, mate, "w",
         )
         .await
         .unwrap();
@@ -3301,11 +3266,11 @@ mod tests {
     #[tokio::test]
     async fn declining_removes_the_row_the_key_and_live_admission() {
         let pool = test_pool_or_skip!();
-        let (notifier, manager) = harness();
+        let notifier = SyncNotifier::new();
         let (host, stranger, session_id) = direct_session_with_stranger(&pool).await;
-        grant_invitee(&pool, &notifier, &manager, &knocks(), session_id, host, stranger, "wrapped").await.unwrap();
+        grant_invitee(&pool, &notifier, &knocks(), session_id, host, stranger, "wrapped").await.unwrap();
 
-        decline_invite_inner(&pool, &manager, session_id, stranger, false).await.unwrap();
+        decline_invite_inner(&pool, &notifier, session_id, stranger, false).await.unwrap();
 
         assert!(!is_authorized_participant(&pool, session_id, stranger, host, "direct", &[], &[], None).await);
 
@@ -3318,10 +3283,10 @@ mod tests {
     #[tokio::test]
     async fn declining_blocks_the_sender_for_seven_days_and_the_next_knock_writes_nothing() {
         let pool = test_pool_or_skip!();
-        let (notifier, manager) = harness();
+        let notifier = SyncNotifier::new();
         let (host, stranger, session_id) = direct_session_with_stranger(&pool).await;
-        grant_invitee(&pool, &notifier, &manager, &knocks(), session_id, host, stranger, "wrapped").await.unwrap();
-        decline_invite_inner(&pool, &manager, session_id, stranger, false).await.unwrap();
+        grant_invitee(&pool, &notifier, &knocks(), session_id, host, stranger, "wrapped").await.unwrap();
+        decline_invite_inner(&pool, &notifier, session_id, stranger, false).await.unwrap();
 
         let expires: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
             "SELECT expires_at FROM user_blocks WHERE blocker_id = $1 AND blocked_id = $2")
@@ -3329,7 +3294,7 @@ mod tests {
         assert!(expires.is_some(), "a plain decline blocks temporarily, not forever");
 
         assert_eq!(
-            grant_invitee(&pool, &notifier, &manager, &knocks(), session_id, host, stranger, "w").await.unwrap(),
+            grant_invitee(&pool, &notifier, &knocks(), session_id, host, stranger, "w").await.unwrap(),
             GrantOutcome::Suppressed,
         );
     }
@@ -3337,10 +3302,10 @@ mod tests {
     #[tokio::test]
     async fn declining_with_permanent_writes_a_never_expiring_block() {
         let pool = test_pool_or_skip!();
-        let (notifier, manager) = harness();
+        let notifier = SyncNotifier::new();
         let (host, stranger, session_id) = direct_session_with_stranger(&pool).await;
-        grant_invitee(&pool, &notifier, &manager, &knocks(), session_id, host, stranger, "wrapped").await.unwrap();
-        decline_invite_inner(&pool, &manager, session_id, stranger, true).await.unwrap();
+        grant_invitee(&pool, &notifier, &knocks(), session_id, host, stranger, "wrapped").await.unwrap();
+        decline_invite_inner(&pool, &notifier, session_id, stranger, true).await.unwrap();
 
         let expires: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
             "SELECT expires_at FROM user_blocks WHERE blocker_id = $1 AND blocked_id = $2")
@@ -3351,12 +3316,12 @@ mod tests {
     #[tokio::test]
     async fn host_uninvite_frees_the_seat_and_is_host_only() {
         let pool = test_pool_or_skip!();
-        let (notifier, manager) = harness();
+        let notifier = SyncNotifier::new();
         let (host, stranger, session_id) = direct_session_with_stranger(&pool).await;
-        grant_invitee(&pool, &notifier, &manager, &knocks(), session_id, host, stranger, "wrapped").await.unwrap();
+        grant_invitee(&pool, &notifier, &knocks(), session_id, host, stranger, "wrapped").await.unwrap();
 
-        assert_eq!(uninvite_inner(&pool, &manager, session_id, stranger, stranger).await.unwrap_err(), StatusCode::FORBIDDEN);
-        uninvite_inner(&pool, &manager, session_id, host, stranger).await.unwrap();
+        assert_eq!(uninvite_inner(&pool, &notifier, session_id, stranger, stranger).await.unwrap_err(), StatusCode::FORBIDDEN);
+        uninvite_inner(&pool, &notifier, session_id, host, stranger).await.unwrap();
 
         let rows: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM terminal_session_invitees WHERE session_id = $1").bind(session_id)
@@ -3372,7 +3337,7 @@ mod tests {
     #[tokio::test]
     async fn host_uninvite_of_a_suppressed_entry_clears_it_from_invitee_ids() {
         let pool = test_pool_or_skip!();
-        let (notifier, manager) = harness();
+        let notifier = SyncNotifier::new();
         let (host, stranger, session_id) = direct_session_with_stranger(&pool).await;
         sqlx::query("UPDATE users SET allow_stranger_invites = FALSE WHERE id = $1")
             .bind(stranger)
@@ -3380,7 +3345,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            grant_invitee(&pool, &notifier, &manager, &knocks(), session_id, host, stranger, "w").await.unwrap(),
+            grant_invitee(&pool, &notifier, &knocks(), session_id, host, stranger, "w").await.unwrap(),
             GrantOutcome::Suppressed,
         );
 
@@ -3389,7 +3354,7 @@ mod tests {
             .bind(session_id).bind(stranger).fetch_one(&pool).await.unwrap();
         assert_eq!(before, 1);
 
-        uninvite_inner(&pool, &manager, session_id, host, stranger).await.unwrap();
+        uninvite_inner(&pool, &notifier, session_id, host, stranger).await.unwrap();
 
         // A suppressed knock never wrote an invitee row, but it still occupies a
         // seat in the host's invitee_ids (see `visible_sessions`) — un-invite must
@@ -3403,9 +3368,9 @@ mod tests {
     #[tokio::test]
     async fn departed_member_revoke_clears_the_suppressed_row_too() {
         let pool = test_pool_or_skip!();
-        let (notifier, manager) = harness();
+        let notifier = SyncNotifier::new();
         let (host, mate, session_id) = direct_session_with_teammate(&pool).await;
-        grant_invitee(&pool, &notifier, &manager, &knocks(), session_id, host, mate, "wrapped")
+        grant_invitee(&pool, &notifier, &knocks(), session_id, host, mate, "wrapped")
             .await
             .unwrap();
 
@@ -3428,7 +3393,7 @@ mod tests {
             .await
             .unwrap();
 
-        revoke_grants_for_departed_members(&pool, &manager, &[mate]).await.unwrap();
+        revoke_grants_for_departed_members(&pool, &notifier, &[mate]).await.unwrap();
 
         let invitees: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM terminal_session_invitees WHERE session_id = $1 AND user_id = $2")
@@ -3600,7 +3565,7 @@ mod tests {
     #[tokio::test]
     async fn ending_a_session_clears_the_suppressed_rows_too() {
         let pool = test_pool_or_skip!();
-        let (notifier, manager) = harness();
+        let notifier = SyncNotifier::new();
         let (host, stranger, session_id) = direct_session_with_stranger(&pool).await;
         sqlx::query("UPDATE users SET allow_stranger_invites = FALSE WHERE id = $1")
             .bind(stranger)
@@ -3608,7 +3573,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            grant_invitee(&pool, &notifier, &manager, &knocks(), session_id, host, stranger, "w").await.unwrap(),
+            grant_invitee(&pool, &notifier, &knocks(), session_id, host, stranger, "w").await.unwrap(),
             GrantOutcome::Suppressed,
         );
 
@@ -3979,11 +3944,10 @@ mod tests {
     #[tokio::test]
     async fn the_hosts_wrapping_for_an_admitted_link_guest_is_served_to_that_guest() {
         let pool = test_pool_or_skip!();
-        let (notifier, manager) = harness();
+        let notifier = SyncNotifier::new();
         let host = seed_user(&pool).await;
         let guest = seed_user(&pool).await;
         let (session, token) = link_session_with_grant(&pool, host).await;
-        manager.insert_test_session(session, host).await;
         sqlx::query("UPDATE users SET allow_stranger_invites = FALSE WHERE id = $1")
             .bind(guest)
             .execute(&pool)
@@ -3991,7 +3955,7 @@ mod tests {
             .unwrap();
 
         assert!(crate::session_grants::record_link_guest(&pool, session, guest, &token).await.unwrap());
-        let outcome = grant_invitee(&pool, &notifier, &manager, &knocks(), session, host, guest, "wrapped-for-guest")
+        let outcome = grant_invitee(&pool, &notifier, &knocks(), session, host, guest, "wrapped-for-guest")
             .await
             .unwrap();
 
@@ -4007,7 +3971,7 @@ mod tests {
     #[tokio::test]
     async fn inviting_someone_without_a_live_link_grant_stays_an_ordinary_invite() {
         let pool = test_pool_or_skip!();
-        let (notifier, manager) = harness();
+        let notifier = SyncNotifier::new();
         let host = seed_user(&pool).await;
         let mate = seed_user(&pool).await;
         let revoked_guest = seed_user(&pool).await;
@@ -4016,7 +3980,6 @@ mod tests {
         add_member(&pool, team, mate).await;
         add_member(&pool, team, revoked_guest).await;
         let (session, token) = link_session_with_grant(&pool, host).await;
-        manager.insert_test_session(session, host).await;
 
         crate::session_grants::record_link_guest(&pool, session, revoked_guest, &token).await.unwrap();
         sqlx::query("UPDATE terminal_session_grants SET revoked_at = now() WHERE session_id = $1")
@@ -4026,7 +3989,7 @@ mod tests {
             .unwrap();
 
         for user in [mate, revoked_guest] {
-            grant_invitee(&pool, &notifier, &manager, &knocks(), session, host, user, "wrapped").await.unwrap();
+            grant_invitee(&pool, &notifier, &knocks(), session, host, user, "wrapped").await.unwrap();
             assert!(invitee_row_exists(&pool, session, user).await);
         }
     }
@@ -4049,7 +4012,6 @@ mod tests {
         end_session(
             State(pool.clone()),
             Extension(AuthUser(host)),
-            Extension(manager.clone()),
             Extension(notifier.clone()),
             axum::extract::Path(ended),
         )
@@ -4133,19 +4095,26 @@ mod live_revoke_tests {
     use crate::permissions::{PERM_JOIN_TERMINAL_SESSION, PERM_START_TERMINAL_SESSION};
     use crate::sync_notifier::SyncNotifier;
     use crate::test_pool_or_skip;
-    use crate::test_support::{add_member, member_with_role, seed_session, seed_team, seed_user, set_user_tier};
+    use crate::test_support::{add_member, eventually, member_with_role, seed_session, seed_team, seed_user, set_user_tier};
     use axum::{routing::get, Router};
     use crate::shutdown::Drain;
     use tokio_tungstenite::tungstenite::Message as WsMessage;
 
     type Client = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+    /// A notifier whose commands reach `manager`, as the owner's bus consumer delivers them.
+    fn bus(pool: &PgPool, manager: &TerminalManager) -> SyncNotifier {
+        let notifier = SyncNotifier::new();
+        crate::terminal_manager::spawn_session_events(&notifier, manager.clone(), pool.clone());
+        notifier
+    }
+
     async fn serve(pool: PgPool, manager: TerminalManager) -> (std::net::SocketAddr, Drain) {
         let drain = Drain::new();
         let app = Router::new()
             .route("/v1/terminal-sessions/:id/ws", get(ws_handler))
+            .layer(Extension(bus(&pool, &manager)))
             .layer(Extension(manager))
-            .layer(Extension(SyncNotifier::new()))
             .layer(Extension(drain.clone()))
             .layer(Extension(crate::instances::Instance::renewed(None)))
             .with_state(pool);
@@ -4205,20 +4174,6 @@ mod live_revoke_tests {
         assert_eq!(frame["data"], "still-here");
     }
 
-    async fn eventually<F, Fut>(what: &str, mut check: F)
-    where
-        F: FnMut() -> Fut,
-        Fut: std::future::Future<Output = bool>,
-    {
-        let waited = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while !check().await {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        })
-        .await;
-        assert!(waited.is_ok(), "timed out waiting until {what}");
-    }
-
     async fn leave_team(pool: &PgPool, manager: &TerminalManager, team: Uuid, user: Uuid) {
         sqlx::query("DELETE FROM team_members WHERE team_id = $1 AND user_id = $2")
             .bind(team)
@@ -4226,7 +4181,7 @@ mod live_revoke_tests {
             .execute(pool)
             .await
             .unwrap();
-        revoke_grants_for_departed_members(pool, manager, &[user]).await.unwrap();
+        revoke_grants_for_departed_members(pool, &bus(pool, manager), &[user]).await.unwrap();
     }
 
     /// Host on a Teams plan with a live `direct` session `mate` is invited to.
@@ -4244,7 +4199,7 @@ mod live_revoke_tests {
         let session_id = seed_session(pool, host, "direct").await;
         let manager = TerminalManager::new();
         manager.insert_test_session(session_id, host).await;
-        grant_invitee(pool, &SyncNotifier::new(), &manager, &crate::test_support::default_knock_limiter(), session_id, host, mate, "wrapped")
+        grant_invitee(pool, &bus(pool, &manager), &crate::test_support::default_knock_limiter(), session_id, host, mate, "wrapped")
             .await
             .unwrap();
         let (addr, drain) = serve(pool.clone(), manager.clone()).await;
@@ -4399,7 +4354,7 @@ mod live_revoke_tests {
         let (manager, session_id, _host_ws, mut mate_ws) =
             direct_session_with_joined_mate(&pool, &[team], host, mate).await;
 
-        uninvite_inner(&pool, &manager, session_id, host, mate).await.unwrap();
+        uninvite_inner(&pool, &bus(&pool, &manager), session_id, host, mate).await.unwrap();
 
         assert_evicted(&mut mate_ws).await;
     }
@@ -4416,8 +4371,7 @@ mod live_revoke_tests {
         let res = crate::routes::teams::delete_team(
             State(pool.clone()),
             Extension(crate::auth::AuthUser(host)),
-            Extension(SyncNotifier::new()),
-            Extension(manager.clone()),
+            Extension(bus(&pool, &manager)),
             axum::extract::Path(team),
         )
         .await;
@@ -4722,7 +4676,7 @@ mod live_revoke_tests {
         let request = next_of_type(&mut host_ws, "key_request").await.expect("the host is asked to wrap");
         assert_eq!(request["user_id"], guest.to_string());
 
-        grant_invitee(&pool, &SyncNotifier::new(), &manager, &crate::test_support::default_knock_limiter(), session_id, host, guest, "wrapped")
+        grant_invitee(&pool, &bus(&pool, &manager), &crate::test_support::default_knock_limiter(), session_id, host, guest, "wrapped")
             .await
             .unwrap();
 
@@ -4838,11 +4792,20 @@ mod live_revoke_tests {
         remove(&mut host_ws, mate).await;
         assert_removed(&mut mate_ws).await;
         assert!(try_connect(addr, session_id, mate).await.is_none());
+        let (pool_ref, manager_ref) = (&pool, &manager);
+        eventually("the removal has withdrawn the grant", || async move {
+            !holds_row(pool_ref, "terminal_session_invitees", session_id, mate).await.unwrap()
+        })
+        .await;
 
         let knocks = crate::test_support::default_knock_limiter();
-        grant_invitee(&pool, &SyncNotifier::new(), &manager, &knocks, session_id, host, mate, "wrapped")
+        grant_invitee(&pool, &bus(&pool, &manager), &knocks, session_id, host, mate, "wrapped")
             .await
             .unwrap();
+        eventually("the owner has readmitted them", || async move {
+            !manager_ref.sessions.lock().await[&session_id].removed.contains(&mate)
+        })
+        .await;
         assert!(try_connect(addr, session_id, mate).await.is_some());
     }
 

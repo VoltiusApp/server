@@ -256,7 +256,7 @@ async fn main() {
 
     let notifier = SyncNotifier::start(pool.clone(), &database_url).await;
     let terminal_manager = TerminalManager::new();
-    terminal_manager::spawn_access_rechecks(&notifier, terminal_manager.clone());
+    terminal_manager::spawn_session_events(&notifier, terminal_manager.clone(), pool.clone());
     let ready_notifier = notifier.clone();
     {
         let (pool, notifier) = (pool.clone(), notifier.clone());
@@ -975,7 +975,6 @@ async fn main() {
         .route("/v1/admin/presence", get(routes::admin::get_presence))
         .layer(middleware::from_fn(terminal_manager::recheck_sessions_after_access_write))
         .layer(middleware::from_fn(auth::require_admin_key))
-        .layer(Extension(terminal_manager.clone()))
         .layer(Extension(notifier.clone()))
         .layer(Extension(ls_cache.clone()));
 
