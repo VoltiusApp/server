@@ -6,7 +6,7 @@ use uuid::Uuid;
 use crate::sync_notifier::SyncNotifier;
 
 pub const SWEEP_EVERY: Duration = Duration::from_secs(5);
-const GRACE: Duration = Duration::from_secs(45);
+use crate::terminal_manager::HOST_GRACE as GRACE;
 
 pub async fn sweep(pool: &PgPool, notifier: &SyncNotifier, own: Uuid) -> Result<u64, sqlx::Error> {
     sweep_sessions(pool, notifier, own, None).await

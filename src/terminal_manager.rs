@@ -13,6 +13,7 @@ const SESSION_ENDED_FRAME: &str = r#"{"type":"session_ended"}"#;
 const RECONCILE_EVERY: Duration = Duration::from_secs(15);
 const RECONCILE_WITHIN: Duration = Duration::from_secs(10);
 const ORPHANED_AFTER: Duration = Duration::from_secs(30);
+pub const HOST_GRACE: Duration = Duration::from_secs(45);
 /// Maximum number of encrypted output messages kept per session for late-join replay.
 pub const OUTPUT_HISTORY_MAX: usize = 500;
 
@@ -59,9 +60,47 @@ pub struct SessionState {
     pub access_changed: watch::Sender<()>,
     /// Frames for one participant's socket only.
     pub direct: HashMap<Uuid, mpsc::UnboundedSender<String>>,
+    /// Whether the host's current, or last, socket sent `resume=1`.
+    pub host_resumes: bool,
+    pub host_socket: Option<Uuid>,
+    pub host_away: Option<HostAway>,
+}
+
+/// A host the session waits for; `id` tells a stale grace timer from the current one.
+pub struct HostAway {
+    pub id: Uuid,
+    pub announced: bool,
 }
 
 impl SessionState {
+    pub fn new(
+        host_user_id: Uuid,
+        visibility: String,
+        vault_ids: Vec<Uuid>,
+        allowed_roles: Vec<String>,
+        vault_owner_id: Option<Uuid>,
+        removed: HashSet<Uuid>,
+    ) -> Self {
+        Self {
+            vault_ids,
+            allowed_roles,
+            removed,
+            host_user_id,
+            visibility,
+            vault_owner_id,
+            participants: HashMap::new(),
+            control_holder: host_user_id,
+            pending_control_request: None,
+            tx: broadcast::channel(BROADCAST_CAPACITY).0,
+            output_history: VecDeque::new(),
+            access_changed: watch::channel(()).0,
+            direct: HashMap::new(),
+            host_resumes: false,
+            host_socket: None,
+            host_away: None,
+        }
+    }
+
     pub fn recheck_access(&self) {
         self.access_changed.send_replace(());
     }
@@ -98,12 +137,17 @@ impl SessionState {
 #[derive(Clone)]
 pub struct TerminalManager {
     pub sessions: Arc<Mutex<HashMap<Uuid, SessionState>>>,
+    /// Held by a claim from its `UPDATE` until the state is in memory, so the reconcile never takes it for an orphan.
+    pub claims: Arc<Mutex<()>>,
+    pub host_grace: Duration,
 }
 
 impl TerminalManager {
     pub fn new() -> Self {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            claims: Arc::new(Mutex::new(())),
+            host_grace: HOST_GRACE,
         }
     }
 
@@ -155,6 +199,7 @@ impl TerminalManager {
                 .await?
                 .into_iter()
                 .collect();
+        let claims = self.claims.lock().await;
         let owned: Vec<(Uuid, Uuid)> = sqlx::query_as(
             "SELECT id, host_user_id FROM terminal_sessions \
              WHERE owner_instance = $1 AND ended_at IS NULL AND created_at < now() - make_interval(secs => $2)",
@@ -176,6 +221,7 @@ impl TerminalManager {
             }
             sessions.keys().copied().collect()
         };
+        drop(claims);
         let mut ended = 0;
         for (session_id, host_user_id) in owned.into_iter().filter(|(id, _)| !still_held.contains(id)) {
             if let Ok(true) = crate::routes::terminal::end_active_session(pool, notifier, session_id, host_user_id).await {
@@ -260,25 +306,8 @@ impl TerminalManager {
     /// Registers a minimal live `direct` session so tests can exercise code
     /// that reads or mutates in-memory session state.
     pub async fn insert_test_session(&self, session_id: Uuid, host: Uuid) {
-        let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
-        self.sessions.lock().await.insert(
-            session_id,
-            SessionState {
-                vault_ids: vec![],
-                allowed_roles: vec![],
-                removed: std::collections::HashSet::new(),
-                host_user_id: host,
-                visibility: "direct".to_string(),
-                vault_owner_id: None,
-                participants: HashMap::new(),
-                control_holder: host,
-                pending_control_request: None,
-                tx,
-                output_history: VecDeque::new(),
-                access_changed: watch::channel(()).0,
-                direct: HashMap::new(),
-            },
-        );
+        let state = SessionState::new(host, "direct".to_string(), vec![], vec![], None, HashSet::new());
+        self.sessions.lock().await.insert(session_id, state);
     }
 }
 

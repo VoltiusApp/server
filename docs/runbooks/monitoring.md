@@ -155,6 +155,27 @@ about 60 s after it died; a draining one keeps a fresh lease and is never swept.
 - `Session sweep ended sessions whose server is gone` (info, with `sessions`): normal after a crash,
   a kill or a restart.
 - `Session sweep failed` (error): usually Postgres unreachable; the next sweep retries.
+
+Hosts whose app sends `resume=1` keep their session across a restart and a short disconnect. On
+drain the owner releases such a session (`owner_instance` NULL, `host_gone_at` set) instead of ending
+it, and the first socket for it on another instance claims it. When such a host's socket closes
+otherwise, the owner tells guests `host_away` and waits 45 s for them before ending the session.
+Today's apps never send `resume=1`, so their sessions end on drain and on host disconnect as before.
+
+- `Session released for the next server` (info): normal during a drain.
+- `Session claimed from a server that is gone` (info): normal after a restart; a session released or
+  orphaned by its last server was picked up.
+- `Session host away; waiting for them to return` / `Session host returned` (info): a resuming host's
+  connection dropped and, for the second line, came back within 45 s.
+- `Session ended: host did not return` (info): the 45 s ran out.
+- `Failed to claim a session` (error, closes the socket with 1011) and `Failed to release a session`
+  (error): Postgres was unreachable. An unreleased session is claimable once that server's lease
+  expires, 15 s later, and the sweeper ends it 45 s after that if nobody does.
+
+A socket the server refuses after the upgrade closes with 4404 (session ended, unknown, or held by
+another live server) or 4403 (not admitted, removed, guest cap reached). A draining server closes a
+socket for a session it does not hold with 1012, so the app tries the next server.
+
 Every 15 s, and after each listener reconnect, each instance also reconciles its own sessions
 without a job lock: it ends locally the ones whose row has ended or is gone (an `End` the bus lost),
 and ends through the normal path the live rows it owns, older than 30 s, that it does not hold
