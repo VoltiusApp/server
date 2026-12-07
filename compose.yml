@@ -25,6 +25,7 @@ services:
       - "${HOST_PORT:-14372}:8080"
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-voltius}:${POSTGRES_PASSWORD:-voltius}@db/${POSTGRES_DB:-voltius}}
+      DATABASE_MAX_CONNECTIONS: ${DATABASE_MAX_CONNECTIONS:-}
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required — generate one with `openssl rand -hex 32`}
       PORT: "8080"
       RUST_LOG: ${RUST_LOG:-info}
