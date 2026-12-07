@@ -11,11 +11,8 @@ pub struct InstanceLock {
     _conn: PgConnection,
 }
 
-/// Refuses to start when another process already holds the lock on this
-/// database. Several instances cannot serve correctly yet — the sync notifier,
-/// terminal sessions, rate limiters and presence are all per-process, so a
-/// second one disagrees with the first silently. Set
-/// `ALLOW_MULTIPLE_INSTANCES=true` once that is no longer true.
+/// Refuses to start beside another instance on this database unless every instance sets
+/// `ALLOW_MULTIPLE_INSTANCES=true`, so a stray second server is caught instead of joining.
 pub async fn acquire(database_url: &str) -> Option<InstanceLock> {
     if std::env::var("ALLOW_MULTIPLE_INSTANCES")
         .map(|v| v == "true")
@@ -44,10 +41,9 @@ pub async fn acquire(database_url: &str) -> Option<InstanceLock> {
     if !taken {
         error!(
             "another voltius-server is already running against this database. \
-             Several instances cannot serve correctly yet: sync events, terminal \
-             sessions, rate limits and presence are per-process, and a second \
-             instance disagrees with the first without erroring. Stop the other \
-             one, or set ALLOW_MULTIPLE_INSTANCES=true if you know it is safe."
+             Stop it, or to run several instances on purpose set \
+             ALLOW_MULTIPLE_INSTANCES=true on every one of them: see \
+             docs/runbooks/deploy-server.md, \"Two instances\"."
         );
         std::process::exit(1);
     }

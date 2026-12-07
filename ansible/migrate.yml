@@ -270,6 +270,12 @@
       ansible.builtin.command: docker stop voltius-server
       changed_when: true
 
+    - name: Stop the second instance, where there is one
+      ansible.builtin.command: docker stop voltius-server-b
+      register: voltius_src_server_b
+      changed_when: voltius_src_server_b.rc == 0
+      failed_when: voltius_src_server_b.rc != 0 and 'No such container' not in voltius_src_server_b.stderr
+
     # Stopped here, not at cutover: the target's connector refuses to start while
     # this one still holds the tunnel. -t 35 outlasts cloudflared's 30 s drain.
     - name: Stop the API tunnel connector
@@ -359,6 +365,32 @@
       until: voltius_instance_ready.status == 200
       retries: 10
       delay: 2
+
+    # Only the key is read: grep -q prints nothing from .env.prod.
+    - name: See whether this host runs a second instance
+      ansible.builtin.command:
+        cmd: grep -qx 'ALLOW_MULTIPLE_INSTANCES=true' .env.prod
+        chdir: "{{ voltius_root }}/voltius-server"
+      register: voltius_multi
+      changed_when: false
+      failed_when: voltius_multi.rc > 1
+
+    - name: Start the second instance once the first is ready
+      ansible.builtin.command:
+        cmd: docker compose -p voltius --env-file .env.prod -f compose.prod.yml --profile multi up -d server-b
+        chdir: "{{ voltius_root }}/voltius-server"
+      changed_when: true
+      when: voltius_multi.rc == 0
+
+    - name: The second instance is ready
+      ansible.builtin.uri:
+        url: http://127.0.0.1:14374/ready
+        status_code: 200
+      register: voltius_server_b_ready
+      until: voltius_server_b_ready.status == 200
+      retries: 30
+      delay: 2
+      when: voltius_multi.rc == 0
 
     - name: Answer locally through the load balancer before any traffic is sent here
       ansible.builtin.uri:

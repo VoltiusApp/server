@@ -6,7 +6,8 @@ Anything that must be visible to more than one request — fan-out, presence, co
 with correctness meaning — goes in Postgres, not in a `DashMap`, a `broadcast::channel` or a
 `Mutex<HashMap>` on the app.
 
-This server cannot run as more than one instance today, and two pieces of state are why:
+Several instances can share one database (`ALLOW_MULTIPLE_INSTANCES=true`, see
+`docs/runbooks/deploy-server.md`, "Two instances"). Two pieces of state still live partly in the process:
 
 | State | Where | What a second instance does |
 |---|---|---|
@@ -22,9 +23,9 @@ Every one added between now and that migration is another item on it. Four is a 
 twelve is a rewrite. The rule costs nothing to follow and is what "designed so it *can* be
 scaled" means in practice.
 
-`src/single_instance.rs` enforces the consequence: a second process on the same database
-refuses to start, because the alternative is two servers disagreeing in silence. Clear it with
-`ALLOW_MULTIPLE_INSTANCES=true` only once the table above is empty.
+`src/single_instance.rs` refuses a second process on the same database unless every instance sets
+`ALLOW_MULTIPLE_INSTANCES=true`, so a stray server is caught instead of joining. Production sets it only
+once the short-window limits count in Postgres (`RATE_LIMIT_SHORT_SOURCE=postgres`).
 
 Periodic jobs run through `jobs::exclusive` so that two instances never run one at the same
 time; a new job gets its own `jobs::Job` key and must be idempotent.

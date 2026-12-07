@@ -69,7 +69,7 @@ checkout() {
 
 lay_out() {
   checkout "$ROOT/voltius-db" /compose.db.yml /pg-walg/ /.env.db.example /.gitignore
-  checkout "$ROOT/voltius-server" /compose.prod.yml /Caddyfile /.env.example
+  checkout "$ROOT/voltius-server" /compose.prod.yml /Caddyfile /.env.example /scripts/
   checkout "$ROOT/voltius-tofu" /infra/cloudflare/ /infra/oci/ /ansible/ /scripts/backup-tofu-state.sh /.gitignore
   mkdir -p "$ROOT/cloudflared"
   cat > "$ROOT/cloudflared/compose.yml" <<'YAML'
@@ -143,9 +143,14 @@ start_db() {
   (cd "$ROOT/voltius-db" && docker compose -f compose.db.yml --env-file .env.db up -d)
 }
 
+# The second instance runs only where .env.prod allows it; it is started after the first, never with it.
+multi() { grep -qx 'ALLOW_MULTIPLE_INSTANCES=true' "$ROOT/voltius-server/.env.prod"; }
+
 start_server() {
   (cd "$ROOT/voltius-server" && docker compose -p voltius --env-file .env.prod -f compose.prod.yml pull -q server lb \
     && docker compose -p voltius --env-file .env.prod -f compose.prod.yml up -d server lb)
+  multi || return 0
+  (cd "$ROOT/voltius-server" && docker compose -p voltius --env-file .env.prod -f compose.prod.yml --profile multi up -d server-b)
 }
 
 start_tunnel() {
@@ -153,14 +158,17 @@ start_tunnel() {
 }
 
 verify() {
-  local fails=0
+  local fails=0 servers=(voltius-server voltius-lb) ports=(14373) port
+  if multi; then servers+=(voltius-server-b); ports+=(14374); fi
   for _ in $(seq 1 30); do
-    health=$(docker inspect -f '{{.State.Health.Status}}' voltius-server voltius-lb 2>/dev/null) \
+    health=$(docker inspect -f '{{.State.Health.Status}}' "${servers[@]}" 2>/dev/null) \
       && [ "$(echo "$health" | sort -u)" = "healthy" ] && break
     sleep 5
   done
-  docker inspect -f '{{.Name}} {{.State.Health.Status}}' voltius-server voltius-lb voltius-db || fails=1
-  curl -fsS -o /dev/null http://127.0.0.1:14373/ready || { echo "[bootstrap] instance /ready failed" >&2; fails=1; }
+  docker inspect -f '{{.Name}} {{.State.Health.Status}}' "${servers[@]}" voltius-db || fails=1
+  for port in "${ports[@]}"; do
+    curl -fsS -o /dev/null "http://127.0.0.1:$port/ready" || { echo "[bootstrap] /ready on $port failed" >&2; fails=1; }
+  done
   curl -fsS -o /dev/null http://127.0.0.1:14372/health || { echo "[bootstrap] /health through voltius-lb failed" >&2; fails=1; }
   docker logs --tail 20 voltius-backup-watch 2>&1 | grep -q 'heartbeat sent' \
     || echo "[bootstrap] backup-watch has not passed a round yet (it runs every BACKUP_WATCH_INTERVAL)" >&2

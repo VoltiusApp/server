@@ -46,3 +46,11 @@ jobs:
       # Blocking: the tree is clippy-clean, so any new lint fails CI.
       - name: cargo clippy
         run: cargo clippy --all-targets -- -D warnings
+
+  shellcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: shellcheck the deploy and smoke scripts
+        run: shellcheck scripts/rolling-deploy.sh scripts/multi-instance-smoke.sh scripts/bootstrap-host.sh
