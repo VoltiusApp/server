@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use axum::extract::ws::{close_code::RESTART, CloseFrame as ClientClose, Message as ClientMessage, WebSocket};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -17,13 +17,14 @@ use tokio_tungstenite::tungstenite::{
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::routes::terminal::{end_socket, SERVER_RESTART_FRAME};
+use crate::routes::terminal::{bid_restart, end_socket};
 use crate::shutdown::Drain;
 
 pub const RELAY_HEADER: &str = "x-voltius-relay";
 const KEY_LABEL: &[u8] = b"voltius-terminal-relay-v1";
 const VALID_FOR_SECS: i64 = 30;
 const CONNECT_WITHIN: Duration = Duration::from_secs(5);
+const FAREWELL_WITHIN: Duration = Duration::from_secs(2);
 
 /// Who a terminal socket belongs to, as established by the instance that authenticated it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -74,23 +75,69 @@ fn attach_url(internal_url: &str, session_id: Uuid) -> String {
 }
 
 fn to_client(frame: OwnerMessage) -> Option<ClientMessage> {
-    match frame {
-        OwnerMessage::Text(text) => Some(ClientMessage::Text(text)),
-        OwnerMessage::Binary(data) => Some(ClientMessage::Binary(data)),
-        OwnerMessage::Ping(data) => Some(ClientMessage::Ping(data)),
-        OwnerMessage::Pong(data) => Some(ClientMessage::Pong(data)),
-        OwnerMessage::Close(_) | OwnerMessage::Frame(_) => None,
-    }
+    Some(match frame {
+        OwnerMessage::Text(text) => ClientMessage::Text(text),
+        OwnerMessage::Binary(data) => ClientMessage::Binary(data),
+        OwnerMessage::Ping(data) => ClientMessage::Ping(data),
+        OwnerMessage::Pong(data) => ClientMessage::Pong(data),
+        OwnerMessage::Close(close) => ClientMessage::Close(close.map(|c| ClientClose { code: c.code.into(), reason: c.reason })),
+        OwnerMessage::Frame(_) => return None,
+    })
 }
 
-fn to_owner(frame: ClientMessage) -> OwnerMessage {
-    match frame {
+fn to_owner(frame: ClientMessage) -> Option<OwnerMessage> {
+    Some(match frame {
         ClientMessage::Text(text) => OwnerMessage::Text(text),
         ClientMessage::Binary(data) => OwnerMessage::Binary(data),
         ClientMessage::Ping(data) => OwnerMessage::Ping(data),
         ClientMessage::Pong(data) => OwnerMessage::Pong(data),
         ClientMessage::Close(close) => OwnerMessage::Close(close.map(|c| OwnerClose { code: c.code.into(), reason: c.reason })),
+    })
+}
+
+trait Frame {
+    /// `Some` for a close frame, with its code if it has one.
+    fn close_code(&self) -> Option<Option<u16>>;
+}
+
+impl Frame for ClientMessage {
+    fn close_code(&self) -> Option<Option<u16>> {
+        match self {
+            ClientMessage::Close(close) => Some(close.as_ref().map(|c| c.code)),
+            _ => None,
+        }
     }
+}
+
+impl Frame for OwnerMessage {
+    fn close_code(&self) -> Option<Option<u16>> {
+        match self {
+            OwnerMessage::Close(close) => Some(close.as_ref().map(|c| u16::from(c.code))),
+            _ => None,
+        }
+    }
+}
+
+/// Forwards one direction until a close passes through (its code) or either side fails (`None`).
+async fn pump<In: Frame, Out, E>(
+    from: &mut (impl Stream<Item = Result<In, E>> + Unpin),
+    to: &mut (impl Sink<Out> + Unpin),
+    convert: fn(In) -> Option<Out>,
+) -> Option<u16> {
+    while let Some(Ok(frame)) = from.next().await {
+        let closing = frame.close_code();
+        let delivered = match convert(frame) {
+            Some(frame) => to.send(frame).await.is_ok(),
+            None => true,
+        };
+        if let Some(code) = closing {
+            return code;
+        }
+        if !delivered {
+            return None;
+        }
+    }
+    None
 }
 
 async fn connect(who: &SocketIdentity, internal_url: &str) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, String> {
@@ -102,8 +149,8 @@ async fn connect(who: &SocketIdentity, internal_url: &str) -> Result<WebSocketSt
     Ok(upstream)
 }
 
-/// Pipes `client` to the owner's internal listener until either side closes, passing close codes through.
-/// A side that drops without a close frame is mirrored by dropping the other.
+/// Pipes `client` to the owner's internal listener, one pump per direction, until either side closes.
+/// Close codes pass through; a side that drops without a close frame is mirrored by dropping the other.
 pub async fn relay(mut client: WebSocket, who: SocketIdentity, internal_url: &str, owner: Uuid, drain: &Drain) {
     let (session_id, resume) = (who.session_id, who.resume);
     let upstream = match connect(&who, internal_url).await {
@@ -118,42 +165,20 @@ pub async fn relay(mut client: WebSocket, who: SocketIdentity, internal_url: &st
 
     let (mut client_tx, mut client_rx) = client.split();
     let (mut owner_tx, mut owner_rx) = upstream.split();
-    let stopping = drain.stopping();
-    tokio::pin!(stopping);
-    let code = loop {
-        tokio::select! {
-            () = &mut stopping => {
-                end_socket(&mut client_tx, (!resume).then_some(SERVER_RESTART_FRAME), Some(RESTART)).await;
-                let _ = owner_tx.send(OwnerMessage::Close(Some(OwnerClose { code: CloseCode::Restart, reason: "".into() }))).await;
-                break Some(RESTART);
-            }
-            frame = owner_rx.next() => {
-                let Some(Ok(frame)) = frame else { break None };
-                if let OwnerMessage::Close(close) = frame {
-                    let code = close.as_ref().map(|c| u16::from(c.code));
-                    let _ = client_tx.send(ClientMessage::Close(close.map(|c| ClientClose { code: c.code.into(), reason: c.reason }))).await;
-                    break code;
-                }
-                if let Some(frame) = to_client(frame) {
-                    if client_tx.send(frame).await.is_err() {
-                        break None;
-                    }
-                }
-            }
-            frame = client_rx.next() => {
-                let Some(Ok(frame)) = frame else { break None };
-                let closing = match &frame {
-                    ClientMessage::Close(close) => Some(close.as_ref().map(|c| c.code)),
-                    _ => None,
-                };
-                let delivered = owner_tx.send(to_owner(frame)).await.is_ok();
-                if let Some(code) = closing {
-                    break code;
-                }
-                if !delivered {
-                    break None;
-                }
-            }
+    let ended = tokio::select! {
+        () = drain.stopping() => None,
+        code = pump(&mut owner_rx, &mut client_tx, to_client) => Some(code),
+        code = pump(&mut client_rx, &mut owner_tx, to_owner) => Some(code),
+    };
+    let code = match ended {
+        Some(code) => code,
+        None => {
+            let restart = OwnerMessage::Close(Some(OwnerClose { code: CloseCode::Restart, reason: "".into() }));
+            let _ = tokio::join!(
+                tokio::time::timeout(FAREWELL_WITHIN, owner_tx.send(restart)),
+                tokio::time::timeout(FAREWELL_WITHIN, bid_restart(&mut client_tx, resume)),
+            );
+            Some(RESTART)
         }
     };
     info!(session_id = %session_id, owner = %owner, code = ?code, "Terminal relay closed");
@@ -165,7 +190,7 @@ mod tests {
 
     fn keyed() -> std::sync::MutexGuard<'static, ()> {
         let env = crate::test_support::env_lock();
-        std::env::set_var("JWT_SECRET", "test-secret");
+        crate::test_support::set_jwt_secret();
         env
     }
 

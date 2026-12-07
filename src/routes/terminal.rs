@@ -1452,7 +1452,6 @@ pub(crate) fn ws_routes(owner: SessionOwner) -> Router<PgPool> {
     Router::new().route("/v1/terminal-sessions/:id/ws", get(ws_handler)).layer(Extension(owner))
 }
 
-/// Served only on the internal listener.
 pub(crate) fn internal_routes(owner: SessionOwner) -> Router<PgPool> {
     Router::new().route("/internal/terminal/:id/attach", get(attach_handler)).layer(Extension(owner))
 }
@@ -1624,7 +1623,7 @@ async fn check_admission(
 
 const ACCESS_REVOKED_FRAME: &str = r#"{"type":"session_ended","reason":"access_revoked"}"#;
 const REMOVED_FRAME: &str = r#"{"type":"session_ended","reason":"removed"}"#;
-pub(crate) const SERVER_RESTART_FRAME: &str = r#"{"type":"session_ended","reason":"server_restart"}"#;
+const SERVER_RESTART_FRAME: &str = r#"{"type":"session_ended","reason":"server_restart"}"#;
 
 const HOST_AWAY_FRAME: &str = r#"{"type":"host_away"}"#;
 const HOST_BACK_FRAME: &str = r#"{"type":"host_back"}"#;
@@ -1638,6 +1637,11 @@ pub(crate) async fn end_socket<S: futures_util::Sink<Message> + Unpin>(sender: &
     }
     let close = close_code.map(|code| axum::extract::ws::CloseFrame { code, reason: "".into() });
     let _ = sender.send(Message::Close(close)).await;
+}
+
+/// What a draining server sends: apps that resume only need the close, older ones are told the session ended.
+pub(crate) async fn bid_restart<S: futures_util::Sink<Message> + Unpin>(sender: &mut S, resume: bool) {
+    end_socket(sender, (!resume).then_some(SERVER_RESTART_FRAME), Some(axum::extract::ws::close_code::RESTART)).await;
 }
 
 #[derive(Clone)]
@@ -1873,7 +1877,12 @@ async fn handle_socket(mut socket: WebSocket, who: SocketIdentity, owner: Sessio
     let refused = match claim_session(&owner, session_id).await {
         Ok(Claim::Held) => None,
         Ok(Claim::Elsewhere { owner: held_by, internal_url }) if arrival == Arrival::Direct => {
-            return crate::terminal_relay::relay(socket, who, &internal_url, held_by, &owner.drain).await;
+            if internal_url != owner.instance.internal_url() {
+                return crate::terminal_relay::relay(socket, who, &internal_url, held_by, &owner.drain).await;
+            }
+            warn!(session_id = %session_id, instance = %owner.instance.id(), owner = %held_by, %internal_url,
+                "Session owner has this server's internal address; not relaying to itself");
+            Some(axum::extract::ws::close_code::RESTART)
         }
         // A relayed socket never relays onward: the app retries through the load balancer.
         Ok(Claim::Retry | Claim::Elsewhere { .. }) => Some(axum::extract::ws::close_code::RESTART),
@@ -2010,8 +2019,7 @@ async fn handle_socket(mut socket: WebSocket, who: SocketIdentity, owner: Sessio
                 tokio::select! {
                     biased;
                     () = &mut stopping => {
-                        let farewell = (!resume).then_some(SERVER_RESTART_FRAME);
-                        end_socket(&mut ws_sender, farewell, Some(axum::extract::ws::close_code::RESTART)).await;
+                        bid_restart(&mut ws_sender, resume).await;
                         break;
                     }
                     () = &mut signed_out => {
@@ -5351,7 +5359,11 @@ mod live_revoke_tests {
 
     /// Text frames up to the server's close, and its code; `None` when the connection just ends.
     async fn until_closed(ws: &mut Client) -> (Vec<serde_json::Value>, Option<u16>) {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        closed_within(ws, std::time::Duration::from_secs(5)).await
+    }
+
+    async fn closed_within(ws: &mut Client, within: std::time::Duration) -> (Vec<serde_json::Value>, Option<u16>) {
+        tokio::time::timeout(within, async {
             let mut seen = Vec::new();
             while let Some(Ok(frame)) = ws.next().await {
                 match frame {
@@ -5695,20 +5707,82 @@ mod live_revoke_tests {
         let stranger = seed_user(&pool).await;
 
         assert_eq!(refusal(r.b.public, r.session_id, stranger, "").await, Some(4403));
+        assert_eq!(r.a.attaches(), 1, "the owner refused it through the relay");
+    }
+
+    /// The code a mate's socket on B gets for the session once a live instance at `internal_url` owns it.
+    async fn close_for_owner_at(pool: &PgPool, r: &Relayed, internal_url: String) -> Option<u16> {
+        let elsewhere = crate::instances::register(pool, internal_url).await;
+        set_owner(pool, r.session_id, Some(elsewhere.id())).await;
+        let mut ws = open(r.b.public, r.session_id, r.mate, "").await;
+        let code = closed_within(&mut ws, std::time::Duration::from_secs(10)).await.1;
+        elsewhere.deregister(pool).await;
+        code
     }
 
     #[tokio::test]
     async fn a_relay_to_an_unreachable_owner_closes_the_client_with_1012() {
         let pool = test_pool_or_skip!();
-        let r = released_session(&pool, TerminalManager::new()).await;
+        let r = session_on_a(&pool).await;
         let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
-        let unreachable = crate::instances::register(&pool, format!("http://{closed}")).await;
-        set_owner(&pool, r.session_id, Some(unreachable.id())).await;
 
-        let code = refusal(r.addr, r.session_id, r.host, RESUME).await;
+        assert_eq!(close_for_owner_at(&pool, &r, format!("http://{closed}")).await, Some(1012));
+    }
 
-        unreachable.deregister(&pool).await;
+    #[tokio::test]
+    async fn a_relay_to_an_owner_that_never_answers_gives_up_after_5_s() {
+        let pool = test_pool_or_skip!();
+        let r = session_on_a(&pool).await;
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let started = std::time::Instant::now();
+
+        let code = close_for_owner_at(&pool, &r, format!("http://{}", silent.local_addr().unwrap())).await;
+
         assert_eq!(code, Some(1012));
+        assert!(started.elapsed() >= std::time::Duration::from_millis(4900), "after the connect timeout");
+    }
+
+    #[tokio::test]
+    async fn an_owner_with_this_servers_internal_address_is_not_relayed_to() {
+        let pool = test_pool_or_skip!();
+        let r = session_on_a(&pool).await;
+
+        let code = close_for_owner_at(&pool, &r, r.b.instance.internal_url().to_string()).await;
+
+        assert_eq!(code, Some(1012));
+        assert_eq!((r.a.attaches(), r.b.attaches()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn an_owner_dying_drops_its_relayed_clients_at_once() {
+        let pool = test_pool_or_skip!();
+        let r = session_on_a(&pool).await;
+        let _host_ws = connect(r.a.public, r.session_id, r.host).await;
+        let mut mate_ws = connect(r.b.public, r.session_id, r.mate).await;
+
+        r.a.sever();
+
+        assert_eq!(until_closed(&mut mate_ws).await.1, None, "dropped without a close frame, as the owner's leg was");
+    }
+
+    #[tokio::test]
+    async fn an_edge_drain_closes_the_owner_leg_of_a_client_that_stopped_reading() {
+        let pool = test_pool_or_skip!();
+        let r = session_on_a(&pool).await;
+        let mut host_ws = connect(r.a.public, r.session_id, r.host).await;
+        let _stalled = connect(r.b.public, r.session_id, r.mate).await;
+        let chunk = "x".repeat(64 * 1024);
+        for _ in 0..1024 {
+            send_json(&mut host_ws, serde_json::json!({"type": "output", "data": chunk})).await;
+        }
+
+        r.b.drain.begin();
+
+        let (a, session_id, mate) = (&r.a, r.session_id, r.mate);
+        eventually("the owner drops the stalled relayed participant", || async move {
+            !holds_participant(a, session_id, mate).await
+        })
+        .await;
     }
 
     #[tokio::test]

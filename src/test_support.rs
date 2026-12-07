@@ -12,6 +12,13 @@ use sqlx::PgPool;
 use std::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
 
+/// The one `JWT_SECRET` every test sets, equal to CI's, so a test setting it cannot break another's tokens.
+pub const TEST_JWT_SECRET: &str = "ci-test-secret";
+
+pub fn set_jwt_secret() {
+    std::env::set_var("JWT_SECRET", TEST_JWT_SECRET);
+}
+
 /// Serializes tests that mutate process-global env vars (e.g. `LS_VARIANT_*`).
 /// Without this, parallel tests race on shared env and fail intermittently.
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -721,6 +728,20 @@ pub struct TerminalServer {
     pub drain: crate::shutdown::Drain,
     pub instance: std::sync::Arc<crate::instances::Instance>,
     pub manager: crate::terminal_manager::TerminalManager,
+    attaches: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    severed: tokio_util::sync::CancellationToken,
+}
+
+impl TerminalServer {
+    /// Requests that reached the internal listener.
+    pub fn attaches(&self) -> usize {
+        self.attaches.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Cuts every internal connection at once, as a crashed server would.
+    pub fn sever(&self) {
+        self.severed.cancel();
+    }
 }
 
 /// Its reconcile drops held sessions owned by anyone but `own`: a session owned by a server must use only that server's bus.
@@ -734,6 +755,21 @@ pub fn session_bus(
     notifier
 }
 
+async fn loopback() -> tokio::net::TcpListener {
+    tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()
+}
+
+/// Forwards `listener` to `target` until `severed`, which drops every connection mid-stream.
+async fn severable(listener: tokio::net::TcpListener, target: std::net::SocketAddr, severed: tokio_util::sync::CancellationToken) {
+    while let Some(Ok((mut inbound, _))) = severed.run_until_cancelled(listener.accept()).await {
+        let severed = severed.clone();
+        tokio::spawn(async move {
+            let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await else { return };
+            let _ = severed.run_until_cancelled(tokio::io::copy_bidirectional(&mut inbound, &mut outbound)).await;
+        });
+    }
+}
+
 /// Serves terminals as `main` does: a public and an internal listener on loopback sharing one owner.
 pub async fn serve_terminals(
     pool: &PgPool,
@@ -741,9 +777,8 @@ pub async fn serve_terminals(
     instance: impl FnOnce(String) -> std::sync::Arc<crate::instances::Instance>,
 ) -> TerminalServer {
     use crate::routes::terminal::{internal_routes, ws_routes, SessionOwner};
-    let bind = || tokio::net::TcpListener::bind("127.0.0.1:0");
-    let (public, internal) = (bind().await.unwrap(), bind().await.unwrap());
-    let (public_addr, internal_addr) = (public.local_addr().unwrap(), internal.local_addr().unwrap());
+    let (public, internal, front) = (loopback().await, loopback().await, loopback().await);
+    let (public_addr, internal_addr) = (public.local_addr().unwrap(), front.local_addr().unwrap());
     let instance = instance(format!("http://{internal_addr}"));
     let drain = crate::shutdown::Drain::new();
     let owner = SessionOwner {
@@ -753,11 +788,21 @@ pub async fn serve_terminals(
         drain: drain.clone(),
         instance: instance.clone(),
     };
-    for (listener, routes) in [(public, ws_routes(owner.clone())), (internal, internal_routes(owner))] {
+    let attaches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = attaches.clone();
+    let internal_app = internal_routes(owner.clone()).layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            next.run(request)
+        },
+    ));
+    let severed = tokio_util::sync::CancellationToken::new();
+    tokio::spawn(severable(front, internal.local_addr().unwrap(), severed.clone()));
+    for (listener, routes) in [(public, ws_routes(owner)), (internal, internal_app)] {
         let app = routes.with_state(pool.clone());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     }
-    TerminalServer { public: public_addr, internal: internal_addr, drain, instance, manager }
+    TerminalServer { public: public_addr, internal: internal_addr, drain, instance, manager, attaches, severed }
 }
 
 /// Two registered instances on the shared database, each reachable by the other at its internal address.
@@ -768,5 +813,6 @@ pub async fn two_instances(pool: &PgPool) -> (TerminalServer, TerminalServer) {
 async fn live_instance(pool: &PgPool) -> TerminalServer {
     let server = serve_terminals(pool, crate::terminal_manager::TerminalManager::new(), crate::instances::Instance::serving).await;
     server.instance.renew(pool).await.expect("register instance");
+    server.instance.spawn_renewal(pool.clone());
     server
 }
