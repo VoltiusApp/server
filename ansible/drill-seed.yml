@@ -35,14 +35,14 @@
 
     - name: Refuse to seed a host that serves
       ansible.builtin.shell:
-        cmd: docker ps -a --filter name=^voltius-server$ --format '{{ "{{" }}.Names{{ "}}" }}'
+        cmd: docker ps -a {% for c in voltius_serving_containers %}--filter name=^{{ c }}$ {% endfor %}--format '{{ "{{" }}.Names{{ "}}" }}'
       register: voltius_seed_guard
       changed_when: false
 
     - name: Stop if this is a production host
       ansible.builtin.assert:
         that: voltius_seed_guard.stdout == ""
-        fail_msg: "{{ inventory_hostname }} has a voltius-server container — seed a throwaway host"
+        fail_msg: "{{ inventory_hostname }} has a {{ voltius_serving_containers | join(' or ') }} container — seed a throwaway host"
 
     - name: Put the key in RAM only
       ansible.builtin.copy:
@@ -116,19 +116,14 @@
       delay: 10
       changed_when: false
 
-    - name: Start the server
+    - name: Start the server and the load balancer
       ansible.builtin.command:
-        cmd: docker compose -p voltius --env-file .env.prod -f compose.prod.yml up -d server
+        cmd: docker compose -p voltius --env-file .env.prod -f compose.prod.yml up -d server lb
         chdir: "{{ voltius_root }}/voltius-server"
       changed_when: true
 
-    - name: Wait for it
-      ansible.builtin.command: docker inspect -f '{{ "{{" }}.State.Health.Status{{ "}}" }}' voltius-server
-      register: voltius_seed_server_health
-      until: voltius_seed_server_health.stdout | trim == "healthy"
-      retries: 30
-      delay: 5
-      changed_when: false
+    - name: Wait for them
+      ansible.builtin.include_tasks: tasks/serving-health.yml
 
     - name: Ready
       ansible.builtin.debug:

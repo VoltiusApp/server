@@ -24,6 +24,10 @@ curl -s -H "x-admin-key: $ADMIN_SECRET" https://api.voltius.app/metrics
 `$ADMIN_SECRET` comes from the server's own `.env` on the box (the same value the admin API uses),
 not `.env.db`.
 
+Through the tunnel or the load balancer (`127.0.0.1:14372`), `/metrics` comes from whichever
+instance Caddy picked. Read one instance on its own loopback port: `127.0.0.1:14373` for
+`voltius-server` (and `14374` for a second instance, once there is one).
+
 Gated by the same `require_admin_key` middleware as the admin API (`src/routes/metrics.rs`,
 `src/auth/mod.rs`): wrong or missing `x-admin-key` → 401, `ADMIN_SECRET` unset on the server → 503.
 Output is Prometheus text exposition (`text/plain; version=0.0.4`).
@@ -76,7 +80,8 @@ in this repo does it.
 ## `/ready`
 
 `GET /ready` (`src/routes/health.rs`) is for a load balancer deciding whether to route to this
-instance. It is neither the container healthcheck nor the Instatus probe. It answers 200 with
+instance; `voltius-lb` asks it every second. It is neither the container healthcheck nor the
+Instatus probe. It answers 200 with
 `{"ready": true, "instance": "<id>"}`, or 503 with `{"ready": false, "reason": ...}`, checking in
 this order:
 

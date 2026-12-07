@@ -1,0 +1,17 @@
+---
+- name: Read the health of {{ voltius_serving_containers | join(', ') }}
+  ansible.builtin.command: >-
+    docker inspect -f '{{ "{{" }}.State.Health.Status{{ "}}" }}' {{ voltius_serving_containers | join(' ') }}
+  register: voltius_serving_health
+  until: voltius_serving_health.rc == 0 and voltius_serving_health.stdout_lines | unique == ["healthy"]
+  retries: "{{ voltius_serving_retries | default(30) }}"
+  delay: 5
+  changed_when: false
+  failed_when: false
+
+- name: Every one of them must be healthy
+  ansible.builtin.assert:
+    that:
+      - voltius_serving_health.rc == 0
+      - voltius_serving_health.stdout_lines | unique == ["healthy"]
+    fail_msg: "not serving on {{ inventory_hostname }}: {{ voltius_serving_health.stdout_lines }} {{ voltius_serving_health.stderr }}"

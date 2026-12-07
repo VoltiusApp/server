@@ -1,8 +1,13 @@
 # Deploying voltius-server
 
 Production runs on the same host as the database, as the `voltius-server` container in the
-`voltius` compose project, behind a Cloudflare tunnel. The image comes from GHCR; the host does
-not compile Rust.
+`voltius` compose project, behind a Cloudflare tunnel and the `voltius-lb` load balancer (Caddy,
+`Caddyfile` at the root of the tree). The image comes from GHCR; the host does not compile Rust.
+
+| Port (loopback) | Reaches |
+|---|---|
+| `127.0.0.1:14372` | `voltius-lb`, which routes to every ready instance; the tunnel enters here |
+| `127.0.0.1:14373` | `voltius-server` itself, for per-instance checks |
 
 Merging or pushing a commit does not change production. Only a pull + recreate does.
 
@@ -93,14 +98,49 @@ Deploy `sha-<short>`, never `latest`. `latest` is mutable and overlapping pushes
    bundle"). It carries `.env.prod`, so until then it names the tag you just left, and
    `ansible/migrate.yml` refuses to move a host whose bundle disagrees with the image it runs.
 
+## The load balancer
+
+`voltius-lb` stays up across server deploys: `up -d server` does not touch it. While the only
+instance drains and restarts it holds incoming requests (up to 10 s, `lb_try_duration`) until
+`/ready` answers again, so a deploy shows up as a few seconds of latency rather than errors. Open
+SSE streams are closed by the drain and reconnect on their own.
+
+Recreating `voltius-lb` itself (a `Caddyfile` change, a new Caddy image) cuts every open SSE
+stream and terminal socket at once; the apps reconnect. Compose does not notice a changed
+`Caddyfile` (it is a bind mount), so a plain `up -d lb` keeps the old config, and the next restart
+of the container would load the new one unvalidated. Validate, then force the recreate right away:
+
+```sh
+docker run --rm -v "$PWD/Caddyfile:/etc/caddy/Caddyfile:ro" "$(docker inspect -f '{{.Config.Image}}' voltius-lb)" \
+  caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+docker compose -p voltius --env-file .env.prod -f compose.prod.yml up -d --force-recreate lb
+```
+
+To take the load balancer out of the path, point the tunnel back at the server first:
+`service = "http://voltius-server:8080"` in `infra/cloudflare/tunnel_api.tf`, then `tofu apply` in
+`voltius-tofu/infra/cloudflare`. The server answers on its container port whatever its host port,
+so that alone bypasses Caddy. Only if an older `compose.prod.yml` that publishes the server on
+14372 must come back: `docker stop voltius-lb && docker rm voltius-lb` first, then `up -d server`
+with that file; otherwise the server cannot bind 14372 and stays down.
+
+The upstream list already names `voltius-server-b`. While it does not exist, Caddy counts it as
+unhealthy and routes everything to `voltius-server`; turning on a second instance needs no
+`Caddyfile` change.
+
+Caddy trusts `X-Forwarded-For` from private ranges only (cloudflared on the `cloudflare` network,
+loopback) and appends cloudflared's address; the server's `TRUSTED_PROXIES` must cover that
+network so it keeps taking the caller's address.
+
 ## Verify
 
 ```sh
+curl -fsS http://127.0.0.1:14373/ready
 curl -fsS http://127.0.0.1:14372/health
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:14372/v1/billing/subscription
 ```
 
-`/health` must return 200. The unauthenticated billing call must return **401**: 401 proves the
+`/ready` on the instance must answer `"ready": true`. `/health` through the load balancer must
+return 200. The unauthenticated billing call must return **401**: 401 proves the
 route is registered and the secrets loaded, 404 means the route is missing from this image, and 500
 means a secret is blank.
 

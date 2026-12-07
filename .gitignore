@@ -10,3 +10,6 @@ graphify-out/
 /backups/
 .env.db
 .env.tofu
+
+# OCI API signing keys and other private keys kept beside the OpenTofu checkout
+*.pem
