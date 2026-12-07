@@ -128,6 +128,32 @@ pub async fn dead_pool() -> PgPool {
         .expect("build lazy pool")
 }
 
+/// A `server_instances` row whose lease ran out `ago` (a Postgres interval) ago.
+pub async fn expired_instance(pool: &PgPool, ago: &str) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query("INSERT INTO server_instances (id, internal_url, lease_until) VALUES ($1, 'http://gone:8081', now() - $2::interval)")
+        .bind(id)
+        .bind(ago)
+        .execute(pool)
+        .await
+        .expect("insert expired instance");
+    id
+}
+
+pub async fn eventually<F, Fut>(what: &str, mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !check().await {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(waited.is_ok(), "timed out waiting until {what}");
+}
+
 pub async fn started_notifier(pool: &PgPool) -> crate::sync_notifier::SyncNotifier {
     let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL");
     let notifier = crate::sync_notifier::SyncNotifier::start(pool.clone(), &url).await;
