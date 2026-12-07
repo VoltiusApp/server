@@ -172,10 +172,24 @@ Today's apps never send `resume=1`, so their sessions end on drain and on host d
   (error): Postgres was unreachable. An unreleased session is claimable once that server's lease
   expires, 15 s later, and the sweeper ends it 45 s after that if nobody does.
 
-A socket the server refuses after the upgrade closes with 4404 (session ended, unknown, or held by
-another live server) or 4403 (not admitted, removed, guest cap reached). A draining server closes a
-socket for a session it does not hold with 1012, and so does any server for a session whose owner is
-draining, so the app tries again.
+A socket the server refuses after the upgrade closes with 4404 (session ended or unknown) or 4403
+(not admitted, removed, guest cap reached). A draining server closes a socket for a session it does
+not hold with 1012, and so does any server for a session whose owner is draining, so the app tries
+again.
+
+A socket that reaches a server while another live, non-draining server owns its session is relayed:
+the edge authenticates the token, then opens `/internal/terminal/{id}/attach` on the owner's internal
+listener (port 8081, `server_instances.internal_url`) with a signed identity valid for 30 s, and pipes
+frames both ways. The owner admits it like a direct socket, and its close codes and frames reach the
+app unchanged. A relayed socket is never relayed again: an owner that no longer holds the session
+closes it with 1012 (or 4404 if it ended). With one instance nothing is relayed.
+
+- `Terminal socket relayed to the session's server` / `Terminal relay closed` (info, with `owner` and
+  the close code): normal with more than one instance.
+- `Could not reach the session's server; closing with 1012` (warn): the owner's internal listener did
+  not answer within 5 s. Check `INTERNAL_URL` and that port 8081 is reachable between instances.
+- `Relay attach refused: missing or invalid identity` (warn): something other than an instance called
+  the internal listener, or the instances' `JWT_SECRET` differ, or their clocks are more than 30 s apart.
 
 Every 15 s, and after each listener reconnect, each instance also reconciles its own sessions
 without a job lock: it ends locally the ones whose row has ended or is gone (an `End` the bus lost)

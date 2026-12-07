@@ -1872,7 +1872,9 @@ async fn handle_socket(mut socket: WebSocket, who: SocketIdentity, owner: Sessio
     let (session_id, user_id) = (who.session_id, who.user_id);
     let refused = match claim_session(&owner, session_id).await {
         Ok(Claim::Held) => None,
-        Ok(Claim::Elsewhere { .. }) if arrival == Arrival::Direct => Some(CLOSE_GONE),
+        Ok(Claim::Elsewhere { owner: held_by, internal_url }) if arrival == Arrival::Direct => {
+            return crate::terminal_relay::relay(socket, who, &internal_url, held_by, &owner.drain).await;
+        }
         // A relayed socket never relays onward: the app retries through the load balancer.
         Ok(Claim::Retry | Claim::Elsewhere { .. }) => Some(axum::extract::ws::close_code::RESTART),
         Ok(Claim::Gone) => Some(CLOSE_GONE),
@@ -5526,24 +5528,6 @@ mod live_revoke_tests {
         assert_eq!(session_row(&pool, r.session_id).await, RELEASED);
     }
 
-    #[tokio::test]
-    async fn a_session_on_a_draining_server_asks_the_app_to_retry_and_one_on_a_live_server_is_gone() {
-        let pool = test_pool_or_skip!();
-        let r = released_session(&pool, TerminalManager::new()).await;
-        let draining = crate::instances::register(&pool, "http://draining:8081".into()).await;
-        draining.mark_draining(&pool).await;
-        let running = crate::instances::register(&pool, "http://running:8081".into()).await;
-
-        set_owner(&pool, r.session_id, Some(draining.id())).await;
-        let on_draining = refusal(r.addr, r.session_id, r.host, RESUME).await;
-        set_owner(&pool, r.session_id, Some(running.id())).await;
-        let on_running = refusal(r.addr, r.session_id, r.host, RESUME).await;
-
-        draining.deregister(&pool).await;
-        running.deregister(&pool).await;
-        assert_eq!((on_draining, on_running), (Some(1012), Some(4404)));
-    }
-
     struct Relayed {
         a: TerminalServer,
         b: TerminalServer,
@@ -5564,6 +5548,18 @@ mod live_revoke_tests {
         a.manager.insert_test_session(session_id, host).await;
         set_owner(pool, session_id, Some(a.instance.id())).await;
         Relayed { a, b, host, mate, other, session_id }
+    }
+
+    async fn participant_instance(pool: &PgPool, session_id: Uuid, user: Uuid) -> Option<Uuid> {
+        sqlx::query_scalar::<_, Option<Uuid>>(
+            "SELECT instance_id FROM terminal_session_participants WHERE session_id = $1 AND user_id = $2",
+        )
+        .bind(session_id)
+        .bind(user)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+        .flatten()
     }
 
     async fn holds_participant(server: &TerminalServer, session_id: Uuid, user: Uuid) -> bool {
@@ -5620,6 +5616,114 @@ mod live_revoke_tests {
         assert_eq!(until_closed(&mut unknown_ws).await.1, Some(4404));
         assert!(!holds_participant(&r.a, r.session_id, r.mate).await, "B never relayed it to A");
         assert!(r.b.manager.sessions.lock().await.is_empty(), "nor claimed it");
+    }
+
+    #[tokio::test]
+    async fn a_guest_on_another_instance_joins_through_the_relay() {
+        let pool = test_pool_or_skip!();
+        let r = session_on_a(&pool).await;
+        let mut host_ws = connect(r.a.public, r.session_id, r.host).await;
+
+        let mut mate_ws = connect(r.b.public, r.session_id, r.mate).await;
+
+        let joined = next_of_type(&mut host_ws, "participant_joined").await.unwrap();
+        assert_eq!(joined["user_id"], r.mate.to_string());
+        assert_still_relayed(&mut host_ws, &mut mate_ws).await;
+        send_json(&mut mate_ws, serde_json::json!({"type": "request_control"})).await;
+        next_of_type(&mut host_ws, "control_update").await.expect("the guest's frames reach the host");
+        assert_eq!(participant_instance(&pool, r.session_id, r.mate).await, Some(r.a.instance.id()));
+        assert!(r.b.manager.sessions.lock().await.is_empty(), "the edge holds nothing");
+    }
+
+    #[tokio::test]
+    async fn the_owner_ending_the_session_reaches_a_relayed_guest() {
+        let pool = test_pool_or_skip!();
+        let r = session_on_a(&pool).await;
+        let mut host_ws = connect(r.a.public, r.session_id, r.host).await;
+        let mut relayed = connect(r.b.public, r.session_id, r.mate).await;
+        let mut direct = connect(r.a.public, r.session_id, r.other).await;
+
+        host_ws.close(None).await.unwrap();
+
+        let (relayed_frames, relayed_code) = until_closed(&mut relayed).await;
+        let (direct_frames, direct_code) = until_closed(&mut direct).await;
+        assert_eq!(relayed_frames.last().unwrap()["type"], "session_ended");
+        assert_eq!((relayed_frames.last(), relayed_code), (direct_frames.last(), direct_code), "as a direct guest sees it");
+    }
+
+    #[tokio::test]
+    async fn an_owner_drain_closes_relayed_old_clients_with_server_restart_and_resume_clients_with_1012() {
+        let pool = test_pool_or_skip!();
+        let r = session_on_a(&pool).await;
+        let _host_ws = connect_resuming(r.a.public, r.session_id, r.host).await;
+        let mut old = connect(r.b.public, r.session_id, r.mate).await;
+        let mut resuming = connect_resuming(r.b.public, r.session_id, r.other).await;
+
+        r.a.drain.begin();
+
+        assert_drain_closes(&mut old, &mut resuming).await;
+    }
+
+    #[tokio::test]
+    async fn an_edge_drain_closes_its_relayed_clients_like_an_owner_would() {
+        let pool = test_pool_or_skip!();
+        let r = session_on_a(&pool).await;
+        let _host_ws = connect_resuming(r.a.public, r.session_id, r.host).await;
+        let mut old = connect(r.b.public, r.session_id, r.mate).await;
+        let mut resuming = connect_resuming(r.b.public, r.session_id, r.other).await;
+
+        r.b.drain.begin();
+
+        assert_drain_closes(&mut old, &mut resuming).await;
+        let (a, session_id, mate, other) = (&r.a, r.session_id, r.mate, r.other);
+        eventually("the owner sees both relayed sockets leave", || async move {
+            !holds_participant(a, session_id, mate).await && !holds_participant(a, session_id, other).await
+        })
+        .await;
+        assert!(holds_participant(&r.a, r.session_id, r.host).await, "and keeps the session for its host");
+    }
+
+    async fn assert_drain_closes(old: &mut Client, resuming: &mut Client) {
+        let (frames, code) = until_closed(old).await;
+        assert_eq!((frames.last().map(|f| f["reason"].clone()), code), (Some("server_restart".into()), Some(1012)));
+        let (frames, code) = until_closed(resuming).await;
+        assert_eq!(code, Some(1012));
+        assert!(frames.iter().all(|f| f["type"] != "session_ended"), "a resuming app is not told it ended: {frames:?}");
+    }
+
+    #[tokio::test]
+    async fn a_refusal_on_the_owner_reaches_the_relayed_client_unchanged() {
+        let pool = test_pool_or_skip!();
+        let r = session_on_a(&pool).await;
+        let stranger = seed_user(&pool).await;
+
+        assert_eq!(refusal(r.b.public, r.session_id, stranger, "").await, Some(4403));
+    }
+
+    #[tokio::test]
+    async fn a_relay_to_an_unreachable_owner_closes_the_client_with_1012() {
+        let pool = test_pool_or_skip!();
+        let r = released_session(&pool, TerminalManager::new()).await;
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+        let unreachable = crate::instances::register(&pool, format!("http://{closed}")).await;
+        set_owner(&pool, r.session_id, Some(unreachable.id())).await;
+
+        let code = refusal(r.addr, r.session_id, r.host, RESUME).await;
+
+        unreachable.deregister(&pool).await;
+        assert_eq!(code, Some(1012));
+    }
+
+    #[tokio::test]
+    async fn a_draining_owner_is_not_relayed_to() {
+        let pool = test_pool_or_skip!();
+        let r = session_on_a(&pool).await;
+        let _host_ws = connect(r.a.public, r.session_id, r.host).await;
+
+        r.a.instance.mark_draining(&pool).await;
+
+        assert_eq!(refusal(r.b.public, r.session_id, r.mate, "").await, Some(1012));
+        assert!(!holds_participant(&r.a, r.session_id, r.mate).await);
     }
 
     #[tokio::test]
