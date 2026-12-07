@@ -261,6 +261,33 @@ pub async fn seed_session(pool: &PgPool, host: Uuid, visibility: &str) -> Uuid {
     .expect("insert session")
 }
 
+pub async fn set_owner(pool: &PgPool, session_id: Uuid, owner: Option<Uuid>) {
+    sqlx::query("UPDATE terminal_sessions SET owner_instance = $2 WHERE id = $1")
+        .bind(session_id)
+        .bind(owner)
+        .execute(pool)
+        .await
+        .expect("set session owner");
+}
+
+#[derive(Debug, PartialEq, sqlx::FromRow)]
+pub struct SessionRow {
+    pub ended: bool,
+    pub owner: Option<Uuid>,
+    pub host_gone: bool,
+}
+
+pub async fn session_row(pool: &PgPool, session_id: Uuid) -> SessionRow {
+    sqlx::query_as(
+        "SELECT ended_at IS NOT NULL AS ended, owner_instance AS owner, host_gone_at IS NOT NULL AS host_gone \
+         FROM terminal_sessions WHERE id = $1",
+    )
+    .bind(session_id)
+    .fetch_one(pool)
+    .await
+    .expect("read session row")
+}
+
 /// Insert a team owned by `owner` and return its id.
 pub async fn seed_team(pool: &PgPool, owner: Uuid) -> Uuid {
     let id = Uuid::new_v4();

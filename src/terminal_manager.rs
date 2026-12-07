@@ -64,6 +64,10 @@ pub struct SessionState {
     pub host_resumes: bool,
     pub host_socket: Option<Uuid>,
     pub host_away: Option<HostAway>,
+    /// Guests may be missing output: the history was rebuilt empty, or the host was away.
+    pub needs_snapshot: bool,
+    /// Serialises this session's `host_gone_at` writes.
+    pub host_gone_writes: Arc<Mutex<()>>,
 }
 
 /// A host the session waits for; `id` tells a stale grace timer from the current one.
@@ -98,6 +102,8 @@ impl SessionState {
             host_resumes: false,
             host_socket: None,
             host_away: None,
+            needs_snapshot: false,
+            host_gone_writes: Arc::new(Mutex::new(())),
         }
     }
 
@@ -151,6 +157,17 @@ impl TerminalManager {
         }
     }
 
+    /// Installs `state` unless the session is already held; `false` when it was.
+    pub async fn adopt(&self, session_id: Uuid, state: SessionState) -> bool {
+        match self.sessions.lock().await.entry(session_id) {
+            std::collections::hash_map::Entry::Occupied(_) => false,
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(state);
+                true
+            }
+        }
+    }
+
     /// `None` rechecks every live session.
     pub async fn recheck_sessions(&self, team: Option<Uuid>) {
         for state in self.sessions.lock().await.values() {
@@ -180,18 +197,22 @@ impl TerminalManager {
         }
     }
 
-    /// Ends this instance's sessions whose row and memory disagree, and drops removals a lost `Readmit` left cached.
+    /// Ends this instance's sessions whose row and memory disagree, drops the ones another instance claimed,
+    /// and drops removals a lost `Readmit` left cached.
     async fn reconcile(&self, pool: &PgPool, notifier: &SyncNotifier, own: Uuid) -> Result<u64, sqlx::Error> {
         let cached: HashMap<Uuid, HashSet<Uuid>> =
             self.sessions.lock().await.iter().map(|(id, state)| (*id, state.removed.clone())).collect();
         let held: Vec<Uuid> = cached.keys().copied().collect();
-        let live: HashSet<Uuid> =
-            sqlx::query_scalar("SELECT id FROM terminal_sessions WHERE id = ANY($1) AND ended_at IS NULL")
-                .bind(&held)
-                .fetch_all(pool)
-                .await?
-                .into_iter()
-                .collect();
+        let ours: HashSet<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM terminal_sessions \
+             WHERE id = ANY($1) AND ended_at IS NULL AND (owner_instance IS NULL OR owner_instance = $2)",
+        )
+        .bind(&held)
+        .bind(own)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .collect();
         let removed: HashSet<(Uuid, Uuid)> =
             sqlx::query_as("SELECT session_id, user_id FROM terminal_session_removed WHERE session_id = ANY($1)")
                 .bind(&held)
@@ -209,7 +230,7 @@ impl TerminalManager {
         .fetch_all(pool)
         .await?;
 
-        for &session_id in held.iter().filter(|id| !live.contains(*id)) {
+        for &session_id in held.iter().filter(|id| !ours.contains(*id)) {
             self.apply(session_id, SessionCommand::End).await;
         }
         let still_held: HashSet<Uuid> = {
@@ -487,6 +508,34 @@ mod tests {
             .await
             .unwrap();
         session_id
+    }
+
+    #[tokio::test]
+    async fn a_held_session_is_never_replaced() {
+        let (manager, session_id, host) = (TerminalManager::new(), Uuid::new_v4(), Uuid::new_v4());
+        manager.insert_test_session(session_id, host).await;
+
+        let other = SessionState::new(Uuid::new_v4(), "direct".into(), vec![], vec![], None, HashSet::new());
+
+        assert!(!manager.adopt(session_id, other).await);
+        assert_eq!(manager.sessions.lock().await[&session_id].host_user_id, host);
+    }
+
+    #[tokio::test]
+    async fn a_session_another_instance_claimed_is_dropped_without_ending_it() {
+        let pool = crate::test_pool_or_skip!();
+        let (notifier, manager) = (SyncNotifier::new(), TerminalManager::new());
+        let session_id = live_session(&pool, &manager).await;
+        crate::test_support::set_owner(&pool, session_id, Some(Uuid::new_v4())).await;
+        let mut attached = manager.sessions.lock().await[&session_id].tx.subscribe();
+        let mut events = notifier.subscribe();
+
+        manager.reconcile(&pool, &notifier, Uuid::new_v4()).await.unwrap();
+
+        assert!(!manager.sessions.lock().await.contains_key(&session_id));
+        assert_eq!(attached.try_recv().unwrap(), SESSION_ENDED_FRAME);
+        assert!(!crate::test_support::session_row(&pool, session_id).await.ended);
+        assert!(events.try_recv().is_err(), "nothing fanned out");
     }
 
     #[tokio::test]

@@ -174,10 +174,12 @@ Today's apps never send `resume=1`, so their sessions end on drain and on host d
 
 A socket the server refuses after the upgrade closes with 4404 (session ended, unknown, or held by
 another live server) or 4403 (not admitted, removed, guest cap reached). A draining server closes a
-socket for a session it does not hold with 1012, so the app tries the next server.
+socket for a session it does not hold with 1012, and so does any server for a session whose owner is
+draining, so the app tries again.
 
 Every 15 s, and after each listener reconnect, each instance also reconciles its own sessions
-without a job lock: it ends locally the ones whose row has ended or is gone (an `End` the bus lost),
+without a job lock: it ends locally the ones whose row has ended or is gone (an `End` the bus lost)
+or that another instance has claimed (dropped without ending the row),
 and ends through the normal path the live rows it owns, older than 30 s, that it does not hold
 (a failed creation or a failed end). A lost `End` is therefore caught up within about 15 s once
 Postgres answers.

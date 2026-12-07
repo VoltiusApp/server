@@ -714,6 +714,17 @@ pub async fn create_session(
         })?;
     }
 
+    // In memory before anyone learns the id, so no socket can claim and rebuild it first.
+    let state = SessionState::new(
+        auth.0,
+        visibility.clone(),
+        body.vault_ids.clone(),
+        body.allowed_roles.clone(),
+        vault_owner_id,
+        HashSet::new(),
+    );
+    manager.adopt(session_id, state).await;
+
     // Notified last: a recipient acting on the push before its wrapped key row
     // lands gets a 404 from get_my_session_key.
     if !body.vault_ids.is_empty() {
@@ -725,16 +736,6 @@ pub async fn create_session(
             }
         }
     }
-
-    let state = SessionState::new(
-        auth.0,
-        visibility.clone(),
-        body.vault_ids.clone(),
-        body.allowed_roles.clone(),
-        vault_owner_id,
-        HashSet::new(),
-    );
-    manager.sessions.lock().await.insert(session_id, state);
 
     // Named invitees: after the in-memory session state exists and last, so a
     // recipient acting on the push never finds the session missing or gets a
@@ -1636,18 +1637,24 @@ impl SessionOwner {
     }
 }
 
-/// Takes over a live session no live instance holds and rebuilds its state; `false` when it is not this instance's to serve.
-async fn claim_session(owner: &SessionOwner, session_id: Uuid) -> Result<bool, sqlx::Error> {
+enum Claim {
+    Held,
+    Retry,
+    Gone,
+}
+
+/// Takes over a live session no live instance holds and rebuilds its state.
+async fn claim_session(owner: &SessionOwner, session_id: Uuid) -> Result<Claim, sqlx::Error> {
     let manager = &owner.manager;
     if manager.sessions.lock().await.contains_key(&session_id) {
-        return Ok(true);
+        return Ok(Claim::Held);
     }
     if owner.draining() {
-        return Ok(false);
+        return Ok(Claim::Retry);
     }
     let claiming = manager.claims.lock().await;
     if manager.sessions.lock().await.contains_key(&session_id) {
-        return Ok(true);
+        return Ok(Claim::Held);
     }
     let me = owner.instance.id();
     let claimed: Option<(Uuid, String, Vec<String>, f64)> = sqlx::query_as(&format!(
@@ -1663,7 +1670,9 @@ async fn claim_session(owner: &SessionOwner, session_id: Uuid) -> Result<bool, s
     .bind(manager.host_grace.as_secs_f64())
     .fetch_optional(&owner.pool)
     .await?;
-    let Some((host, visibility, allowed_roles, grace_left)) = claimed else { return Ok(false) };
+    let Some((host, visibility, allowed_roles, grace_left)) = claimed else {
+        return unclaimable(&owner.pool, session_id).await;
+    };
 
     let state = match rebuild_state(&owner.pool, session_id, me, host, visibility, allowed_roles).await {
         Ok(state) => state,
@@ -1673,25 +1682,46 @@ async fn claim_session(owner: &SessionOwner, session_id: Uuid) -> Result<bool, s
         }
     };
     let away = Uuid::new_v4();
-    let mut sessions = manager.sessions.lock().await;
-    sessions.insert(session_id, SessionState { host_away: Some(HostAway { id: away, announced: false }), ..state });
-    drop(sessions);
+    let rebuilt = SessionState { host_away: Some(HostAway { id: away, announced: false }), needs_snapshot: true, ..state };
+    let adopted = manager.adopt(session_id, rebuilt).await;
     drop(claiming);
-
-    let still_ours = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS (SELECT 1 FROM terminal_sessions WHERE id = $1 AND ended_at IS NULL AND owner_instance = $2)",
-    )
-    .bind(session_id)
-    .bind(me)
-    .fetch_one(&owner.pool)
-    .await;
-    if let Ok(false) = still_ours {
-        manager.sessions.lock().await.remove(&session_id);
-        return Ok(false);
+    if !adopted {
+        return Ok(Claim::Held);
+    }
+    if !still_ours(owner, session_id).await {
+        return Ok(Claim::Gone);
     }
     spawn_host_grace(owner, session_id, away, std::time::Duration::from_secs_f64(grace_left.max(0.0)));
     info!(session_id = %session_id, "Session claimed from a server that is gone");
-    Ok(true)
+    Ok(Claim::Held)
+}
+
+/// A draining owner still holds the session, but its sockets are about to move: the app should retry.
+async fn unclaimable(pool: &PgPool, session_id: Uuid) -> Result<Claim, sqlx::Error> {
+    let owner_draining: Option<bool> = sqlx::query_scalar(
+        "SELECT i.draining FROM terminal_sessions ts JOIN server_instances i ON i.id = ts.owner_instance \
+         WHERE ts.id = $1 AND ts.ended_at IS NULL AND i.lease_until >= now()",
+    )
+    .bind(session_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(if owner_draining == Some(true) { Claim::Retry } else { Claim::Gone })
+}
+
+/// Ends the state a claim built if an end or another claim took the row meanwhile.
+async fn still_ours(owner: &SessionOwner, session_id: Uuid) -> bool {
+    let ours = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM terminal_sessions WHERE id = $1 AND ended_at IS NULL AND owner_instance = $2)",
+    )
+    .bind(session_id)
+    .bind(owner.instance.id())
+    .fetch_one(&owner.pool)
+    .await;
+    if let Ok(false) = ours {
+        owner.manager.apply(session_id, SessionCommand::End).await;
+        return false;
+    }
+    true
 }
 
 async fn rebuild_state(
@@ -1736,22 +1766,30 @@ async fn release_session(owner: &SessionOwner, session_id: Uuid) {
     .await
     {
         error!(error = %e, session_id = %session_id, "Failed to release a session; it becomes claimable once this server's lease expires");
+    } else {
+        info!(session_id = %session_id, "Session released for the next server");
     }
     owner.manager.sessions.lock().await.remove(&session_id);
-    info!(session_id = %session_id, "Session released for the next server");
 }
 
-async fn set_host_gone(owner: &SessionOwner, session_id: Uuid, gone: bool) {
+/// Writes whether the host is away as memory has it at the time of the write, one write per session at a time.
+async fn sync_host_gone(owner: &SessionOwner, session_id: Uuid) {
+    let writes = owner.manager.sessions.lock().await.get(&session_id).map(|s| s.host_gone_writes.clone());
+    let Some(writes) = writes else { return };
+    let _writing = writes.lock().await;
+    let away = owner.manager.sessions.lock().await.get(&session_id).map(|s| s.host_away.is_some());
+    let Some(away) = away else { return };
     if let Err(e) = sqlx::query(
-        "UPDATE terminal_sessions SET host_gone_at = CASE WHEN $3 THEN now() END WHERE id = $1 AND owner_instance = $2",
+        "UPDATE terminal_sessions SET host_gone_at = CASE WHEN $3 THEN COALESCE(host_gone_at, now()) END \
+         WHERE id = $1 AND owner_instance = $2",
     )
     .bind(session_id)
     .bind(owner.instance.id())
-    .bind(gone)
+    .bind(away)
     .execute(&owner.pool)
     .await
     {
-        warn!(error = %e, session_id = %session_id, gone, "Failed to record whether the session host is away");
+        warn!(error = %e, session_id = %session_id, away, "Failed to record whether the session host is away");
     }
 }
 
@@ -1804,9 +1842,18 @@ async fn handle_socket(
     let SessionOwner { pool, manager, notifier, .. } = owner.clone();
     let stopping = owner.drain.stopping();
     let conn = Uuid::new_v4();
-    if let Err(e) = claim_session(&owner, session_id).await {
-        error!(error = %e, session_id = %session_id, "Failed to claim a session");
-        end_socket(&mut socket, None, Some(axum::extract::ws::close_code::ERROR)).await;
+    let refused = match claim_session(&owner, session_id).await {
+        Ok(Claim::Held) => None,
+        Ok(Claim::Retry) => Some(axum::extract::ws::close_code::RESTART),
+        Ok(Claim::Gone) => Some(CLOSE_GONE),
+        Err(e) => {
+            error!(error = %e, session_id = %session_id, "Failed to claim a session");
+            Some(axum::extract::ws::close_code::ERROR)
+        }
+    };
+    if let Some(code) = refused {
+        warn!(session_id = %session_id, user_id = %user_id, code, "WS: session not served here");
+        end_socket(&mut socket, None, Some(code)).await;
         return;
     }
     // Subscribed before admission so a revoke racing this join still triggers a recheck.
@@ -1816,9 +1863,7 @@ async fn handle_socket(
         check_admission(&pool, &manager, session_id, user_id, invite_token.as_deref()).await,
     ) else {
         warn!(session_id = %session_id, user_id = %user_id, "WS: session not found");
-        // A draining server may refuse a session another instance can still claim.
-        let code = if owner.draining() { axum::extract::ws::close_code::RESTART } else { CLOSE_GONE };
-        end_socket(&mut socket, None, Some(code)).await;
+        end_socket(&mut socket, None, Some(CLOSE_GONE)).await;
         return;
     };
 
@@ -1868,7 +1913,7 @@ async fn handle_socket(
         }
     };
     if host_back {
-        set_host_gone(&owner, session_id, false).await;
+        sync_host_gone(&owner, session_id).await;
         info!(session_id = %session_id, "Session host returned");
     }
 
@@ -2017,6 +2062,7 @@ async fn handle_socket(
                 .to_string();
                 if msg_type == "snapshot" {
                     state.output_history.clear();
+                    state.needs_snapshot = false;
                 }
 
                 // Keep a rolling history of output messages for late-join replay.
@@ -2116,7 +2162,8 @@ fn join_session(
         }
     }
     let guests_attached = state.participants.keys().any(|p| *p != host);
-    if state.host_resumes && state.output_history.is_empty() && guests_attached && state.participants.contains_key(&host) {
+    let behind = state.needs_snapshot || state.output_history.is_empty();
+    if state.host_resumes && behind && guests_attached && state.participants.contains_key(&host) {
         state.send_to(host, SNAPSHOT_REQUEST_FRAME.to_string());
     }
 
@@ -2229,6 +2276,7 @@ async fn cleanup_participant(
                     state.direct.remove(&user_id);
                     state.host_socket = None;
                     state.host_away = Some(HostAway { id: away, announced: true });
+                    state.needs_snapshot = true;
                     let _ = state.tx.send(HOST_AWAY_FRAME.to_string());
                     Departure::HostAway(away)
                 }
@@ -2250,7 +2298,7 @@ async fn cleanup_participant(
         }
         Departure::Releases => release_session(owner, session_id).await,
         Departure::HostAway(away) => {
-            set_host_gone(owner, session_id, true).await;
+            sync_host_gone(owner, session_id).await;
             delete_participant_row(&owner.pool, session_id, user_id).await;
             spawn_host_grace(owner, session_id, away, owner.manager.host_grace);
             info!(session_id = %session_id, "Session host away; waiting for them to return");
@@ -3159,6 +3207,75 @@ mod tests {
                 .all(|e| !matches!(e, crate::sync_notifier::SyncEvent::SessionEnded { .. })),
             "the end that already happened announced it"
         );
+    }
+
+    #[tokio::test]
+    async fn an_http_end_during_the_grace_fans_out_once() {
+        let pool = test_pool_or_skip!();
+        let (host, mate, session_id) = direct_session_with_teammate(&pool).await;
+        let notifier = SyncNotifier::new();
+        let manager = TerminalManager { host_grace: Duration::from_millis(200), ..TerminalManager::new() };
+        manager.insert_test_session(session_id, host).await;
+        grant_invitee(&pool, &notifier, &knocks(), session_id, host, mate, "wrapped").await.unwrap();
+        let conn = Uuid::new_v4();
+        if let Some(state) = manager.sessions.lock().await.get_mut(&session_id) {
+            state.host_resumes = true;
+            state.host_socket = Some(conn);
+        }
+        let mut events = notifier.subscribe();
+        let (tx, _) = tokio::sync::broadcast::channel(BROADCAST_CAPACITY);
+
+        cleanup_participant(&SessionOwner::for_test(&pool, &manager, &notifier), session_id, host, &tx, conn).await;
+        assert!(end_active_session(&pool, &notifier, session_id, host).await.unwrap());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let told = std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|e| matches!(e, crate::sync_notifier::SyncEvent::SessionEnded { recipient, .. } if *recipient == mate))
+            .count();
+        assert_eq!(told, 1, "the grace timer must not end it a second time");
+    }
+
+    #[tokio::test]
+    async fn a_claim_that_lost_its_row_ends_what_it_built() {
+        let pool = test_pool_or_skip!();
+        let host = seed_user(&pool).await;
+        let session_id = seed_session(&pool, host, "direct").await;
+        sqlx::query("UPDATE terminal_sessions SET ended_at = now() WHERE id = $1")
+            .bind(session_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (notifier, manager) = test_notifier_and_manager(session_id, host).await;
+        let mut attached = manager.sessions.lock().await[&session_id].tx.subscribe();
+
+        assert!(!still_ours(&SessionOwner::for_test(&pool, &manager, &notifier), session_id).await);
+
+        assert!(!manager.sessions.lock().await.contains_key(&session_id));
+        assert_eq!(attached.try_recv().unwrap(), r#"{"type":"session_ended"}"#, "a socket that joined meanwhile is told");
+    }
+
+    #[tokio::test]
+    async fn the_host_gone_clock_follows_memory_whatever_order_writes_land() {
+        let pool = test_pool_or_skip!();
+        let host = seed_user(&pool).await;
+        let session_id = seed_session(&pool, host, "direct").await;
+        let (notifier, manager) = test_notifier_and_manager(session_id, host).await;
+        let owner = SessionOwner::for_test(&pool, &manager, &notifier);
+        crate::test_support::set_owner(&pool, session_id, Some(owner.instance.id())).await;
+        sqlx::query("UPDATE terminal_sessions SET host_gone_at = now() WHERE id = $1")
+            .bind(session_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        sync_host_gone(&owner, session_id).await;
+        assert!(!crate::test_support::session_row(&pool, session_id).await.host_gone, "a late away write is undone");
+
+        if let Some(state) = manager.sessions.lock().await.get_mut(&session_id) {
+            state.host_away = Some(HostAway { id: Uuid::new_v4(), announced: true });
+        }
+        sync_host_gone(&owner, session_id).await;
+        assert!(crate::test_support::session_row(&pool, session_id).await.host_gone);
     }
 
     #[tokio::test]
@@ -4384,7 +4501,10 @@ mod live_revoke_tests {
     use crate::permissions::{PERM_JOIN_TERMINAL_SESSION, PERM_START_TERMINAL_SESSION};
     use crate::sync_notifier::SyncNotifier;
     use crate::test_pool_or_skip;
-    use crate::test_support::{add_member, eventually, member_with_role, seed_session, seed_team, seed_user, set_user_tier};
+    use crate::test_support::{
+        add_member, eventually, member_with_role, seed_session, seed_team, seed_user, session_row, set_owner, set_user_tier,
+        SessionRow,
+    };
     use axum::{routing::get, Router};
     use crate::shutdown::Drain;
     use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -4393,8 +4513,13 @@ mod live_revoke_tests {
 
     /// A notifier whose commands reach `manager`, as the owner's bus consumer delivers them.
     fn bus(pool: &PgPool, manager: &TerminalManager) -> SyncNotifier {
+        bus_as(pool, manager, Uuid::new_v4())
+    }
+
+    /// Its reconcile drops held sessions owned by anyone but `own`: a session owned by the server must use only that server's bus.
+    fn bus_as(pool: &PgPool, manager: &TerminalManager, own: Uuid) -> SyncNotifier {
         let notifier = SyncNotifier::new();
-        crate::terminal_manager::spawn_session_events(&notifier, manager.clone(), pool.clone(), Uuid::new_v4());
+        crate::terminal_manager::spawn_session_events(&notifier, manager.clone(), pool.clone(), own);
         notifier
     }
 
@@ -4406,7 +4531,7 @@ mod live_revoke_tests {
         let drain = Drain::new();
         let app = Router::new()
             .route("/v1/terminal-sessions/:id/ws", get(ws_handler))
-            .layer(Extension(bus(&pool, &manager)))
+            .layer(Extension(bus_as(&pool, &manager, instance.id())))
             .layer(Extension(manager))
             .layer(Extension(drain.clone()))
             .layer(Extension(instance))
@@ -4489,22 +4614,26 @@ mod live_revoke_tests {
         mate: Uuid,
     ) -> (TerminalManager, Uuid, std::net::SocketAddr, Drain) {
         let manager = TerminalManager::new();
-        let (session_id, addr, drain) = direct_session_on(pool, teams, host, mate, manager.clone()).await;
+        let (session_id, addr, drain) = direct_session_on(pool, teams, host, mate, manager.clone(), false).await;
         (manager, session_id, addr, drain)
     }
 
-    /// Host on a Teams plan with a `direct` session `mate` is invited to, held by `manager` and served by its owner.
+    /// Host on a Teams plan with a `direct` session `mate` is invited to, held by `manager`; `owned` records
+    /// the serving instance as its owner.
     async fn direct_session_on(
         pool: &PgPool,
         teams: &[Uuid],
         host: Uuid,
         mate: Uuid,
         manager: TerminalManager,
+        owned: bool,
     ) -> (Uuid, std::net::SocketAddr, Drain) {
         let session_id = direct_session_rows(pool, teams, host, mate).await;
         manager.insert_test_session(session_id, host).await;
         let instance = Instance::renewed(None);
-        owned_by(pool, session_id, Some(instance.id())).await;
+        if owned {
+            set_owner(pool, session_id, Some(instance.id())).await;
+        }
         let (addr, drain) = serve_on(pool.clone(), manager, instance).await;
         (session_id, addr, drain)
     }
@@ -4526,14 +4655,6 @@ mod live_revoke_tests {
             .unwrap();
     }
 
-    async fn owned_by(pool: &PgPool, session_id: Uuid, instance: Option<Uuid>) {
-        sqlx::query("UPDATE terminal_sessions SET owner_instance = $2 WHERE id = $1")
-            .bind(session_id)
-            .bind(instance)
-            .execute(pool)
-            .await
-            .unwrap();
-    }
 
     async fn direct_session_with_joined_mate(
         pool: &PgPool,
@@ -5204,12 +5325,13 @@ mod live_revoke_tests {
     }
 
     const RESUME: &str = "&resume=1";
+    const RELEASED: SessionRow = SessionRow { ended: false, owner: None, host_gone: true };
 
     async fn connect_resuming(addr: std::net::SocketAddr, session_id: Uuid, user: Uuid) -> Client {
         try_connect_with(addr, session_id, user, RESUME).await.expect("admitted")
     }
 
-    /// Text frames up to the server's close, and its code.
+    /// Text frames up to the server's close, and its code; `None` when the connection just ends.
     async fn until_closed(ws: &mut Client) -> (Vec<serde_json::Value>, Option<u16>) {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let mut seen = Vec::new();
@@ -5230,15 +5352,6 @@ mod live_revoke_tests {
         until_closed(&mut open(addr, session_id, user, query).await).await.1
     }
 
-    /// `(ended, owner_instance, host_gone_at set)`.
-    async fn row(pool: &PgPool, session_id: Uuid) -> (bool, Option<Uuid>, bool) {
-        sqlx::query_as("SELECT ended_at IS NOT NULL, owner_instance, host_gone_at IS NOT NULL FROM terminal_sessions WHERE id = $1")
-            .bind(session_id)
-            .fetch_one(pool)
-            .await
-            .unwrap()
-    }
-
     struct Released {
         host: Uuid,
         mate: Uuid,
@@ -5250,8 +5363,7 @@ mod live_revoke_tests {
 
     /// A live session its last server released, and a new server holding nothing in memory.
     async fn released_session(pool: &PgPool, manager: TerminalManager) -> Released {
-        let (host, mate) = (seed_user(pool).await, seed_user(pool).await);
-        let team = seed_team(pool, host).await;
+        let (host, mate, team) = host_and_mate(pool).await;
         let session_id = direct_session_rows(pool, &[team], host, mate).await;
         sqlx::query("UPDATE terminal_sessions SET owner_instance = NULL, host_gone_at = now() WHERE id = $1")
             .bind(session_id)
@@ -5268,28 +5380,56 @@ mod live_revoke_tests {
         (host, mate, seed_team(pool, host).await)
     }
 
-    #[tokio::test]
-    async fn a_resume_host_drain_releases_instead_of_ending() {
-        let pool = test_pool_or_skip!();
-        let (host, mate, team) = host_and_mate(&pool).await;
-        let (manager, session_id, addr, drain) = direct_session_inviting(&pool, &[team], host, mate).await;
-        let mut host_ws = connect_resuming(addr, session_id, host).await;
-        let mut mate_ws = connect(addr, session_id, mate).await;
+    struct Resuming {
+        host: Uuid,
+        session_id: Uuid,
+        addr: std::net::SocketAddr,
+        drain: Drain,
+        host_ws: Client,
+        mate_ws: Client,
+    }
 
-        drain.begin();
+    /// A session its server owns, with a resuming host and today's guest attached.
+    async fn resuming_host_with_guest(pool: &PgPool, manager: TerminalManager) -> Resuming {
+        let (host, mate, team) = host_and_mate(pool).await;
+        let (session_id, addr, drain) = direct_session_on(pool, &[team], host, mate, manager, true).await;
+        let host_ws = connect_resuming(addr, session_id, host).await;
+        let mate_ws = connect(addr, session_id, mate).await;
+        Resuming { host, session_id, addr, drain, host_ws, mate_ws }
+    }
 
-        let (frames, code) = until_closed(&mut host_ws).await;
-        assert_eq!(code, Some(1012));
-        assert!(frames.iter().all(|f| f["type"] != "session_ended"), "a resuming app is not told it ended: {frames:?}");
-        let (frames, code) = until_closed(&mut mate_ws).await;
-        assert_eq!(code, Some(1012));
-        assert_eq!(frames.last().unwrap()["reason"], "server_restart", "an old guest is told as today");
-        let manager = &manager;
-        eventually("the released session leaves memory", || async move {
+    fn with_grace(millis: u64) -> TerminalManager {
+        TerminalManager { host_grace: std::time::Duration::from_millis(millis), ..TerminalManager::new() }
+    }
+
+    async fn host_leaves(s: &mut Resuming) {
+        s.host_ws.close(None).await.unwrap();
+        next_of_type(&mut s.mate_ws, "host_away").await.expect("guests learn the host is away");
+    }
+
+    async fn forgotten(manager: &TerminalManager, session_id: Uuid) {
+        eventually("the session leaves memory", || async move {
             !manager.sessions.lock().await.contains_key(&session_id)
         })
         .await;
-        assert_eq!(row(&pool, session_id).await, (false, None, true), "live, unowned, grace clock running");
+    }
+
+    #[tokio::test]
+    async fn a_resume_host_drain_releases_instead_of_ending() {
+        let pool = test_pool_or_skip!();
+        let manager = TerminalManager::new();
+        let mut s = resuming_host_with_guest(&pool, manager.clone()).await;
+
+        s.drain.begin();
+
+        let (frames, code) = until_closed(&mut s.host_ws).await;
+        assert_eq!(code, Some(1012));
+        assert!(frames.iter().all(|f| f["type"] != "session_ended"), "a resuming app is not told it ended: {frames:?}");
+        let (frames, code) = until_closed(&mut s.mate_ws).await;
+        assert_eq!(code, Some(1012));
+        assert_eq!(frames.last().unwrap()["reason"], "server_restart", "an old guest is told as today");
+        forgotten(&manager, s.session_id).await;
+        assert_eq!(session_row(&pool, s.session_id).await, RELEASED, "live, unowned, grace clock running");
     }
 
     #[tokio::test]
@@ -5314,7 +5454,10 @@ mod live_revoke_tests {
             assert_eq!((state.host_user_id, state.control_holder, state.visibility.as_str()), (r.host, r.host, "direct"));
             assert!(state.removed.contains(&removed) && state.host_away.is_none() && state.output_history.is_empty());
         }
-        assert_eq!(row(&pool, r.session_id).await, (false, Some(r.instance.id()), false));
+        assert_eq!(
+            session_row(&pool, r.session_id).await,
+            SessionRow { ended: false, owner: Some(r.instance.id()), host_gone: false }
+        );
         assert_eq!(participant_rows(&pool, r.session_id).await, vec![r.host], "the previous server's rows are gone");
         let mut mate_ws = connect(r.addr, r.session_id, r.mate).await;
         assert_still_relayed(&mut host_ws, &mut mate_ws).await;
@@ -5364,7 +5507,25 @@ mod live_revoke_tests {
         r.drain.begin();
 
         assert_eq!(refusal(r.addr, r.session_id, r.host, RESUME).await, Some(1012), "try the next server");
-        assert_eq!(row(&pool, r.session_id).await, (false, None, true));
+        assert_eq!(session_row(&pool, r.session_id).await, RELEASED);
+    }
+
+    #[tokio::test]
+    async fn a_session_on_a_draining_server_asks_the_app_to_retry_and_one_on_a_live_server_is_gone() {
+        let pool = test_pool_or_skip!();
+        let r = released_session(&pool, TerminalManager::new()).await;
+        let draining = crate::instances::register(&pool, "http://draining:8081".into()).await;
+        draining.mark_draining(&pool).await;
+        let running = crate::instances::register(&pool, "http://running:8081".into()).await;
+
+        set_owner(&pool, r.session_id, Some(draining.id())).await;
+        let on_draining = refusal(r.addr, r.session_id, r.host, RESUME).await;
+        set_owner(&pool, r.session_id, Some(running.id())).await;
+        let on_running = refusal(r.addr, r.session_id, r.host, RESUME).await;
+
+        draining.deregister(&pool).await;
+        running.deregister(&pool).await;
+        assert_eq!((on_draining, on_running), (Some(1012), Some(4404)));
     }
 
     #[tokio::test]
@@ -5379,40 +5540,81 @@ mod live_revoke_tests {
     }
 
     #[tokio::test]
+    async fn a_claim_past_the_grace_ends_the_session() {
+        let pool = test_pool_or_skip!();
+        let r = released_session(&pool, TerminalManager::new()).await;
+        sqlx::query("UPDATE terminal_sessions SET host_gone_at = now() - interval '2 minutes' WHERE id = $1")
+            .bind(r.session_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mut mate_ws = open(r.addr, r.session_id, r.mate, "").await;
+
+        frames_through(&mut mate_ws, "session_ended").await;
+        let (pool_ref, session_id) = (&pool, r.session_id);
+        eventually("the claimer ends it at once", || async move { session_row(pool_ref, session_id).await.ended }).await;
+    }
+
+    #[tokio::test]
     async fn a_resume_host_that_returns_within_the_grace_keeps_the_session() {
         let pool = test_pool_or_skip!();
-        let (host, mate, team) = host_and_mate(&pool).await;
-        let (_manager, session_id, addr, _) = direct_session_inviting(&pool, &[team], host, mate).await;
-        let mut host_ws = connect_resuming(addr, session_id, host).await;
-        let mut mate_ws = connect(addr, session_id, mate).await;
+        let grace = 2000;
+        let mut s = resuming_host_with_guest(&pool, with_grace(grace)).await;
 
-        host_ws.close(None).await.unwrap();
-        next_of_type(&mut mate_ws, "host_away").await.expect("guests learn the host is away");
-        let pool_ref = &pool;
-        eventually("the grace clock starts", || async move { row(pool_ref, session_id).await.2 }).await;
-        let mut host_ws = connect_resuming(addr, session_id, host).await;
+        host_leaves(&mut s).await;
+        let (pool_ref, session_id) = (&pool, s.session_id);
+        eventually("the grace clock starts", || async move { session_row(pool_ref, session_id).await.host_gone }).await;
+        let mut host_ws = connect_resuming(s.addr, s.session_id, s.host).await;
+        next_of_type(&mut s.mate_ws, "host_back").await.expect("and that they are back");
+        tokio::time::sleep(std::time::Duration::from_millis(grace)).await;
 
-        next_of_type(&mut mate_ws, "host_back").await.expect("and that they are back");
-        let (ended, _, host_gone) = row(&pool, session_id).await;
-        assert!(!ended && !host_gone);
-        assert_still_relayed(&mut host_ws, &mut mate_ws).await;
+        let row = session_row(&pool, s.session_id).await;
+        assert!(!row.ended && !row.host_gone, "the timer firing after the return changes nothing");
+        assert_still_relayed(&mut host_ws, &mut s.mate_ws).await;
     }
 
     #[tokio::test]
     async fn a_resume_host_that_does_not_return_ends_the_session_after_the_grace() {
         let pool = test_pool_or_skip!();
-        let (host, mate, team) = host_and_mate(&pool).await;
-        let manager = TerminalManager { host_grace: std::time::Duration::from_millis(300), ..TerminalManager::new() };
-        let (session_id, addr, _) = direct_session_on(&pool, &[team], host, mate, manager).await;
-        let mut host_ws = connect_resuming(addr, session_id, host).await;
-        let mut mate_ws = connect(addr, session_id, mate).await;
+        let mut s = resuming_host_with_guest(&pool, with_grace(300)).await;
 
-        host_ws.close(None).await.unwrap();
+        s.host_ws.close(None).await.unwrap();
 
-        let frames = frames_through(&mut mate_ws, "session_ended").await.expect("ended after the grace");
+        let frames = frames_through(&mut s.mate_ws, "session_ended").await.expect("ended after the grace");
         assert!(frames.iter().any(|f| f["type"] == "host_away"));
-        assert!(row(&pool, session_id).await.0);
-        assert_eq!(refusal(addr, session_id, host, RESUME).await, Some(4404), "too late to come back");
+        assert!(session_row(&pool, s.session_id).await.ended);
+        assert_eq!(refusal(s.addr, s.session_id, s.host, RESUME).await, Some(4404), "too late to come back");
+    }
+
+    #[tokio::test]
+    async fn a_drain_during_the_grace_releases_the_session() {
+        let pool = test_pool_or_skip!();
+        let manager = TerminalManager::new();
+        let mut s = resuming_host_with_guest(&pool, manager.clone()).await;
+        host_leaves(&mut s).await;
+
+        s.drain.begin();
+
+        forgotten(&manager, s.session_id).await;
+        assert_eq!(session_row(&pool, s.session_id).await, RELEASED);
+    }
+
+    #[tokio::test]
+    async fn a_resuming_hosts_stale_socket_closing_late_changes_nothing() {
+        let pool = test_pool_or_skip!();
+        let manager = TerminalManager::new();
+        let mut s = resuming_host_with_guest(&pool, manager.clone()).await;
+        let mut newer = connect_resuming(s.addr, s.session_id, s.host).await;
+
+        s.host_ws.close(None).await.unwrap();
+        until_closed(&mut s.host_ws).await;
+
+        assert!(manager.sessions.lock().await[&s.session_id].host_away.is_none());
+        send_json(&mut newer, serde_json::json!({"type": "output", "data": "still-here"})).await;
+        let frames = frames_through(&mut s.mate_ws, "output").await.unwrap();
+        assert!(frames.iter().all(|f| f["type"] != "host_away"), "{frames:?}");
+        assert_eq!(frames.last().unwrap()["data"], "still-here");
     }
 
     #[tokio::test]
@@ -5426,7 +5628,7 @@ mod live_revoke_tests {
         let frames = frames_through(&mut mate_ws, "session_ended").await.expect("ended");
         assert!(frames.iter().all(|f| f["type"] != "host_away"), "no new frame for today's apps: {frames:?}");
         assert_eq!(frames.last().unwrap(), &serde_json::json!({"type": "session_ended"}));
-        assert!(row(&pool, session_id).await.0);
+        assert!(session_row(&pool, session_id).await.ended);
     }
 
     #[tokio::test]
@@ -5444,7 +5646,8 @@ mod live_revoke_tests {
 
         let redrawn = serde_json::json!({"type": "output", "from": host, "data": "redrawn"});
         while next_of_type(&mut mate_ws, "output").await.expect("guest receives output") != redrawn {}
-        let history = manager.sessions.lock().await[&session_id].output_history.clone();
+        let sessions = manager.sessions.lock().await;
+        let history = &sessions[&session_id].output_history;
         assert_eq!(history.len(), 1);
         assert_eq!(serde_json::from_str::<serde_json::Value>(&history[0]).unwrap(), redrawn);
     }
@@ -5461,7 +5664,8 @@ mod live_revoke_tests {
 
         let frames = frames_through(&mut host_ws, "control_update").await.unwrap();
         assert!(frames.iter().all(|f| f["data"] != "forged"));
-        let history = manager.sessions.lock().await[&session_id].output_history.clone();
+        let sessions = manager.sessions.lock().await;
+        let history = &sessions[&session_id].output_history;
         assert_eq!(history.len(), 1);
         assert_eq!(serde_json::from_str::<serde_json::Value>(&history[0]).unwrap()["data"], "kept");
     }
@@ -5476,5 +5680,45 @@ mod live_revoke_tests {
         let _mate_ws = connect(addr, session_id, mate).await;
 
         next_of_type(&mut host_ws, "snapshot_request").await.expect("the host redraws the guest's screen");
+    }
+
+    #[tokio::test]
+    async fn a_guest_who_reattaches_after_the_host_claimed_gets_a_redrawn_screen() {
+        let pool = test_pool_or_skip!();
+        let r = released_session(&pool, TerminalManager::new()).await;
+        let mut host_ws = connect_resuming(r.addr, r.session_id, r.host).await;
+        send_json(&mut host_ws, serde_json::json!({"type": "output", "data": "while-alone"})).await;
+        next_of_type(&mut host_ws, "output").await.expect("the history is no longer empty");
+
+        let _mate_ws = connect(r.addr, r.session_id, r.mate).await;
+
+        next_of_type(&mut host_ws, "snapshot_request").await.expect("the guest missed what came before");
+    }
+
+    #[tokio::test]
+    async fn output_lost_during_a_host_blip_is_redrawn_on_host_back() {
+        let pool = test_pool_or_skip!();
+        let mut s = resuming_host_with_guest(&pool, TerminalManager::new()).await;
+        send_json(&mut s.host_ws, serde_json::json!({"type": "output", "data": "before"})).await;
+        next_of_type(&mut s.mate_ws, "output").await.unwrap();
+        host_leaves(&mut s).await;
+
+        let mut host_ws = connect_resuming(s.addr, s.session_id, s.host).await;
+
+        next_of_type(&mut host_ws, "snapshot_request").await.expect("the guests missed the host's absence");
+    }
+
+    #[tokio::test]
+    async fn an_old_host_is_never_asked_for_a_snapshot() {
+        let pool = test_pool_or_skip!();
+        let r = released_session(&pool, TerminalManager::new()).await;
+        let mut host_ws = connect(r.addr, r.session_id, r.host).await;
+        let mut mate_ws = connect(r.addr, r.session_id, r.mate).await;
+
+        send_json(&mut host_ws, serde_json::json!({"type": "output", "data": "today"})).await;
+        next_of_type(&mut mate_ws, "output").await.unwrap();
+
+        let frames = frames_through(&mut host_ws, "output").await.unwrap();
+        assert!(frames.iter().all(|f| f["type"] != "snapshot_request"), "{frames:?}");
     }
 }
