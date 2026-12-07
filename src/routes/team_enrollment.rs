@@ -962,7 +962,7 @@ mod tests {
     }
 
     fn signup_app_with_token_budget(pool: &PgPool, features: Features, register_per_day: usize, token_per_day: usize) -> SignupApp {
-        std::env::set_var("JWT_SECRET", "ci-test-secret");
+        crate::test_support::set_jwt_secret();
         let auth_limiter = RateLimiter::new(10, Duration::from_secs(60));
         let app = crate::signup_routes(
             crate::sync_notifier::SyncNotifier::new(),
