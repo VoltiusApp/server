@@ -480,7 +480,9 @@ async fn user_keyed_limit(
     req: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    check_budget(limiter, user, label).await?;
+    if let Err(status) = check_budget(limiter, user, label).await {
+        return Err(crate::body_drain::refuse(req, status).await);
+    }
     Ok(next.run(req).await)
 }
 
