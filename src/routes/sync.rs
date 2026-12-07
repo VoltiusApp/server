@@ -11,7 +11,6 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 use crate::auth::AuthUser;
 use crate::sync_notifier::{SyncEvent, SyncNotifier};
-use crate::{PresenceMap, UsageMap};
 
 const MAX_BLOB_SIZE: usize = 5 * 1024 * 1024; // 5 MB
 
@@ -211,73 +210,14 @@ pub async fn delete_blob(
 
 // ─── SSE stream ──────────────────────────────────────────────────────────────
 
-const TEAMMATES_SQL: &str =
-    "SELECT DISTINCT tm2.user_id \
-     FROM team_members tm1 \
-     JOIN team_members tm2 ON tm1.team_id = tm2.team_id \
-     WHERE tm1.user_id = $1 AND tm2.user_id != $1";
-
 struct PresenceGuard {
-    user_id: Uuid,
-    presence: PresenceMap,
-    usage: UsageMap,
-    notifier: SyncNotifier,
+    stream: crate::presence::Stream,
     pool: PgPool,
-}
-
-fn presence_join(presence: &PresenceMap, user_id: Uuid) {
-    *presence.entry(user_id).or_insert(0) += 1;
-}
-
-/// `Some(stale connection ids)` only when this was the user's last open stream.
-/// Usage is cleared under the presence entry lock so a concurrent join can't lose its announcements.
-fn presence_leave(presence: &PresenceMap, usage: &UsageMap, user_id: Uuid) -> Option<Vec<String>> {
-    let dashmap::mapref::entry::Entry::Occupied(mut entry) = presence.entry(user_id) else {
-        return None;
-    };
-    if *entry.get() > 1 {
-        *entry.get_mut() -= 1;
-        return None;
-    }
-    let stale = usage
-        .remove(&user_id)
-        .map(|(_, set)| set.iter().map(|s| s.clone()).collect())
-        .unwrap_or_default();
-    entry.remove();
-    Some(stale)
 }
 
 impl Drop for PresenceGuard {
     fn drop(&mut self) {
-        let Some(stale_connections) = presence_leave(&self.presence, &self.usage, self.user_id) else {
-            return;
-        };
-        let (notifier, pool, user_id) = (self.notifier.clone(), self.pool.clone(), self.user_id);
-        tokio::spawn(async move {
-            let teammates: Vec<Uuid> = sqlx::query_scalar(TEAMMATES_SQL)
-                .bind(user_id)
-                .fetch_all(&pool)
-                .await
-                .unwrap_or_default();
-            for recipient in &teammates {
-                notifier.notify_presence_changed(*recipient, user_id, false);
-            }
-            // For each connection the user was broadcasting, fan out stop events to
-            // teammates who can currently View that connection.
-            for connection_id in stale_connections {
-                let recipients = crate::object_authz::connection_viewers(&pool, &connection_id, user_id)
-                    .await
-                    .unwrap_or_default();
-                for recipient in recipients {
-                    notifier.notify_connection_usage_changed(
-                        recipient,
-                        user_id,
-                        connection_id.clone(),
-                        false,
-                    );
-                }
-            }
-        });
+        crate::presence::close_stream(self.pool.clone(), self.stream);
     }
 }
 
@@ -289,26 +229,19 @@ pub async fn sync_stream(
     axum::Extension(auth): axum::Extension<AuthUser>,
     axum::Extension(current): axum::Extension<crate::auth::CurrentSession>,
     axum::Extension(notifier): axum::Extension<SyncNotifier>,
-    axum::Extension(presence): axum::Extension<PresenceMap>,
-    axum::Extension(usage): axum::Extension<UsageMap>,
+    axum::Extension(instance): axum::Extension<std::sync::Arc<crate::instances::Instance>>,
     axum::Extension(drain): axum::Extension<crate::shutdown::Drain>,
-) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+) -> Result<Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>>, StatusCode> {
     let user_id = auth.0;
 
     // Opening the stream is the app starting up or reconnecting — the coarsest
     // honest "this account is still in use" signal we have. Fire-and-forget.
     crate::last_seen::touch(&pool, user_id);
 
-    // Register as online and fan-out to teammates.
-    presence_join(&presence, user_id);
-    let guard = PresenceGuard { user_id, presence, usage, notifier: notifier.clone(), pool: pool.clone() };
-    let teammates: Vec<Uuid> = sqlx::query_scalar(TEAMMATES_SQL)
-        .bind(user_id)
-        .fetch_all(&pool)
-        .await
-        .unwrap_or_default();
-    for recipient in &teammates {
-        notifier.notify_presence_changed(*recipient, user_id, true);
+    let guard = PresenceGuard { stream: crate::presence::Stream::new(user_id, instance.id()), pool: pool.clone() };
+    if let Err(e) = crate::presence::open_stream(&pool, &notifier, &guard.stream).await {
+        error!(error = %e, %user_id, "Presence stream not recorded; refusing the stream so the app retries");
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
 
     let rx = notifier.subscribe();
@@ -361,11 +294,11 @@ pub async fn sync_stream(
 
     // Ending the stream is what lets a draining server finish this response.
     let stream = futures_util::StreamExt::take_until(stream, drain.stopping());
-    Sse::new(stream).keep_alive(
+    Ok(Sse::new(stream).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(30))
             .text("heartbeat"),
-    )
+    ))
 }
 
 fn stream_continues(event: &SyncEvent, user_id: Uuid, session: Option<Uuid>) -> bool {
@@ -379,6 +312,20 @@ fn stream_continues(event: &SyncEvent, user_id: Uuid, session: Option<Uuid>) -> 
 #[cfg(test)]
 mod stream_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_stream_whose_presence_cannot_be_recorded_is_refused() {
+        let refused = sync_stream(
+            State(crate::test_support::dead_pool().await),
+            axum::Extension(AuthUser(Uuid::new_v4())),
+            axum::Extension(crate::auth::CurrentSession(None)),
+            axum::Extension(SyncNotifier::new()),
+            axum::Extension(crate::instances::Instance::renewed(None)),
+            axum::Extension(crate::shutdown::Drain::new()),
+        )
+        .await;
+        assert_eq!(refused.err(), Some(StatusCode::SERVICE_UNAVAILABLE));
+    }
     use crate::sync_notifier::EndedSessions;
 
     #[test]
@@ -391,71 +338,6 @@ mod stream_tests {
         assert!(stream_continues(&ended(other), user, Some(session)));
         assert!(stream_continues(&SyncEvent::AccessChanged { team: None }, user, Some(session)));
         assert!(stream_continues(&SyncEvent::PlanChanged { user_id: user }, user, Some(session)));
-    }
-}
-
-#[cfg(test)]
-mod presence_tests {
-    use super::*;
-    use dashmap::DashMap;
-    use std::sync::Arc;
-
-    fn maps() -> (PresenceMap, UsageMap) {
-        (Arc::new(DashMap::new()), Arc::new(DashMap::new()))
-    }
-
-    fn announce(usage: &UsageMap, user: Uuid, connection_id: &str) {
-        usage.entry(user).or_default().insert(connection_id.to_string());
-    }
-
-    #[test]
-    fn closing_one_of_two_streams_keeps_user_online_and_usage() {
-        let (presence, usage) = maps();
-        let user = Uuid::new_v4();
-        presence_join(&presence, user);
-        presence_join(&presence, user);
-        announce(&usage, user, "conn-1");
-
-        assert_eq!(presence_leave(&presence, &usage, user), None);
-        assert!(presence.contains_key(&user));
-        assert!(usage.get(&user).is_some_and(|s| s.contains("conn-1")));
-    }
-
-    #[test]
-    fn closing_last_stream_goes_offline_and_returns_stale_usage() {
-        let (presence, usage) = maps();
-        let user = Uuid::new_v4();
-        presence_join(&presence, user);
-        presence_join(&presence, user);
-        announce(&usage, user, "conn-1");
-
-        assert_eq!(presence_leave(&presence, &usage, user), None);
-        assert_eq!(presence_leave(&presence, &usage, user), Some(vec!["conn-1".to_string()]));
-        assert!(!presence.contains_key(&user));
-        assert!(usage.get(&user).is_none());
-    }
-
-    #[test]
-    fn leave_without_join_is_a_no_op() {
-        let (presence, usage) = maps();
-        let user = Uuid::new_v4();
-        announce(&usage, user, "conn-1");
-
-        assert_eq!(presence_leave(&presence, &usage, user), None);
-        assert!(usage.get(&user).is_some());
-    }
-
-    #[test]
-    fn other_users_are_untouched() {
-        let (presence, usage) = maps();
-        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
-        presence_join(&presence, a);
-        presence_join(&presence, b);
-        announce(&usage, b, "conn-b");
-
-        assert_eq!(presence_leave(&presence, &usage, a), Some(vec![]));
-        assert!(presence.contains_key(&b));
-        assert!(usage.get(&b).is_some());
     }
 }
 

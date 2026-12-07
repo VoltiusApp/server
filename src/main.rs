@@ -29,6 +29,7 @@ mod vault_key_exposure;
 mod sync_notifier;
 mod terminal_manager;
 mod passkeys;
+mod presence;
 mod two_factor;
 mod user_purge;
 #[cfg(test)]
@@ -39,7 +40,6 @@ use axum::{
     routing::{delete, get, patch, post, put},
     Extension, Router,
 };
-use dashmap::{DashMap, DashSet};
 use rate_limit::{
     EnrollmentPolicyLimiter, EnrollmentRedeemRateLimiter, EnrollmentRegisterLimiter, EnrollmentResolveLimiter, GrantMintRateLimiter, GrantRedeemRateLimiter, InviteRateLimiter, KnockRateLimiter, RateLimiter,
     RedeemRateLimiter, RegisterRateLimiter, ResendVerificationRateLimiter, SearchRateLimiter, SessionCodeRateLimiter,
@@ -48,17 +48,10 @@ use rate_limit::{
 use routes::audit::AuditClientRateLimiter;
 use std::future::IntoFuture;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::time::Duration;
 use sync_notifier::SyncNotifier;
 use terminal_manager::TerminalManager;
-use uuid::Uuid;
 
-/// Open SSE streams per user; a user is online while their count is above zero.
-pub type PresenceMap = Arc<DashMap<Uuid, usize>>;
-/// Per-user set of connection IDs the user is currently broadcasting as "in use".
-/// Connection IDs are stored as strings to match team_vault_objects.object_id (TEXT).
-pub type UsageMap = Arc<DashMap<Uuid, DashSet<String>>>;
 use axum::http::{header, HeaderValue};
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::trace::{DefaultMakeSpan, DefaultOnFailure, DefaultOnResponse, TraceLayer};
@@ -288,9 +281,24 @@ async fn main() {
             }
         });
     }
+    {
+        let (pool, notifier, own_instance) = (pool.clone(), notifier.clone(), instance.id());
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(presence::SWEEP_EVERY);
+            loop {
+                interval.tick().await;
+                jobs::exclusive(&pool, jobs::Job::Presence, || async {
+                    match presence::sweep(&pool, &notifier, own_instance).await {
+                        Ok(0) => {}
+                        Ok(n) => tracing::info!(users = n, "Presence sweep turned users offline"),
+                        Err(e) => tracing::error!(error = %e, "Presence sweep failed"),
+                    }
+                })
+                .await;
+            }
+        });
+    }
     let drain = shutdown::Drain::new();
-    let presence_map: PresenceMap = Arc::new(DashMap::new());
-    let usage_map: UsageMap = Arc::new(DashMap::new());
 
     // Rate limiters (configurable via env for dev)
     let sync_rate: usize = std::env::var("SYNC_RATE_LIMIT")
@@ -463,16 +471,14 @@ async fn main() {
         .layer(middleware::from_fn(rate_limit::sync_rate_limit))
         .layer(Extension(sync_limiter.clone()))
         .layer(middleware::from_fn_with_state(pool.clone(), auth::auth_middleware))
-        .layer(Extension(notifier.clone()))
-        .layer(Extension(presence_map.clone()));
+        .layer(Extension(notifier.clone()));
 
     // Teams-gated router — creating a team vault requires Teams or Business tier
     let teams_gated = Router::new()
         .route("/v1/teams", post(routes::teams::create_team))
         .layer(middleware::from_fn(auth::require_teams))
         .layer(middleware::from_fn_with_state(pool.clone(), auth::auth_middleware))
-        .layer(Extension(notifier.clone()))
-        .layer(Extension(presence_map.clone()));
+        .layer(Extension(notifier.clone()));
 
     // Audit log — client self-reporting (CONNECT permission + rate limit by team_id)
     let audit_client = Router::new()
@@ -535,6 +541,7 @@ async fn main() {
             "/v1/presence/connection-usage",
             post(routes::presence::post_connection_usage),
         )
+        .route("/v1/presence", get(routes::presence::get_online_teammates))
         .route(
             "/v1/sync/blob/:device_id",
             delete(routes::sync::delete_blob),
@@ -871,8 +878,6 @@ async fn main() {
         .layer(middleware::from_fn_with_state(pool.clone(), auth::auth_middleware))
         .layer(Extension(notifier.clone()))
         .layer(Extension(terminal_manager.clone()))
-        .layer(Extension(presence_map.clone()))
-        .layer(Extension(usage_map.clone()))
         .layer(Extension(drain.clone()))
         .layer(Extension(min_client_version));
 
@@ -954,7 +959,6 @@ async fn main() {
         .layer(middleware::from_fn(auth::require_admin_key))
         .layer(Extension(terminal_manager.clone()))
         .layer(Extension(notifier.clone()))
-        .layer(Extension(presence_map.clone()))
         .layer(Extension(ls_cache.clone()));
 
     let metrics_route = Router::new()

@@ -12,7 +12,6 @@ use crate::sync_notifier::SyncNotifier;
 use crate::team_authority::{
     holds_owner_role, lock_billing_owner, require_covers, require_may_confer_builtin, role_authority, Authority,
 };
-use crate::PresenceMap;
 
 pub(crate) async fn notify_team_members_changed(pool: &PgPool, notifier: &SyncNotifier, team_id: Uuid) {
     crate::sync_notifier::notify_team(pool, notifier, team_id, format!("team_members:{team_id}")).await;
@@ -378,7 +377,6 @@ mod team_member_tests {
 pub async fn list_members(
     State(pool): State<PgPool>,
     axum::Extension(auth): axum::Extension<AuthUser>,
-    axum::Extension(presence): axum::Extension<PresenceMap>,
     axum::extract::Path(team_id): axum::extract::Path<Uuid>,
 ) -> Result<Json<Vec<TeamMemberResponse>>, StatusCode> {
     let is_member = sqlx::query_scalar::<_, bool>(
@@ -430,6 +428,11 @@ pub async fn list_members(
         error!(error = %e, "Failed to list team members");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
+    let user_ids: Vec<Uuid> = rows.iter().map(|r| r.1).collect();
+    let online = crate::presence::online_among(&pool, &user_ids).await.map_err(|e| {
+        error!(error = %e, "Failed to read team presence");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
 
     let mut members: Vec<TeamMemberResponse> = Vec::new();
     for (t_id, user_id, invited_by_display_name, joined_at, display_name, handle, public_key,
@@ -443,7 +446,7 @@ pub async fn list_members(
             }
             _ => {
                 members.push(TeamMemberResponse {
-                    is_online: presence.contains_key(&user_id),
+                    is_online: online.contains(&user_id),
                     member: TeamMember {
                         team_id: t_id,
                         user_id,
@@ -2322,11 +2325,9 @@ mod authz_tests {
             .unwrap();
         assert_ne!(caller_handle, other_handle);
 
-        let presence: PresenceMap = std::sync::Arc::new(dashmap::DashMap::new());
         let members = list_members(
             State(pool.clone()),
             Extension(AuthUser(caller)),
-            Extension(presence),
             Path(team),
         )
         .await
@@ -2361,11 +2362,9 @@ mod authz_tests {
             .await
             .unwrap();
 
-        let presence: PresenceMap = std::sync::Arc::new(dashmap::DashMap::new());
         let members = list_members(
             State(pool.clone()),
             Extension(AuthUser(owner)),
-            Extension(presence),
             Path(team),
         )
         .await
@@ -2376,6 +2375,22 @@ mod authz_tests {
         assert_eq!(me.member.handle, handle);
         // ALIAS for pre-0.26 clients.
         assert_eq!(me.member.display_name, handle);
+    }
+
+    #[tokio::test]
+    async fn members_are_online_only_while_they_have_a_stream() {
+        let pool = test_pool_or_skip!();
+        let owner = seed_user(&pool).await;
+        let team = seed_team(&pool, owner).await;
+        add_team_member(&pool, team, owner).await;
+        let mate = seed_user(&pool).await;
+        add_team_member(&pool, team, mate).await;
+        crate::presence::online_now(&pool, mate).await;
+
+        let members = list_members(State(pool.clone()), Extension(AuthUser(owner)), Path(team)).await.unwrap().0;
+        let online = |id: Uuid| members.iter().find(|m| m.member.user_id == id).unwrap().is_online;
+        assert!(online(mate));
+        assert!(!online(owner));
     }
 
     #[tokio::test]

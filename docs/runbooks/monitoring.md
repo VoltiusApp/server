@@ -108,6 +108,34 @@ and terminal sockets of every instance, the emitting one included, only through 
   The instance then does what a listener reconnect does, so no client keeps a stale view.
 - `voltius_bus_listener_reconnects_total` counts listener losses.
 
+## Presence
+
+Each open sync stream is a row in `presence_streams`. A user is online while one of their streams
+is open or closed less than 30 s ago, so a reconnect (a deploy, a network blip, a listener
+reconnect) never shows them offline to teammates. `user_presence.online` is what teammates were
+last told; `connection_usage` holds the connections a user announced as in use.
+
+A sweeper runs every 5 s on one instance at a time. It closes the open streams of another instance
+whose lease expired more than 30 s ago (at the lease expiry) or whose row is gone (now), turns users
+with no live stream offline, clears their connection usage, and deletes closed streams older than
+30 s. Apps re-post their connection usage on every stream open, so a usage row older than the
+user's oldest open stream that was not re-posted within 15 s (an app that quit and relaunched) is
+dropped and its viewers told.
+
+- `Presence sweep turned users offline` (info, with `users`): normal.
+- `Presence sweep failed` (error): usually Postgres unreachable; the next sweep retries.
+- `Presence stream not recorded; refusing the stream so the app retries` (error): the stream is
+  answered 503 and the app reconnects a few seconds later.
+- `Presence stream not marked closed; retrying until it is` (warn), then `Presence stream marked
+  closed after retries` (info): the user shows online until the close lands.
+
+Read-only check:
+
+```sql
+SELECT count(*) FILTER (WHERE online) AS online, count(*) AS known FROM user_presence;
+SELECT instance_id, count(*) FROM presence_streams WHERE closed_at IS NULL GROUP BY 1;
+```
+
 ## Instance registry
 
 Each server process inserts a row in `server_instances` at boot (random `id`, its

@@ -9,6 +9,7 @@ pub enum Job {
     Daily,
     Teams,
     Instances,
+    Presence,
 }
 
 impl Job {
@@ -17,6 +18,7 @@ impl Job {
             Job::Daily => 0x0076_6F6C_7469_0001,
             Job::Teams => 0x0076_6F6C_7469_0002,
             Job::Instances => 0x0076_6F6C_7469_0003,
+            Job::Presence => 0x0076_6F6C_7469_0004,
         }
     }
 }
@@ -160,6 +162,7 @@ mod tests {
             Job::Daily.key(),
             Job::Teams.key(),
             Job::Instances.key(),
+            Job::Presence.key(),
             crate::single_instance::LOCK_KEY,
         ];
         for (i, a) in keys.iter().enumerate() {
