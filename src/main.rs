@@ -884,6 +884,33 @@ async fn main() {
             get(routes::admin::list_user_churn),
         )
         .route("/v1/admin/audit-log", get(routes::admin::list_audit_log))
+        .route("/v1/admin/audit-log/facets", get(routes::admin::audit_log_facets))
+        .route("/v1/admin/teams", get(routes::admin_teams::list_teams))
+        .route("/v1/admin/teams/:id", get(routes::admin_teams::get_team))
+        .route("/v1/admin/users/:id/teams", get(routes::admin_teams::list_user_teams))
+        .route("/v1/admin/users/:id/sessions", get(routes::admin::list_user_sessions))
+        .route(
+            "/v1/admin/users/:id/sessions/end-all",
+            post(routes::admin::end_all_user_sessions),
+        )
+        .route(
+            "/v1/admin/users/:id/sessions/:session_id",
+            delete(routes::admin::end_user_session),
+        )
+        .route(
+            "/v1/admin/terminal-sessions",
+            get(routes::admin_terminal::list_terminal_sessions),
+        )
+        .route(
+            "/v1/admin/terminal-sessions/:id",
+            delete(routes::admin_terminal::end_terminal_session),
+        )
+        .route("/v1/admin/email/undeliverable", get(routes::admin::list_undeliverable))
+        .route(
+            "/v1/admin/users/:id/resend-verification",
+            post(routes::admin::resend_verification),
+        )
+        .route("/v1/admin/users/:id/security", get(routes::admin::get_user_security))
         .route("/v1/admin/churn", get(routes::admin::list_churn))
         .route("/v1/admin/presence", get(routes::admin::get_presence))
         .layer(middleware::from_fn(terminal_manager::recheck_sessions_after_access_write))
