@@ -492,14 +492,7 @@ async fn main() {
         .layer(Extension(notifier.clone()));
 
     // Pro-gated sync routes (auth → rate limit → tier check)
-    let pro_sync = Router::new()
-        .route("/v1/sync/blob", get(routes::sync::get_blob))
-        .route("/v1/sync/blob", put(routes::sync::put_blob))
-        .layer(middleware::from_fn(auth::require_pro))
-        .layer(middleware::from_fn(rate_limit::sync_rate_limit))
-        .layer(Extension(sync_limiter.clone()))
-        .layer(middleware::from_fn_with_state(pool.clone(), auth::auth_middleware))
-        .layer(Extension(notifier.clone()));
+    let pro_sync = routes::sync::pro_routes(&pool, sync_limiter.clone(), notifier.clone());
 
     // Teams-gated router — creating a team vault requires Teams or Business tier
     let teams_gated = Router::new()

@@ -1,4 +1,11 @@
-use axum::{extract::State, http::StatusCode, response::sse::{Event, KeepAlive, Sse}, Json};
+use axum::{
+    extract::{DefaultBodyLimit, State},
+    http::StatusCode,
+    middleware,
+    response::sse::{Event, KeepAlive, Sse},
+    routing::{get, put},
+    Extension, Json, Router,
+};
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -13,6 +20,20 @@ use crate::auth::AuthUser;
 use crate::sync_notifier::{SyncEvent, SyncNotifier};
 
 const MAX_BLOB_SIZE: usize = 5 * 1024 * 1024; // 5 MB
+/// A full blob in base64, plus room for the JSON around it.
+const MAX_PUT_BODY: usize = MAX_BLOB_SIZE.div_ceil(3) * 4 + 64 * 1024;
+
+/// Blob routes, Pro only: auth, then the sync rate limit, then the tier check.
+pub fn pro_routes(pool: &PgPool, limiter: crate::rate_limit::SyncRateLimiter, notifier: SyncNotifier) -> Router<PgPool> {
+    Router::new()
+        .route("/v1/sync/blob", get(get_blob))
+        .route("/v1/sync/blob", put(put_blob).layer(DefaultBodyLimit::max(MAX_PUT_BODY)))
+        .layer(middleware::from_fn(crate::auth::require_pro))
+        .layer(middleware::from_fn(crate::rate_limit::sync_rate_limit))
+        .layer(Extension(limiter))
+        .layer(middleware::from_fn_with_state(pool.clone(), crate::auth::auth_middleware))
+        .layer(Extension(notifier))
+}
 
 // ─── Get blob ────────────────────────────────────────────────────────────────
 
@@ -417,24 +438,55 @@ mod authz_tests {
         assert!(matches!(res, Err(StatusCode::BAD_REQUEST)));
     }
 
+    /// A Pro user's upload of `decoded` blob bytes through the whole pro route stack.
+    async fn upload(pool: &PgPool, user: Uuid, decoded: usize) -> StatusCode {
+        use tower::ServiceExt;
+        let token = crate::auth::jwt::create_access_token(
+            user,
+            crate::auth::jwt::PlanClaims::own("pro"),
+            None,
+            false,
+            false,
+            false,
+            true,
+            None,
+        )
+        .unwrap();
+        let limiter = crate::rate_limit::SyncRateLimiter(crate::rate_limit::RateLimiter::new(100, Duration::from_secs(3600)));
+        let app = pro_routes(pool, limiter, SyncNotifier::new()).with_state(pool.clone());
+        let body = serde_json::json!({"device_id": "big", "blob": b64(&vec![7u8; decoded]), "metadata": {}}).to_string();
+        let req = axum::http::Request::builder()
+            .method("PUT")
+            .uri("/v1/sync/blob")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        app.oneshot(req).await.unwrap().status()
+    }
+
     #[tokio::test]
-    async fn put_blob_rejects_oversize_payload() {
+    async fn a_pro_upload_of_three_mib_is_stored() {
         let pool = test_pool_or_skip!();
         let user = seed_user(&pool).await;
-        let too_big = vec![0u8; 5 * 1024 * 1024 + 1]; // MAX_BLOB_SIZE + 1
 
-        let res = put_blob(
-            State(pool.clone()),
-            Extension(AuthUser(user)),
-            Extension(SyncNotifier::new()),
-            Json(PutBlobRequest {
-                device_id: "d1".into(),
-                blob: b64(&too_big),
-                metadata: serde_json::json!({}),
-            }),
-        ).await;
+        assert_eq!(upload(&pool, user, 3 * 1024 * 1024).await, StatusCode::OK);
 
-        assert!(matches!(res, Err(StatusCode::PAYLOAD_TOO_LARGE)));
+        let stored: i32 = sqlx::query_scalar("SELECT size_bytes FROM sync_blobs WHERE user_id = $1 AND device_id = 'big'")
+            .bind(user)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, 3 * 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn an_upload_just_over_the_blob_cap_is_too_large() {
+        let pool = test_pool_or_skip!();
+        let user = seed_user(&pool).await;
+
+        assert_eq!(upload(&pool, user, MAX_BLOB_SIZE + 1).await, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(upload(&pool, user, MAX_BLOB_SIZE + 512 * 1024).await, StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[tokio::test]
