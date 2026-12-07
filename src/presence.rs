@@ -159,11 +159,12 @@ async fn sweep_users(
     sqlx::query(&format!(
         "UPDATE presence_streams s \
          SET closed_at = COALESCE((SELECT i.lease_until FROM server_instances i WHERE i.id = s.instance_id), now()) \
-         WHERE s.closed_at IS NULL AND s.instance_id <> $1 \
+         WHERE s.closed_at IS NULL AND s.instance_id <> $1 AND ($2::uuid[] IS NULL OR s.user_id = ANY($2)) \
            AND NOT EXISTS (SELECT 1 FROM server_instances i WHERE i.id = s.instance_id AND i.lease_until >= {})",
         ago(GRACE_SECS)
     ))
     .bind(own_instance)
+    .bind(only)
     .execute(pool)
     .await?;
 
@@ -208,8 +209,12 @@ async fn sweep_users(
 
     drop_unconfirmed_usage(pool, notifier, only).await?;
 
-    sqlx::query(&format!("DELETE FROM presence_streams WHERE closed_at < {}", ago(GRACE_SECS)))
-        .execute(pool)
+    sqlx::query(&format!(
+        "DELETE FROM presence_streams WHERE closed_at < {} AND ($1::uuid[] IS NULL OR user_id = ANY($1))",
+        ago(GRACE_SECS)
+    ))
+    .bind(only)
+    .execute(pool)
         .await?;
     Ok(went_offline)
 }
