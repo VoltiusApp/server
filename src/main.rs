@@ -18,6 +18,7 @@ mod self_host;
 mod shutdown;
 mod single_instance;
 mod instances;
+mod jobs;
 mod session_grants;
 mod team_authority;
 mod team_join_grants;
@@ -127,6 +128,54 @@ async fn expire_lapsed_trials(pool: &sqlx::PgPool) {
     }
 }
 
+async fn expire_and_purge(pool: &sqlx::PgPool, user_purge_grace_days: i64) {
+    expire_lapsed_trials(pool).await;
+    purge_soft_deleted_users(pool, user_purge_grace_days).await;
+}
+
+async fn run_daily_retention(pool: &sqlx::PgPool, sync_blob_retention_days: i64, user_purge_grace_days: i64) {
+    expire_and_purge(pool, user_purge_grace_days).await;
+    match sqlx::query(
+        r#"DELETE FROM audit_logs
+           USING teams
+           WHERE audit_logs.team_id = teams.id
+             AND audit_logs.created_at < NOW() - (teams.audit_retention_days * INTERVAL '1 day')"#,
+    )
+    .execute(pool)
+    .await
+    {
+        Ok(r) => tracing::info!(deleted = r.rows_affected(), "Audit log retention cleanup completed"),
+        Err(e) => tracing::error!(error = %e, "Audit log retention cleanup failed"),
+    }
+
+    match sqlx::query(
+        r#"DELETE FROM sync_blobs s
+           WHERE s.updated_at < NOW() - ($1 * INTERVAL '1 day')
+             AND EXISTS (
+               SELECT 1 FROM sync_blobs n
+               WHERE n.user_id = s.user_id
+                 AND n.updated_at > s.updated_at
+             )"#,
+    )
+    .bind(sync_blob_retention_days)
+    .execute(pool)
+    .await
+    {
+        Ok(r) => tracing::info!(deleted = r.rows_affected(), retention_days = sync_blob_retention_days, "Stale sync blob cleanup completed"),
+        Err(e) => tracing::error!(error = %e, "Stale sync blob cleanup failed"),
+    }
+
+    match object_authz::sweep_unattached_rule_sets(pool).await {
+        Ok(n) => tracing::info!(deleted = n, "Unattached rule set sweep completed"),
+        Err(e) => tracing::error!(error = %e, "Unattached rule set sweep failed"),
+    }
+
+    match rate_limit::sweep_durable_hits(pool).await {
+        Ok(n) => tracing::info!(deleted = n, "Expired rate limit hits swept"),
+        Err(e) => tracing::error!(error = %e, "Rate limit hit sweep failed"),
+    }
+}
+
 #[tokio::main]
 async fn main() {
     dotenvy::dotenv().ok();
@@ -184,54 +233,19 @@ async fn main() {
     );
     // Expire lapsed trials immediately on boot so the DB and admin metrics are
     // truthful right after deploy, then keep them so via the daily sweep below.
-    expire_lapsed_trials(&retention_pool).await;
-    purge_soft_deleted_users(&retention_pool, user_purge_grace_days).await;
+    jobs::exclusive(&retention_pool, jobs::Job::Daily, || {
+        expire_and_purge(&retention_pool, user_purge_grace_days)
+    })
+    .await;
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(86_400));
         interval.tick().await; // skip first immediate tick
         loop {
             interval.tick().await;
-            expire_lapsed_trials(&retention_pool).await;
-            purge_soft_deleted_users(&retention_pool, user_purge_grace_days).await;
-            match sqlx::query(
-                r#"DELETE FROM audit_logs
-                   USING teams
-                   WHERE audit_logs.team_id = teams.id
-                     AND audit_logs.created_at < NOW() - (teams.audit_retention_days * INTERVAL '1 day')"#,
-            )
-            .execute(&retention_pool)
-            .await
-            {
-                Ok(r) => tracing::info!(deleted = r.rows_affected(), "Audit log retention cleanup completed"),
-                Err(e) => tracing::error!(error = %e, "Audit log retention cleanup failed"),
-            }
-
-            match sqlx::query(
-                r#"DELETE FROM sync_blobs s
-                   WHERE s.updated_at < NOW() - ($1 * INTERVAL '1 day')
-                     AND EXISTS (
-                       SELECT 1 FROM sync_blobs n
-                       WHERE n.user_id = s.user_id
-                         AND n.updated_at > s.updated_at
-                     )"#,
-            )
-            .bind(sync_blob_retention_days)
-            .execute(&retention_pool)
-            .await
-            {
-                Ok(r) => tracing::info!(deleted = r.rows_affected(), retention_days = sync_blob_retention_days, "Stale sync blob cleanup completed"),
-                Err(e) => tracing::error!(error = %e, "Stale sync blob cleanup failed"),
-            }
-
-            match object_authz::sweep_unattached_rule_sets(&retention_pool).await {
-                Ok(n) => tracing::info!(deleted = n, "Unattached rule set sweep completed"),
-                Err(e) => tracing::error!(error = %e, "Unattached rule set sweep failed"),
-            }
-
-            match rate_limit::sweep_durable_hits(&retention_pool).await {
-                Ok(n) => tracing::info!(deleted = n, "Expired rate limit hits swept"),
-                Err(e) => tracing::error!(error = %e, "Rate limit hit sweep failed"),
-            }
+            jobs::exclusive(&retention_pool, jobs::Job::Daily, || {
+                run_daily_retention(&retention_pool, sync_blob_retention_days, user_purge_grace_days)
+            })
+            .await;
         }
     });
 
@@ -246,8 +260,19 @@ async fn main() {
             let mut interval = tokio::time::interval(Duration::from_secs(60));
             loop {
                 interval.tick().await;
-                team_plan::reconcile_all_teams(&pool, &notifier).await;
-                vault_key_exposure::queue_exposed_key_rotations(&pool, &notifier, None).await;
+                jobs::exclusive(&pool, jobs::Job::Teams, || async {
+                    team_plan::reconcile_all_teams(&pool, &notifier).await;
+                    vault_key_exposure::queue_exposed_key_rotations(&pool, &notifier, None).await;
+                })
+                .await;
+                jobs::exclusive(&pool, jobs::Job::Instances, || async {
+                    match instances::sweep_expired(&pool).await {
+                        Ok(0) => {}
+                        Ok(n) => tracing::info!(deleted = n, "Expired instance rows swept"),
+                        Err(e) => tracing::error!(error = %e, "Instance row sweep failed"),
+                    }
+                })
+                .await;
                 terminal_manager.recheck_sessions(None).await;
             }
         });

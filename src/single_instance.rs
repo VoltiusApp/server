@@ -3,7 +3,7 @@ use tracing::{error, info, warn};
 
 /// Arbitrary but fixed: "voltius" in ASCII, truncated. Any second process using
 /// this database must pick the same number or the guard is pointless.
-const LOCK_KEY: i64 = 0x0076_6F6C_7469_7573;
+pub(crate) const LOCK_KEY: i64 = 0x0076_6F6C_7469_7573;
 
 /// Held for the process lifetime. Dropping it releases the lock, which is what
 /// makes a crashed or stopped instance free it without any cleanup step.
