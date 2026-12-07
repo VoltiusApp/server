@@ -13,7 +13,13 @@ name: docker
 on:
   push:
     branches: [main]
+  # A dispatched run builds a branch for testing and publishes only branch-<name>, never latest or sha-*.
   workflow_dispatch:
+    inputs:
+      branch:
+        description: Branch to build
+        required: true
+        type: string
 
 env:
   REGISTRY: ghcr.io
@@ -42,11 +48,15 @@ jobs:
         run: |
           echo "IMAGE=${REGISTRY}/${IMAGE_NAME,,}" >> "$GITHUB_ENV"
           echo "PLATFORM_SLUG=${PLATFORM//\//-}" >> "$GITHUB_ENV"
-          echo "GIT_SHA=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
         env:
           PLATFORM: ${{ matrix.platform }}
 
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.branch }}
+
+      - name: Record the commit being built
+        run: echo "GIT_SHA=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_ENV"
 
       # No QEMU: each leg is native to its runner.
       - name: Set up Buildx
@@ -100,7 +110,12 @@ jobs:
       packages: write
     steps:
       - name: Prepare image ref
-        run: echo "IMAGE=${REGISTRY}/${IMAGE_NAME,,}" >> "$GITHUB_ENV"
+        run: |
+          echo "IMAGE=${REGISTRY}/${IMAGE_NAME,,}" >> "$GITHUB_ENV"
+          slug=$(printf '%s' "$BRANCH" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9._-]+/-/g; s/^[.-]+//' | cut -c1-120)
+          echo "BRANCH_TAG=branch-${slug}" >> "$GITHUB_ENV"
+        env:
+          BRANCH: ${{ inputs.branch }}
 
       - name: Download digests
         uses: actions/download-artifact@v4
@@ -126,10 +141,17 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          flavor: latest=false
           tags: |
-            type=ref,event=branch
-            type=sha,format=short
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=ref,event=branch,enable=${{ github.event_name == 'push' }}
+            type=sha,format=short,enable=${{ github.event_name == 'push' }}
+            type=raw,value=latest,enable=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+            type=raw,value=${{ env.BRANCH_TAG }},enable=${{ github.event_name == 'workflow_dispatch' }}
+
+      - name: A dispatched run must publish only its branch tag
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          jq -e --arg tag "$BRANCH_TAG" '.tags | length == 1 and (.[0] | endswith(":" + $tag))' <<< "$DOCKER_METADATA_OUTPUT_JSON"
 
       - name: Create manifest list and push
         working-directory: /tmp/digests

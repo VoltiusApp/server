@@ -1,0 +1,80 @@
+# Two instances behind the production Caddyfile, for testing only: never production.
+# Run it through scripts/multi-instance-smoke.sh, which tears it down with `down -v`.
+name: voltius-multi
+
+x-server: &server
+  image: ${SERVER_IMAGE:?set SERVER_IMAGE to the image under test, e.g. ghcr.io/voltiusapp/voltius-server:sha-<short>}
+  restart: "no"
+  stop_grace_period: 16s
+  depends_on:
+    db:
+      condition: service_healthy
+  healthcheck:
+    test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/health || exit 1"]
+    interval: 2s
+    timeout: 3s
+    retries: 15
+
+x-server-env: &server-env
+  DATABASE_URL: postgres://voltius:voltius@db:5432/voltius
+  JWT_SECRET: voltius-multi-instance-test-only
+  ADMIN_SECRET: voltius-multi-instance-test-admin
+  PORT: "8080"
+  RUST_LOG: info
+  ALLOW_MULTIPLE_INSTANCES: "true"
+  TRUSTED_PROXIES: ${MULTI_SUBNET:-172.30.80.0/24}
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: voltius
+      POSTGRES_PASSWORD: voltius
+      POSTGRES_DB: voltius
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U voltius -d voltius"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+
+  server-a:
+    <<: *server
+    environment:
+      <<: *server-env
+      INTERNAL_URL: http://server-a:8081
+    networks:
+      default:
+        aliases: [voltius-server]
+
+  server-b:
+    <<: *server
+    environment:
+      <<: *server-env
+      INTERNAL_URL: http://server-b:8081
+    networks:
+      default:
+        aliases: [voltius-server-b]
+
+  lb:
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    dns_search: .
+    ports:
+      - "127.0.0.1:${MULTI_LB_PORT:-14380}:8080"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8081/health || exit 1"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+volumes:
+  db-data:
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${MULTI_SUBNET:-172.30.80.0/24}
