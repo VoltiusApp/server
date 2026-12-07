@@ -8,6 +8,7 @@ Production runs on the same host as the database, as the `voltius-server` contai
 |---|---|
 | `127.0.0.1:14372` | `voltius-lb`, which routes to every ready instance; the tunnel enters here |
 | `127.0.0.1:14373` | `voltius-server` itself, for per-instance checks |
+| `127.0.0.1:14374` | `voltius-server-b`, the second instance, when it runs (see "Two instances") |
 
 Merging or pushing a commit does not change production. Only a pull + recreate does.
 
@@ -31,6 +32,10 @@ docker inspect voltius-server --format '{{index .Config.Labels "com.docker.compo
 
 `.github/workflows/docker.yml` publishes on every push to `main`: `latest`, `sha-<short>`, and the
 branch name, as one multi-arch manifest covering `linux/amd64` and `linux/arm64`.
+
+A run of that workflow started by hand (`gh workflow run docker -R VoltiusApp/server -f branch=<branch>`)
+builds the branch and publishes only `branch-<branch>`, for testing; it never moves `latest` or adds a
+`sha-` tag.
 
 Deploy `sha-<short>`, never `latest`. `latest` is mutable and overlapping pushes race on it, so
 `latest` cannot be rolled back to and cannot be reasoned about after the fact.
@@ -98,6 +103,72 @@ Deploy `sha-<short>`, never `latest`. `latest` is mutable and overlapping pushes
    bundle"). It carries `.env.prod`, so until then it names the tag you just left, and
    `ansible/migrate.yml` refuses to move a host whose bundle disagrees with the image it runs.
 
+## Rolling deploy
+
+`scripts/rolling-deploy.sh sha-<short>`, run from the deployment tree, does steps 3 to 5 for every
+instance, one at a time. Steps 1, 2 and 6 stay manual.
+
+```sh
+cd /home/ubuntu/fourretout/voltius-server
+scripts/rolling-deploy.sh --dry-run sha-$SHA   # prints what it would do
+scripts/rolling-deploy.sh sha-$SHA
+```
+
+1. It checks that the image is published for `linux/amd64` and `linux/arm64`, and pulls it.
+2. It notes the tag it is leaving, then rewrites the `SERVER_TAG` line of `.env.prod` in place. It
+   reads only `SERVER_TAG` and `ALLOW_MULTIPLE_INSTANCES` from that file and never prints it.
+3. It recreates `server`, waits for `/ready` on 14373, and checks `/health` (200) and
+   `/v1/billing/subscription` (401) there. Then it does the same for `server-b` on 14374, but only
+   when `ALLOW_MULTIPLE_INSTANCES=true`, `voltius-server-b` is running and its `/ready` answers 200.
+   A `server-b` someone stopped is left stopped. With both, it touches neither unless the other is
+   ready, and it never recreates both in one command, because compose would stop them together.
+4. If an instance fails its checks, a command fails or the script is interrupted, it puts that
+   instance and `.env.prod` back on the previous tag and stops. An instance it had not reached yet
+   was never touched and keeps serving. If `server-b` is the one that failed, `server` stays on the
+   new tag on purpose, and the script says so: run it with the previous tag to bring `server` back too.
+5. It finishes with `/health` through `voltius-lb` (14372) and `https://api.voltius.app/health`. If
+   either fails nothing is rolled back; the script says what runs where and what to run next.
+
+To rehearse it against a throwaway copy of the layout, override `TREE`, `COMPOSE_FILE`, `PROJECT`,
+`PORT_A`, `PORT_B`, `LB_PORT`, `B_CONTAINER` and `PUBLIC_HEALTH`; each defaults to production's value.
+
+With one instance this is the deploy above, with its few seconds of held requests.
+
+**Rollback** is the same script with the previous tag. The schema is N/N-1 by construction, so the
+older binary runs on it.
+
+## Two instances
+
+The second instance is `server-b` (`voltius-server-b`, port 14374) under the compose profile `multi`.
+It is off unless started with that profile: `up -d server` and `up -d server lb` never create or touch
+it. `voltius-lb` already lists it as an upstream.
+
+Turning it on is a deliberate change, made once the short-window rate limits count in Postgres
+(`RATE_LIMIT_SHORT_SOURCE=postgres`, see `monitoring.md`):
+
+1. Add `ALLOW_MULTIPLE_INSTANCES=true` to `.env.prod`.
+2. Recreate `server` with it (`scripts/rolling-deploy.sh` with the running tag does this safely).
+3. `docker compose -p voltius --env-file .env.prod -f compose.prod.yml --profile multi up -d server-b`,
+   then wait for `curl -fsS 127.0.0.1:14374/ready`.
+4. Re-pack the secrets bundle.
+
+Each instance reaches the other's internal listener (port 8081, never published) by container name:
+`INTERNAL_URL` is set per service in `compose.prod.yml`. A shared terminal session lives on one
+instance, and a socket that lands on the other is relayed to it.
+
+To turn it off: `docker stop voltius-server-b && docker rm voltius-server-b`, then remove the line
+from `.env.prod` and recreate `server`.
+
+Before changing compose, Caddy or the tunnel, rehearse with `compose.multi.yml`, which runs two
+instances behind the production `Caddyfile` on a throwaway database:
+
+```sh
+SERVER_IMAGE=ghcr.io/voltiusapp/voltius-server:sha-$SHA scripts/multi-instance-smoke.sh
+```
+
+It prints PASS or FAIL per check, exits non-zero on any failure, and removes its containers and
+volume. It needs nothing installed beyond Docker.
+
 ## The load balancer
 
 `voltius-lb` stays up across server deploys: `up -d server` does not touch it. While the only
@@ -161,8 +232,8 @@ docker exec voltius-db psql -U voltius -d voltius -t \
 
 ## Rollback
 
-Set `SERVER_TAG` back to the previous `sha-<short>` and repeat steps 3 and 5. The old image is
-already in the local cache, so this is seconds.
+Run `scripts/rolling-deploy.sh` with the previous `sha-<short>`, or set `SERVER_TAG` back by hand and
+repeat steps 3 and 5. The old image is already in the local cache, so this is seconds.
 
 A rollback reverts the binary, never the schema. If the deploy applied a migration, the older
 binary must still work against the new schema — which is the reason to check that before deploying,
