@@ -17,6 +17,7 @@ mod routes;
 mod self_host;
 mod shutdown;
 mod single_instance;
+mod instances;
 mod session_grants;
 mod team_authority;
 mod team_join_grants;
