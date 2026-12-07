@@ -87,6 +87,7 @@ struct Bus {
 }
 
 impl SyncNotifier {
+    #[cfg(test)]
     pub fn new() -> Self {
         let (tx, _) = broadcast::channel(512);
         Self(Arc::new(Inner { tx, bus: None }))
