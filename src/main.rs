@@ -270,6 +270,12 @@ async fn main() {
                     notifier.notify_access_changed(None);
                 })
                 .await;
+                jobs::exclusive(&pool, jobs::Job::RateLimits, || async {
+                    if let Err(e) = rate_limit::sweep_counters(&pool).await {
+                        tracing::error!(error = %e, "Rate limit counter sweep failed");
+                    }
+                })
+                .await;
                 jobs::exclusive(&pool, jobs::Job::Instances, || async {
                     match instances::sweep_expired(&pool).await {
                         Ok(0) => {}
@@ -329,8 +335,10 @@ async fn main() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(10);
-    let auth_limiter =
-        RateLimiter::<std::net::IpAddr>::new(auth_per_minute, Duration::from_secs(60));
+    let short_source = rate_limit::ShortSource::from_env();
+    tracing::info!(source = ?short_source, "Short-window rate limits");
+    let auth_limiter = RateLimiter::<std::net::IpAddr>::new(auth_per_minute, Duration::from_secs(60))
+        .shared(pool.clone(), "auth", short_source);
     let hourly = |max: usize, bucket: &'static str| {
         RateLimiter::<uuid::Uuid>::new(max, Duration::from_secs(3600)).durable(pool.clone(), bucket)
     };
@@ -338,24 +346,33 @@ async fn main() {
         RateLimiter::new(register_per_day, Duration::from_secs(86400)).durable(pool.clone(), "register"),
     );
     let enrollment_resolve_limiter =
-        EnrollmentResolveLimiter(RateLimiter::<std::net::IpAddr>::new(60, Duration::from_secs(60)));
+        EnrollmentResolveLimiter(RateLimiter::<std::net::IpAddr>::new(60, Duration::from_secs(60)).shared(
+            pool.clone(),
+            "enrollment_resolve",
+            short_source,
+        ));
     let enrollment_register_limiter = EnrollmentRegisterLimiter(
         RateLimiter::<uuid::Uuid>::new(500, Duration::from_secs(86400)).durable(pool.clone(), "enrollment_register"),
     );
     let enrollment_policy_limiter =
-        EnrollmentPolicyLimiter(RateLimiter::<std::net::IpAddr>::new(300, Duration::from_secs(60)));
+        EnrollmentPolicyLimiter(RateLimiter::<std::net::IpAddr>::new(300, Duration::from_secs(60)).shared(
+            pool.clone(),
+            "enrollment_policy",
+            short_source,
+        ));
     let invite_limiter = InviteRateLimiter(hourly(invite_per_hour, "invite"));
     let waitlist_limiter = WaitlistRateLimiter(
         RateLimiter::new(waitlist_per_hour, Duration::from_secs(3600)).durable(pool.clone(), "waitlist"),
     );
-    let sync_limiter = SyncRateLimiter(RateLimiter::<uuid::Uuid>::new(
-        sync_rate,
-        Duration::from_secs(3600),
-    ));
-    let audit_client_limiter =
-        AuditClientRateLimiter(RateLimiter::<String>::new(100, Duration::from_secs(60)));
-    let search_limiter =
-        SearchRateLimiter(RateLimiter::<uuid::Uuid>::new(search_rate, Duration::from_secs(60)));
+    let sync_limiter = SyncRateLimiter(
+        RateLimiter::<uuid::Uuid>::new(sync_rate, Duration::from_secs(3600)).shared(pool.clone(), "sync", short_source),
+    );
+    let audit_client_limiter = AuditClientRateLimiter(
+        RateLimiter::<String>::new(100, Duration::from_secs(60)).shared(pool.clone(), "audit_client", short_source),
+    );
+    let search_limiter = SearchRateLimiter(
+        RateLimiter::<uuid::Uuid>::new(search_rate, Duration::from_secs(60)).shared(pool.clone(), "search", short_source),
+    );
     let knock_limiter = KnockRateLimiter(hourly(knock_per_hour, "knock"));
     let session_code_limiter = SessionCodeRateLimiter(hourly(30, "session_code"));
     let redeem_limiter = RedeemRateLimiter(hourly(20, "redeem"));
@@ -419,18 +436,19 @@ async fn main() {
 
     // A revoked session retries refresh every few seconds, and a passkey ceremony runs in the
     // browser beside the sign-in it completes; neither may spend the sign-in budget.
-    let beside_sign_in = || {
+    let beside_sign_in = |bucket: &'static str| {
         RateLimiter::<std::net::IpAddr>::new(auth_per_minute * 3, Duration::from_secs(60))
+            .shared(pool.clone(), bucket, short_source)
     };
     let refresh_route = Router::new()
         .route("/v1/auth/refresh", post(routes::auth::refresh))
         .layer(middleware::from_fn(rate_limit::auth_rate_limit))
-        .layer(Extension(beside_sign_in()));
+        .layer(Extension(beside_sign_in("auth_refresh")));
     let passkey_ceremony = Router::new()
         .route("/v1/auth/passkey/begin", post(routes::passkeys::begin))
         .route("/v1/auth/passkey/finish", post(routes::passkeys::finish))
         .layer(middleware::from_fn(rate_limit::auth_rate_limit))
-        .layer(Extension(beside_sign_in()));
+        .layer(Extension(beside_sign_in("auth_passkey")));
 
     let waitlist = Router::new()
         .route(
