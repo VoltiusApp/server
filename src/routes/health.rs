@@ -1,11 +1,15 @@
+use std::sync::Arc;
+
 use axum::{
-    extract::State,
+    extract::{Extension, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
 };
 use serde_json::json;
 use sqlx::PgPool;
+
+use crate::instances::Instance;
 
 pub async fn health() -> &'static str {
     "ok\n"
@@ -30,6 +34,22 @@ pub async fn health_deep(State(pool): State<PgPool>) -> Response {
                 .into_response()
         }
     }
+}
+
+pub async fn ready(State(pool): State<PgPool>, Extension(instance): Extension<Arc<Instance>>) -> Response {
+    let not_ready = |reason: &str| {
+        (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "ready": false, "reason": reason }))).into_response()
+    };
+    if instance.is_draining() {
+        return not_ready("draining");
+    }
+    if !instance.lease_is_fresh() {
+        return not_ready("lease");
+    }
+    if sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&pool).await.is_err() {
+        return not_ready("database");
+    }
+    (StatusCode::OK, Json(json!({ "ready": true, "instance": instance.id() }))).into_response()
 }
 
 #[cfg(test)]
@@ -108,5 +128,57 @@ mod tests {
             .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["database"], "unreachable");
+    }
+
+    async fn ready_response(pool: PgPool, instance: Arc<Instance>) -> (StatusCode, serde_json::Value) {
+        let app = Router::new()
+            .route("/ready", get(ready))
+            .layer(Extension(instance))
+            .with_state(pool);
+        let resp = app
+            .oneshot(Request::builder().uri("/ready").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn ready_is_200_for_a_registered_instance() {
+        let pool = crate::test_pool_or_skip!();
+        let instance = crate::instances::register(&pool, "http://a:8081".into()).await;
+        let (status, body) = ready_response(pool.clone(), instance.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ready"], true);
+        instance.deregister(&pool).await;
+    }
+
+    #[tokio::test]
+    async fn ready_is_503_while_draining() {
+        let pool = crate::test_pool_or_skip!();
+        let instance = crate::instances::register(&pool, "http://a:8081".into()).await;
+        instance.mark_draining(&pool).await;
+        let (status, body) = ready_response(pool.clone(), instance.clone()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["reason"], "draining");
+        instance.deregister(&pool).await;
+    }
+
+    #[tokio::test]
+    async fn ready_is_503_when_the_lease_is_stale() {
+        let pool = crate::test_support::dead_pool().await;
+        let (status, body) = ready_response(pool, Instance::renewed(None)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["reason"], "lease");
+    }
+
+    #[tokio::test]
+    async fn ready_is_503_when_the_database_is_unreachable() {
+        let pool = crate::test_support::dead_pool().await;
+        let instance = Instance::renewed(Some(tokio::time::Instant::now()));
+        let (status, body) = ready_response(pool, instance).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["reason"], "database");
     }
 }

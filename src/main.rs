@@ -210,6 +210,18 @@ async fn main() {
 
     let pool = db::create_pool().await;
 
+    let internal_port: u16 = std::env::var("INTERNAL_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8081);
+    let instance = instances::register(
+        &pool,
+        instances::internal_url(std::env::var("INTERNAL_URL").ok().as_deref(), internal_port, &database_url),
+    )
+    .await;
+    instance.spawn_renewal(pool.clone());
+    let pool_for_shutdown = pool.clone();
+
     // Daily retention cleanup (runs every 24h): audit logs + redundant sync blobs.
     let retention_pool = pool.clone();
     // Prune device blobs idle longer than this, but never a user's most recent one
@@ -978,8 +990,10 @@ async fn main() {
         .merge(metrics_route)
         .route("/health", get(routes::health::health))
         .route("/health/deep", get(routes::health::health_deep))
+        .route("/ready", get(routes::health::ready))
         .route("/v1/meta", get(routes::meta::get_meta))
         .fallback(not_found)
+        .layer(Extension(instance.clone()))
         .layer(Extension(features))
         .layer({
             let allow_origin = match std::env::var("CORS_ORIGINS") {
@@ -1014,27 +1028,50 @@ async fn main() {
     let addr = format!("0.0.0.0:{port}");
     tracing::info!("Starting server on {addr}");
 
-    let listener = match tokio::net::TcpListener::bind(&addr).await {
-        Ok(listener) => listener,
-        Err(error) => {
-            tracing::error!(%error, %addr, "Failed to bind TCP listener");
-            return;
-        }
-    };
+    let Some(listener) = bind(&addr).await else { return };
+    let internal_addr = format!("0.0.0.0:{internal_port}");
+    let Some(internal_listener) = bind(&internal_addr).await else { return };
 
-    let grace = Duration::from_secs(
-        std::env::var("SHUTDOWN_GRACE_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(8),
-    );
-    let server = axum::serve(
+    let grace = Duration::from_secs(env_secs("SHUTDOWN_GRACE_SECS", 8));
+    let ready_drain_delay = Duration::from_secs(env_secs("READY_DRAIN_DELAY_SECS", 3));
+    tokio::spawn({
+        let (drain, instance, pool) = (drain.clone(), instance.clone(), pool_for_shutdown.clone());
+        async move {
+            drain
+                .stop_after(shutdown::stop_signal(), instance.mark_draining(&pool), ready_drain_delay)
+                .await
+        }
+    });
+    let public = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(drain.stopping())
     .into_future();
-    drain.serve(server, grace).await;
+    let internal = axum::serve(internal_listener, Router::new().fallback(not_found))
+        .with_graceful_shutdown(drain.stopping())
+        .into_future();
+    drain
+        .serve(async { tokio::try_join!(public, internal).map(|_| ()) }, grace)
+        .await;
+    instance.deregister(&pool_for_shutdown).await;
+}
+
+async fn bind(addr: &str) -> Option<tokio::net::TcpListener> {
+    match tokio::net::TcpListener::bind(addr).await {
+        Ok(listener) => Some(listener),
+        Err(error) => {
+            tracing::error!(%error, %addr, "Failed to bind TCP listener");
+            None
+        }
+    }
+}
+
+fn env_secs(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
 }
 
 #[cfg(test)]
