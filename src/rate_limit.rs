@@ -12,6 +12,9 @@ use uuid::Uuid;
 
 /// The daily sweep deletes durable hits older than this, so no durable window may exceed it.
 pub const DURABLE_WINDOW_MAX: Duration = Duration::from_secs(86_400);
+/// Counter windows are swept once they are two of these old, so no shared window may exceed it.
+pub const SHARED_WINDOW_MAX: Duration = Duration::from_secs(3600);
+const SHARED_CHECK_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Per-key sliding window rate limiter. Key is typically IpAddr or Uuid.
 pub struct RateLimiter<K = IpAddr> {
@@ -97,24 +100,25 @@ impl<K: Eq + Hash + Display + Send + 'static> RateLimiter<K> {
     /// shared by every instance. The in-memory check stays in front to absorb floods.
     pub fn durable(mut self, pool: PgPool, bucket: &'static str) -> Self {
         assert!(self.window <= DURABLE_WINDOW_MAX, "{bucket}: window outlives the hit sweep");
+        assert!(self.shared.is_none(), "{bucket}: a limiter is either durable or shared");
         self.durable = Some(Durable { pool, bucket });
         self
     }
 
-    /// Also counts admitted requests in `rate_limit_counters`, shared by every instance;
-    /// `source` says whether memory or Postgres decides.
     pub fn shared(mut self, pool: PgPool, bucket: &'static str, source: ShortSource) -> Self {
+        assert!(self.window <= SHARED_WINDOW_MAX, "{bucket}: window outlives the counter sweep");
+        assert!(self.durable.is_none(), "{bucket}: a limiter is either durable or shared");
         self.shared = Some(Shared { pool, bucket, source });
         self
     }
 
     pub async fn check(&self, key: K) -> bool {
         let shown = (self.durable.is_some() || self.shared.is_some()).then(|| key.to_string());
-        if !self.check_memory(key).await {
+        let Some(memory_count) = self.check_memory(key).await else {
             return false;
-        }
+        };
         if let (Some(shared), Some(key)) = (&self.shared, &shown) {
-            return decide_shared(shared, key, self.max_requests, self.window).await;
+            return decide_shared(shared, key, memory_count, self.max_requests, self.window).await;
         }
         let (Some(durable), Some(key)) = (&self.durable, shown) else {
             return true;
@@ -128,7 +132,8 @@ impl<K: Eq + Hash + Display + Send + 'static> RateLimiter<K> {
         }
     }
 
-    async fn check_memory(&self, key: K) -> bool {
+    /// The key's hits in the window including this one, or `None` when refused.
+    async fn check_memory(&self, key: K) -> Option<usize> {
         let mut state = self.state.lock().await;
         let now = Instant::now();
         let window = self.window;
@@ -142,10 +147,10 @@ impl<K: Eq + Hash + Display + Send + 'static> RateLimiter<K> {
         let entries = state.by_key.entry(key).or_default();
         entries.retain(|t| now.duration_since(*t) < window);
         if entries.len() >= self.max_requests {
-            return false;
+            return None;
         }
         entries.push(now);
-        true
+        Some(entries.len())
     }
 
     #[cfg(test)]
@@ -187,33 +192,43 @@ async fn admit_durable(durable: &Durable, key: &str, max_requests: usize, window
     Ok(admitted)
 }
 
-// Memory admitted the request; this asks Postgres and returns whichever verdict `source` names.
-async fn decide_shared(shared: &Shared, key: &str, max_requests: usize, window: Duration) -> bool {
-    if shared.source == ShortSource::Memory {
-        return true;
-    }
-    match admit_shared(shared, key, max_requests, window).await {
-        Ok((admitted, estimate)) => {
-            if shared.source == ShortSource::Postgres {
-                return admitted;
-            }
-            if !admitted {
-                metrics::counter!("voltius_rate_limit_shadow_disagreements_total", "bucket" => shared.bucket).increment(1);
-                info!(
-                    bucket = shared.bucket,
-                    key_hash = %key_hash(key),
-                    memory = true,
-                    postgres = false,
-                    estimate,
-                    limit = max_requests,
-                    "Rate limit shadow disagreement"
-                );
-            }
+async fn decide_shared(shared: &Shared, key: &str, memory_count: usize, max_requests: usize, window: Duration) -> bool {
+    match shared.source {
+        ShortSource::Memory => true,
+        ShortSource::Postgres => admit_shared_within(shared, key, max_requests, window)
+            .await
+            .map_or(true, |(admitted, _)| admitted),
+        ShortSource::Shadow => {
+            let (shared, key) = (shared.clone(), key.to_owned());
+            tokio::spawn(async move {
+                if let Some((false, estimate)) = admit_shared_within(&shared, &key, max_requests, window).await {
+                    metrics::counter!("voltius_rate_limit_shadow_disagreements_total", "bucket" => shared.bucket)
+                        .increment(1);
+                    info!(
+                        bucket = shared.bucket,
+                        key_hash = %key_hash(&key),
+                        memory_count,
+                        estimate,
+                        limit = max_requests,
+                        "Rate limit shadow disagreement"
+                    );
+                }
+            });
             true
         }
-        Err(e) => {
+    }
+}
+
+async fn admit_shared_within(shared: &Shared, key: &str, max_requests: usize, window: Duration) -> Option<(bool, f64)> {
+    match tokio::time::timeout(SHARED_CHECK_TIMEOUT, admit_shared(shared, key, max_requests, window)).await {
+        Ok(Ok(verdict)) => Some(verdict),
+        Ok(Err(e)) => {
             error!(error = %e, bucket = shared.bucket, "Shared rate limit check failed; using the in-memory count");
-            true
+            None
+        }
+        Err(_) => {
+            warn!(bucket = shared.bucket, "Shared rate limit check timed out; using the in-memory count");
+            None
         }
     }
 }
@@ -253,7 +268,8 @@ async fn admit_shared(shared: &Shared, key: &str, max_requests: usize, window: D
 }
 
 pub async fn sweep_counters(pool: &PgPool) -> sqlx::Result<u64> {
-    sqlx::query("DELETE FROM rate_limit_counters WHERE window_start < now() - interval '2 hours'")
+    sqlx::query("DELETE FROM rate_limit_counters WHERE window_start < now() - make_interval(secs => $1)")
+        .bind(2.0 * SHARED_WINDOW_MAX.as_secs_f64())
         .execute(pool)
         .await
         .map(|r| r.rows_affected())
@@ -674,8 +690,44 @@ mod tests {
         assert!(a.check(key).await);
         assert!(a.check(key).await);
         assert!(b.check(key).await);
+        assert!(settles_at(&pool, bucket, key, 3).await);
         assert!(b.check(key).await, "memory still has room, so shadow admits");
+        tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(counted(&pool, bucket, key).await, 3, "Postgres refused the fourth and did not count it");
+    }
+
+    async fn settles_at(pool: &PgPool, bucket: &str, key: Uuid, want: i64) -> bool {
+        for _ in 0..100 {
+            if counted(pool, bucket, key).await == want {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    fn unreachable_pool() -> PgPool {
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(10))
+            .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
+            .expect("build lazy pool")
+    }
+
+    #[tokio::test]
+    async fn shadow_mode_never_waits_for_postgres() {
+        let limiter = RateLimiter::<Uuid>::new(5, Duration::from_secs(60)).shared(unreachable_pool(), "test-slow", ShortSource::Shadow);
+        let started = Instant::now();
+        assert!(limiter.check(Uuid::new_v4()).await);
+        assert!(started.elapsed() < Duration::from_millis(200), "took {:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn postgres_mode_waits_at_most_the_check_timeout() {
+        let limiter = RateLimiter::<Uuid>::new(5, Duration::from_secs(60)).shared(unreachable_pool(), "test-slow", ShortSource::Postgres);
+        let started = Instant::now();
+        assert!(limiter.check(Uuid::new_v4()).await, "falls back to memory");
+        assert!(started.elapsed() < SHARED_CHECK_TIMEOUT + Duration::from_millis(500), "took {:?}", started.elapsed());
     }
 
     #[tokio::test]
@@ -713,9 +765,9 @@ mod tests {
         let (bucket, key) = (fresh_bucket(), Uuid::new_v4());
         let limiter = shared(&pool, bucket, 1, ShortSource::Postgres);
         assert!(limiter.check(key).await);
+        sqlx::query("DELETE FROM rate_limit_counters WHERE bucket = $1").bind(bucket).execute(&pool).await.unwrap();
         assert!(!limiter.check(key).await);
-        assert!(!limiter.check(key).await);
-        assert_eq!(counted(&pool, bucket, key).await, 1);
+        assert_eq!(counted(&pool, bucket, key).await, 0, "a refused request would have re-created the row");
     }
 
     #[tokio::test]
