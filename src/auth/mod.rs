@@ -13,6 +13,7 @@ use sqlx::PgPool;
 use tracing::{error, warn};
 use uuid::Uuid;
 
+use crate::body_drain::refuse;
 use jwt::Claims;
 
 /// Thin wrapper so existing handlers keep using `auth.0` (UUID).
@@ -51,37 +52,33 @@ pub async fn authenticate(pool: &PgPool, token: &str) -> Result<Claims, StatusCo
 pub async fn auth_middleware(State(pool): State<PgPool>, mut req: Request, next: Next) -> Result<Response, StatusCode> {
     let path = req.uri().path().to_owned();
 
-    let header = match req
+    let header = req
         .headers()
         .get("authorization")
         .and_then(|v| v.to_str().ok())
-    {
-        Some(value) => value,
-        None => {
-            warn!(path = %path, "Unauthorized request missing authorization header");
-            return Err(StatusCode::UNAUTHORIZED);
-        }
+        .map(str::to_owned);
+    let Some(header) = header else {
+        warn!(path = %path, "Unauthorized request missing authorization header");
+        return Err(refuse(req, StatusCode::UNAUTHORIZED).await);
     };
 
-    let token = match header.strip_prefix("Bearer ") {
-        Some(token) => token,
-        None => {
-            warn!(path = %path, "Unauthorized request with malformed authorization header");
-            return Err(StatusCode::UNAUTHORIZED);
-        }
+    let Some(token) = header.strip_prefix("Bearer ") else {
+        warn!(path = %path, "Unauthorized request with malformed authorization header");
+        return Err(refuse(req, StatusCode::UNAUTHORIZED).await);
     };
 
     let claims = match authenticate(&pool, token).await {
         Ok(claims) => claims,
         Err(status) => {
             warn!(path = %path, %status, "Unauthorized request with invalid or ended access token");
-            return Err(status);
+            return Err(refuse(req, status).await);
         }
     };
 
     if claims.is_banned {
         let reason = "Your account has been suspended.".to_string();
         warn!(path = %path, user_id = %claims.sub, "Banned user attempted request");
+        crate::body_drain::drain_body(req).await;
         return Ok((
             StatusCode::FORBIDDEN,
             Json(json!({"error": "banned", "reason": reason})),
@@ -105,9 +102,9 @@ pub async fn require_pro(
         Some(AuthClaims(c)) if c.is_pro_active() => Ok(next.run(req).await),
         Some(_) => {
             warn!(path = %req.uri().path(), "Pro feature accessed by free-tier user");
-            Err(StatusCode::PAYMENT_REQUIRED)
+            Err(refuse(req, StatusCode::PAYMENT_REQUIRED).await)
         }
-        None => Err(StatusCode::UNAUTHORIZED),
+        None => Err(refuse(req, StatusCode::UNAUTHORIZED).await),
     }
 }
 
