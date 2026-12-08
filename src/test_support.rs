@@ -19,6 +19,13 @@ pub fn set_jwt_secret() {
     std::env::set_var("JWT_SECRET", TEST_JWT_SECRET);
 }
 
+/// Holds the env lock with `JWT_SECRET` set, for tests that sign or verify.
+pub fn keyed() -> EnvLockGuard {
+    let env = env_lock();
+    set_jwt_secret();
+    EnvLockGuard(env)
+}
+
 /// Serializes tests that mutate process-global env vars (e.g. `LS_VARIANT_*`).
 /// Without this, parallel tests race on shared env and fail intermittently.
 static ENV_LOCK: Mutex<()> = Mutex::new(());

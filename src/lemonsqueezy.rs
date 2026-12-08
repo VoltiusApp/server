@@ -1,18 +1,16 @@
-//! Lemon Squeezy metrics: real MRR, paying-subscriber count, revenue,
-//! failed payments, refunds, recent orders.
-//!
-//! Pulls live from the LS API, caches in-process. A background task refreshes
-//! every 5 minutes. The admin overview reads from the cache, so page loads
-//! never block on LS.
+//! Lemon Squeezy metrics cached in-process; peers copy the newest cache (`peers::Peers::sync_ls`).
 
 use chrono::{DateTime, Datelike, Duration, TimeZone, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
+
+pub const REFRESH_EVERY: StdDuration = StdDuration::from_secs(300);
+pub const SYNC_EVERY: StdDuration = StdDuration::from_secs(30);
 
 #[derive(Clone, Default)]
 pub struct LsCache {
@@ -21,10 +19,7 @@ pub struct LsCache {
 
 #[derive(Default)]
 struct LsCacheInner {
-    metrics: Option<LsMetrics>,
-    refreshed_at: Option<DateTime<Utc>>,
-    last_error: Option<String>,
-    refreshing: bool,
+    summary: LsSummaryResponse,
     variants: HashMap<String, VariantInfo>,
 }
 
@@ -36,7 +31,7 @@ struct VariantInfo {
     interval: String,
 }
 
-#[derive(Clone, Serialize, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug, Default)]
 pub struct LsMetrics {
     pub mrr_cents: i64,
     pub mrr_monthly_cents: i64,
@@ -52,7 +47,7 @@ pub struct LsMetrics {
     pub currency: String,
 }
 
-#[derive(Clone, Serialize, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct LsRecentOrder {
     pub id: String,
     pub email: Option<String>,
@@ -63,66 +58,112 @@ pub struct LsRecentOrder {
     pub refunded: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 pub struct LsSummaryResponse {
     pub metrics: Option<LsMetrics>,
     pub refreshed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub attempted_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
     pub refreshing: bool,
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize, Default, Debug, PartialEq)]
+pub struct LsFreshness {
+    pub refreshed_at: Option<DateTime<Utc>>,
+    pub attempted_at: Option<DateTime<Utc>>,
+}
+
+impl LsFreshness {
+    pub fn newer_than(&self, other: &LsFreshness) -> bool {
+        self.refreshed_at > other.refreshed_at || self.attempted_at > other.attempted_at
+    }
+
+    pub fn latest(self, other: LsFreshness) -> LsFreshness {
+        LsFreshness {
+            refreshed_at: self.refreshed_at.max(other.refreshed_at),
+            attempted_at: self.attempted_at.max(other.attempted_at),
+        }
+    }
+
+    pub fn refresh_due(&self, now: DateTime<Utc>) -> bool {
+        self.attempted_at.is_none_or(|at| now - at >= Duration::from_std(REFRESH_EVERY).expect("in range"))
+    }
+}
+
+impl LsSummaryResponse {
+    pub fn freshness(&self) -> LsFreshness {
+        LsFreshness { refreshed_at: self.refreshed_at, attempted_at: self.attempted_at }
+    }
+
+    /// Data from the newest successful refresh, error from the latest attempt.
+    fn absorb(&mut self, other: LsSummaryResponse) {
+        if other.refreshed_at > self.refreshed_at {
+            self.metrics = other.metrics;
+            self.refreshed_at = other.refreshed_at;
+        }
+        if other.attempted_at > self.attempted_at {
+            self.attempted_at = other.attempted_at;
+            self.last_error = other.last_error;
+        }
+    }
+
+}
+
 impl LsCache {
     pub async fn summary(&self) -> LsSummaryResponse {
-        let r = self.inner.read().await;
-        LsSummaryResponse {
-            metrics: r.metrics.clone(),
-            refreshed_at: r.refreshed_at,
-            last_error: r.last_error.clone(),
-            refreshing: r.refreshing,
+        self.inner.read().await.summary.clone()
+    }
+
+    pub async fn freshness(&self) -> LsFreshness {
+        self.inner.read().await.summary.freshness()
+    }
+
+    pub async fn adopt(&self, newer: LsSummaryResponse) {
+        self.inner.write().await.summary.absorb(newer);
+    }
+
+    async fn finish(&self, outcome: Result<LsMetrics, String>) -> Result<(), String> {
+        let now = Utc::now();
+        let mut w = self.inner.write().await;
+        let s = &mut w.summary;
+        s.refreshing = false;
+        s.attempted_at = Some(now);
+        match outcome {
+            Ok(m) => {
+                info!(mrr = m.mrr_cents, paying = m.paying_count, "LS metrics refreshed");
+                s.metrics = Some(m);
+                s.refreshed_at = Some(now);
+                s.last_error = None;
+                Ok(())
+            }
+            Err(e) => {
+                s.last_error = Some(e.clone());
+                Err(e)
+            }
         }
     }
 
     pub async fn refresh(&self) -> Result<(), String> {
         {
             let mut w = self.inner.write().await;
-            if w.refreshing {
+            if w.summary.refreshing {
                 return Ok(());
             }
-            w.refreshing = true;
+            w.summary.refreshing = true;
         }
 
         let api_key = std::env::var("LEMONSQUEEZY_API_KEY").unwrap_or_default();
         let store_id = std::env::var("LEMONSQUEEZY_STORE_ID").unwrap_or_default();
         if api_key.is_empty() || store_id.is_empty() {
-            let msg = "LEMONSQUEEZY_API_KEY or LEMONSQUEEZY_STORE_ID not set".to_string();
-            let mut w = self.inner.write().await;
-            w.refreshing = false;
-            w.last_error = Some(msg.clone());
-            return Err(msg);
+            return self.finish(Err("LEMONSQUEEZY_API_KEY or LEMONSQUEEZY_STORE_ID not set".to_string())).await;
         }
 
         let result = self.compute_metrics(&api_key, &store_id).await;
-
-        let mut w = self.inner.write().await;
-        w.refreshing = false;
-        match result {
-            Ok(m) => {
-                info!(
-                    mrr = m.mrr_cents,
-                    paying = m.paying_count,
-                    "LS metrics refreshed"
-                );
-                w.metrics = Some(m);
-                w.refreshed_at = Some(Utc::now());
-                w.last_error = None;
-                Ok(())
-            }
-            Err(e) => {
-                error!(error = %e, "LS metrics refresh failed");
-                w.last_error = Some(e.clone());
-                Err(e)
-            }
+        if let Err(e) = &result {
+            error!(error = %e, "LS metrics refresh failed");
         }
+        self.finish(result).await
     }
 
     async fn compute_metrics(&self, api_key: &str, store_id: &str) -> Result<LsMetrics, String> {
@@ -357,17 +398,6 @@ impl LsCache {
     }
 }
 
-/// Spawn a background task that refreshes the cache every 5 minutes.
-/// First refresh starts immediately.
-pub fn spawn_refresher(cache: LsCache) {
-    tokio::spawn(async move {
-        loop {
-            let _ = cache.refresh().await;
-            tokio::time::sleep(StdDuration::from_secs(300)).await;
-        }
-    });
-}
-
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 fn variant_id(sub: &Value) -> Option<String> {
@@ -507,4 +537,51 @@ async fn fetch_all_pages_capped(
         }
     }
     Ok(all)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(minutes_ago: i64) -> Option<DateTime<Utc>> {
+        Some(Utc::now() - Duration::minutes(minutes_ago))
+    }
+
+    #[test]
+    fn absorbing_keeps_the_newest_data_and_the_latest_attempts_error() {
+        let ok = LsSummaryResponse {
+            metrics: Some(LsMetrics { mrr_cents: 500, ..Default::default() }),
+            refreshed_at: at(3),
+            attempted_at: at(3),
+            ..Default::default()
+        };
+        let failed = LsSummaryResponse {
+            attempted_at: at(1),
+            last_error: Some("LS down".into()),
+            ..Default::default()
+        };
+        let mut merged = LsSummaryResponse {
+            metrics: Some(LsMetrics { mrr_cents: 100, ..Default::default() }),
+            refreshed_at: at(9),
+            attempted_at: at(9),
+            ..Default::default()
+        };
+
+        merged.absorb(failed.clone());
+        merged.absorb(ok.clone());
+        assert_eq!(merged.metrics.as_ref().map(|m| m.mrr_cents), Some(500));
+        assert_eq!(merged.refreshed_at, ok.refreshed_at);
+        assert_eq!(merged.last_error.as_deref(), Some("LS down"));
+        assert_eq!(merged.freshness(), ok.freshness().latest(failed.freshness()));
+        assert!(failed.freshness().newer_than(&ok.freshness()));
+        assert!(!ok.freshness().newer_than(&merged.freshness()));
+    }
+
+    #[test]
+    fn a_refresh_is_due_five_minutes_after_the_latest_attempt() {
+        let now = Utc::now();
+        assert!(LsFreshness::default().refresh_due(now));
+        assert!(!LsFreshness { refreshed_at: None, attempted_at: at(4) }.refresh_due(now));
+        assert!(LsFreshness { refreshed_at: at(6), attempted_at: at(6) }.refresh_due(now));
+    }
 }

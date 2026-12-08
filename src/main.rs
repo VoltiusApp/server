@@ -32,6 +32,7 @@ mod terminal_manager;
 mod terminal_relay;
 mod terminal_sessions_sweep;
 mod passkeys;
+mod peers;
 mod presence;
 mod two_factor;
 mod user_purge;
@@ -253,7 +254,7 @@ async fn main() {
         }
     });
 
-    let metrics_handle = observability::init();
+    let metrics_handle = observability::init(instance.id());
     observability::spawn_storage_refresher(pool.clone());
 
     let notifier = SyncNotifier::start(pool.clone(), &database_url).await;
@@ -392,9 +393,19 @@ async fn main() {
     let enrollment_redeem_limiter = EnrollmentRedeemRateLimiter(hourly(20, "enrollment_redeem"));
     let resend_verification_limiter = ResendVerificationRateLimiter(hourly(5, "resend_verification"));
 
-    // Lemon Squeezy live metrics cache (background refresh every 5 min).
-    let ls_cache = lemonsqueezy::LsCache::default();
-    lemonsqueezy::spawn_refresher(ls_cache.clone());
+    let peers = peers::Peers::new(
+        instance.clone(),
+        metrics_handle.clone(),
+        lemonsqueezy::LsCache::default(),
+        observability::Build::current(),
+    );
+    {
+        let peers = peers.clone();
+        jobs::spawn_every(pool.clone(), jobs::Job::LemonSqueezy, lemonsqueezy::SYNC_EVERY, move |pool| {
+            let peers = peers.clone();
+            async move { peers.sync_ls(&pool).await }
+        });
+    }
     tracing::info!(
         trusted_proxies = rate_limit::trusted_proxy_count(),
         auth_per_minute,
@@ -977,10 +988,11 @@ async fn main() {
         .route("/v1/admin/users/:id/security", get(routes::admin::get_user_security))
         .route("/v1/admin/churn", get(routes::admin::list_churn))
         .route("/v1/admin/presence", get(routes::admin::get_presence))
+        .route("/v1/admin/instances", get(routes::admin::list_instances))
         .layer(middleware::from_fn(terminal_manager::recheck_sessions_after_access_write))
         .layer(middleware::from_fn(auth::require_admin_key))
         .layer(Extension(notifier.clone()))
-        .layer(Extension(ls_cache.clone()));
+        .layer(Extension(peers.clone()));
 
     let metrics_route = Router::new()
         .route("/metrics", get(routes::metrics::get_metrics))
@@ -997,6 +1009,7 @@ async fn main() {
     };
     let ws_routes = routes::terminal::ws_routes(session_owner.clone());
     let internal_app = routes::terminal::internal_routes(session_owner)
+        .merge(peers::internal_routes(peers))
         .fallback(not_found)
         .with_state(pool.clone());
 

@@ -8,8 +8,26 @@ const DURATION_BUCKETS: &[f64] = &[
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
 ];
 
-pub fn init() -> PrometheusHandle {
+pub const INSTANCE_LABEL: &str = "server_instance";
+
+#[derive(Clone)]
+pub struct Build {
+    pub version: String,
+    pub sha: String,
+}
+
+impl Build {
+    pub fn current() -> Self {
+        Self {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            sha: option_env!("GIT_SHA").unwrap_or("unknown").to_string(),
+        }
+    }
+}
+
+pub fn init(instance: uuid::Uuid) -> PrometheusHandle {
     let handle = PrometheusBuilder::new()
+        .add_global_label(INSTANCE_LABEL, instance.to_string())
         .set_buckets_for_metric(
             Matcher::Full("voltius_http_request_duration_seconds".to_string()),
             DURATION_BUCKETS,
@@ -28,14 +46,17 @@ pub fn init() -> PrometheusHandle {
         }
     });
 
-    metrics::gauge!(
-        "voltius_build_info",
-        "version" => env!("CARGO_PKG_VERSION"),
-        "sha" => option_env!("GIT_SHA").unwrap_or("unknown"),
-    )
-    .set(1.0);
+    let build = Build::current();
+    metrics::gauge!("voltius_build_info", "version" => build.version, "sha" => build.sha).set(1.0);
 
     handle
+}
+
+pub fn record_pool(pool: &sqlx::PgPool) -> (u32, u32) {
+    let (size, idle) = (pool.size(), pool.num_idle() as u32);
+    metrics::gauge!("voltius_db_pool_connections", "state" => "in_use").set(f64::from(size - idle.min(size)));
+    metrics::gauge!("voltius_db_pool_connections", "state" => "idle").set(f64::from(idle));
+    (size, idle)
 }
 
 pub async fn refresh_storage_gauge(pool: &sqlx::PgPool) {
@@ -62,7 +83,7 @@ pub fn spawn_storage_refresher(pool: sqlx::PgPool) {
 pub(crate) fn test_handle() -> PrometheusHandle {
     // install_recorder succeeds once per process, so every test shares this one.
     static HANDLE: std::sync::OnceLock<PrometheusHandle> = std::sync::OnceLock::new();
-    HANDLE.get_or_init(init).clone()
+    HANDLE.get_or_init(|| init(uuid::Uuid::nil())).clone()
 }
 
 fn path_label(req: &Request) -> String {
