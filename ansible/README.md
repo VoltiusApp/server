@@ -115,6 +115,10 @@ Eight phases; downtime runs from 4 into 6 and is about five minutes.
 7. Checks `https://api.voltius.app/health/deep` from the controller.
 8. Waits for the backup watchdog's first heartbeat.
 
+The second instance is switched on by `ALLOW_MULTIPLE_INSTANCES=true` in `.env.prod`: phase 4 stops
+`voltius-server-b` on the source where it exists, and phase 6 starts `server-b` on the target when
+the switch is on.
+
 The source database stack must stay stopped. Once the target promotes, both would
 archive to the same R2 prefix, on diverging timelines.
 
