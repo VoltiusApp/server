@@ -13,7 +13,8 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::auth::AdminEmail;
-use crate::lemonsqueezy::{LsCache, LsSummaryResponse};
+use crate::lemonsqueezy::LsSummaryResponse;
+use crate::peers::{InstanceReport, Peers};
 use crate::sync_notifier::SyncNotifier;
 use crate::user_purge::RELEASED_EMAIL;
 
@@ -50,13 +51,26 @@ pub struct LsSummaryQuery {
 }
 
 pub async fn get_lemonsqueezy_summary(
-    Extension(cache): Extension<LsCache>,
+    State(pool): State<PgPool>,
+    Extension(peers): Extension<Peers>,
     Query(q): Query<LsSummaryQuery>,
 ) -> Json<LsSummaryResponse> {
     if q.refresh.unwrap_or(false) {
-        let _ = cache.refresh().await;
+        let _ = peers.ls.refresh().await;
     }
-    Json(cache.summary().await)
+    Json(peers.newest_ls(&pool).await)
+}
+
+// ─── Instances ────────────────────────────────────────────────────────────────
+
+pub async fn list_instances(
+    State(pool): State<PgPool>,
+    Extension(peers): Extension<Peers>,
+) -> Result<Json<Vec<InstanceReport>>, StatusCode> {
+    peers.reports(&pool).await.map(Json).map_err(|e| {
+        error!(error = %e, "Listing instances failed");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })
 }
 
 // ─── Overview (home page) ─────────────────────────────────────────────────────

@@ -13,6 +13,7 @@ pub enum Job {
     Presence,
     RateLimits,
     Sessions,
+    LemonSqueezy,
 }
 
 impl Job {
@@ -24,6 +25,7 @@ impl Job {
             Job::Presence => 0x0076_6F6C_7469_0004,
             Job::RateLimits => 0x0076_6F6C_7469_0005,
             Job::Sessions => 0x0076_6F6C_7469_0006,
+            Job::LemonSqueezy => 0x0076_6F6C_7469_0007,
         }
     }
 }
@@ -184,6 +186,7 @@ mod tests {
             Job::Presence.key(),
             Job::RateLimits.key(),
             Job::Sessions.key(),
+            Job::LemonSqueezy.key(),
             crate::single_instance::LOCK_KEY,
         ];
         for (i, a) in keys.iter().enumerate() {

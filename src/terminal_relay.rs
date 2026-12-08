@@ -1,11 +1,8 @@
 use std::time::Duration;
 
 use axum::extract::ws::{close_code::RESTART, CloseFrame as ClientClose, Message as ClientMessage, WebSocket};
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
-use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
 use tokio::net::TcpStream;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tokio_tungstenite::tungstenite::{
@@ -37,35 +34,13 @@ pub struct SocketIdentity {
     pub resume: bool,
 }
 
-#[derive(Serialize, Deserialize)]
-struct SignedIdentity {
-    #[serde(flatten)]
-    who: SocketIdentity,
-    exp: i64,
-}
-
-fn mac() -> Hmac<Sha256> {
-    let mut derive = Hmac::<Sha256>::new_from_slice(&crate::auth::jwt::secret()).expect("HMAC takes any key length");
-    derive.update(KEY_LABEL);
-    Hmac::<Sha256>::new_from_slice(&derive.finalize().into_bytes()).expect("HMAC takes any key length")
-}
-
 pub fn sign(who: &SocketIdentity, now: i64) -> String {
-    let signed = SignedIdentity { who: who.clone(), exp: now + VALID_FOR_SECS };
-    let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&signed).expect("an identity always serialises"));
-    let mut tag = mac();
-    tag.update(payload.as_bytes());
-    format!("{payload}.{}", URL_SAFE_NO_PAD.encode(tag.finalize().into_bytes()))
+    crate::peers::seal(KEY_LABEL, who, now + VALID_FOR_SECS)
 }
 
 /// `None` unless the tag is ours, the identity has not expired and it names `session_id`.
 pub fn verify(token: &str, session_id: Uuid, now: i64) -> Option<SocketIdentity> {
-    let (payload, tag) = token.split_once('.')?;
-    let mut expected = mac();
-    expected.update(payload.as_bytes());
-    expected.verify_slice(&URL_SAFE_NO_PAD.decode(tag).ok()?).ok()?;
-    let signed: SignedIdentity = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()?;
-    (signed.exp >= now && signed.who.session_id == session_id).then_some(signed.who)
+    crate::peers::open::<SocketIdentity>(KEY_LABEL, token, now).filter(|who| who.session_id == session_id)
 }
 
 fn attach_url(internal_url: &str, session_id: Uuid) -> String {
@@ -187,6 +162,7 @@ pub async fn relay(mut client: WebSocket, who: SocketIdentity, internal_url: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 
     fn keyed() -> std::sync::MutexGuard<'static, ()> {
         let env = crate::test_support::env_lock();
@@ -214,7 +190,7 @@ mod tests {
         assert_eq!(verify(&token, who.session_id, 1_000), Some(who.clone()));
 
         let (payload, tag) = token.split_once('.').unwrap();
-        let forged = SignedIdentity { who: SocketIdentity { user_id: Uuid::new_v4(), ..who.clone() }, exp: 1_030 };
+        let forged = crate::peers::Sealed { body: SocketIdentity { user_id: Uuid::new_v4(), ..who.clone() }, exp: 1_030 };
         let forged = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&forged).unwrap());
         assert_eq!(verify(&format!("{forged}.{tag}"), who.session_id, 1_000), None, "a payload swapped under a real tag");
         let mut bent = URL_SAFE_NO_PAD.decode(tag).unwrap();

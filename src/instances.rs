@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
+use serde::Serialize;
 use sqlx::postgres::PgConnectOptions;
 use sqlx::PgPool;
 use tokio::time::Instant;
@@ -157,6 +159,24 @@ pub async fn register(pool: &PgPool, internal_url: String) -> Arc<Instance> {
 /// SQL that is true while the instance named by `instance_column` holds a fresh lease.
 pub fn holds_fresh_lease(instance_column: &str) -> String {
     format!("EXISTS (SELECT 1 FROM server_instances i WHERE i.id = {instance_column} AND i.lease_until >= now())")
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+pub struct Registered {
+    pub id: Uuid,
+    pub internal_url: String,
+    pub started_at: DateTime<Utc>,
+    pub lease_until: DateTime<Utc>,
+    pub draining: bool,
+}
+
+pub async fn live(pool: &PgPool) -> Result<Vec<Registered>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, internal_url, started_at, lease_until, draining FROM server_instances \
+         WHERE lease_until >= now() ORDER BY started_at, id",
+    )
+    .fetch_all(pool)
+    .await
 }
 
 pub async fn sweep_expired(pool: &PgPool) -> Result<u64, sqlx::Error> {

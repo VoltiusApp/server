@@ -25,8 +25,10 @@ curl -s -H "x-admin-key: $ADMIN_SECRET" https://api.voltius.app/metrics
 not `.env.db`.
 
 Through the tunnel or the load balancer (`127.0.0.1:14372`), `/metrics` comes from whichever
-instance Caddy picked. Read one instance on its own loopback port: `127.0.0.1:14373` for
-`voltius-server` (and `14374` for a second instance, once there is one).
+instance Caddy picked. Every series carries an `instance` label with that instance's id
+(`server_instances.id`, also in `/ready`), so two dumps can be told apart. Read one instance on its
+own loopback port: `127.0.0.1:14373` for `voltius-server` (and `14374` for a second instance, once
+there is one), or read them all at once with `/v1/admin/instances` below.
 
 Gated by the same `require_admin_key` middleware as the admin API (`src/routes/metrics.rs`,
 `src/auth/mod.rs`): wrong or missing `x-admin-key` → 401, `ADMIN_SECRET` unset on the server → 503.
@@ -39,6 +41,8 @@ Output is Prometheus text exposition (`text/plain; version=0.0.4`).
 | `voltius_db_pool_connections` | gauge | `state` (`in_use`, `idle`) | Is the pool exhausted, at the moment of the scrape |
 | `voltius_sync_blobs_bytes` | gauge | — | On-disk size of `sync_blobs`, refreshed every 5 minutes |
 | `voltius_build_info` | gauge, always `1` | `version`, `sha` | Which binary is running. `sha` reads `unknown` until `GIT_SHA` is wired into the Docker build — it is not yet |
+
+Every metric also carries the `instance` label described above.
 
 `path` is the route pattern (`/v1/users/:id`), never the raw request URI — user and object ids
 never become label values (`src/observability.rs`). `method` is similarly collapsed to the known
@@ -57,6 +61,49 @@ upgrade was fast, not that the session was short.
 All of these are counters and gauges since **process start**: nothing scrapes them on a schedule,
 so a `curl` five minutes after a restart shows five minutes of traffic, not history. There is no
 dashboard. Reading `/metrics` is for an investigation already underway, not for noticing one.
+
+## Every instance at once: `/v1/admin/instances`
+
+```sh
+curl -s -H "x-admin-key: $ADMIN_SECRET" https://api.voltius.app/v1/admin/instances
+```
+
+Admin-key guarded like the rest of `/v1/admin`. The instance that answers lists every row of
+`server_instances` with a fresh lease and asks each one for its numbers on its internal listener
+(`GET /internal/stats` on port 8081, `src/peers.rs`), all at once with a 2 s timeout; its own
+numbers it reads in-process. One JSON object per instance:
+
+| Field | Meaning |
+|---|---|
+| `id`, `internal_url`, `started_at`, `lease_until`, `draining` | its `server_instances` row |
+| `serving` | `true` for the instance that answered this request |
+| `version`, `sha` | the binary it runs, as in `voltius_build_info` |
+| `pool_size`, `pool_idle` | its database pool, as in `/health/deep` |
+| `requests_total`, `errors_5xx` | sums of its `voltius_http_requests_total`, all statuses and `5xx` only |
+| `metrics` | its full `/metrics` text |
+| `lemonsqueezy` | its Lemon Squeezy cache, shaped like `/v1/admin/lemonsqueezy/summary` |
+| `error` | set, and every field from `version` on missing, when it did not answer |
+
+An `error` entry means that instance's internal listener did not answer: the same checks as a
+relay to an unreachable owner below apply (`INTERNAL_URL`, port 8081, equal `JWT_SECRET`, clocks).
+During a rolling deploy an instance still on a release without `/internal/stats` answers
+`404 Not Found`.
+
+`/internal/stats` takes a token in `x-voltius-peer`, signed with a key derived from `JWT_SECRET`
+like the relay identity and valid for 30 s; without one it answers 401. It is only for peers: the
+admin dashboard reads `/v1/admin/instances`.
+
+## Lemon Squeezy summary
+
+Each instance keeps the Lemon Squeezy numbers in memory. Every 30 s one instance at a time
+(`jobs::Job::LemonSqueezy`) asks its peers for theirs: if nobody has tried Lemon Squeezy in the last
+5 minutes it calls Lemon Squeezy itself, otherwise it copies the newest numbers. So Lemon Squeezy is
+called about once every 5 minutes whatever the number of instances, and a new instance starts from a
+peer's numbers within 30 s.
+
+`GET /v1/admin/lemonsqueezy/summary` gathers the same way on every request and returns the numbers
+from the newest successful refresh with the error, if any, from the latest attempt, so every
+instance answers the same. `?refresh=true` calls Lemon Squeezy on the answering instance first.
 
 ## `/health` versus `/health/deep`
 
