@@ -160,7 +160,8 @@ Hosts whose app sends `resume=1` keep their session across a restart and a short
 drain the owner releases such a session (`owner_instance` NULL, `host_gone_at` set) instead of ending
 it, and the first socket for it on another instance claims it. When such a host's socket closes
 otherwise, the owner tells guests `host_away` and waits 45 s for them before ending the session.
-Today's apps never send `resume=1`, so their sessions end on drain and on host disconnect as before.
+Apps send `resume=1` from the first release after 0.92.0. Hosts on 0.92.0 or older never send it,
+so their sessions still end on drain and on host disconnect.
 
 - `Session released for the next server` (info): normal during a drain.
 - `Session claimed from a server that is gone` (info): normal after a restart; a session released or
@@ -174,8 +175,8 @@ Today's apps never send `resume=1`, so their sessions end on drain and on host d
 
 A socket the server refuses after the upgrade closes with 4404 (session ended or unknown) or 4403
 (not admitted, removed, guest cap reached). A draining server closes a socket for a session it does
-not hold with 1012, and so does any server for a session whose owner is draining, so the app tries
-again.
+not hold with 1012, and so does any server for a session whose owner is draining, so an app from
+the first release after 0.92.0 tries again; older apps do not.
 
 A socket that reaches a server while another live, non-draining server owns its session is relayed:
 the edge authenticates the token, then opens `/internal/terminal/{id}/attach` on the owner's internal
@@ -212,7 +213,7 @@ FROM terminal_sessions s LEFT JOIN server_instances i ON i.id = s.owner_instance
 WHERE s.ended_at IS NULL;
 ```
 
-## Rate-limit shadow phase
+## Short-window rate limits in Postgres
 
 The short-window limiters (auth, refresh, passkey ceremony, enrollment resolve and policy, search,
 audit client, sync) are also counted in the `UNLOGGED` table `rate_limit_counters`, with an
@@ -231,7 +232,7 @@ Postgres weighs the previous window by how much of it is still inside the slidin
 over-counts a key whose earlier hits were bunched at the start of that window. A disagreement whose
 `memory_count` is near `limit` is that approximation; one with `memory_count` far below `limit`
 (outside the first minutes after a restart, when memory starts empty) is the signal to look into.
-Flip to `postgres` after one to two weeks with none of the second kind:
+Production ran `shadow` until 2026-12-08 and has run `postgres` since. To read the counters:
 
 ```sql
 -- the counters for a bucket right now

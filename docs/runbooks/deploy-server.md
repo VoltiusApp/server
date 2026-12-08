@@ -143,8 +143,9 @@ The second instance is `server-b` (`voltius-server-b`, port 14374) under the com
 It is off unless started with that profile: `up -d server` and `up -d server lb` never create or touch
 it. `voltius-lb` already lists it as an upstream.
 
-Turning it on is a deliberate change, made once the short-window rate limits count in Postgres
-(`RATE_LIMIT_SHORT_SOURCE=postgres`, see `monitoring.md`):
+Production has counted the short-window rate limits in Postgres since 2026-12-08
+(`RATE_LIMIT_SHORT_SOURCE=postgres`, see `monitoring.md`), which is what a second instance needs.
+It still runs only `server`. Turning `server-b` on is a deliberate change:
 
 1. Add `ALLOW_MULTIPLE_INSTANCES=true` to `.env.prod`.
 2. Recreate `server` with it (`scripts/rolling-deploy.sh` with the running tag does this safely).
@@ -174,10 +175,13 @@ volume. It needs nothing installed beyond Docker.
 `voltius-lb` stays up across server deploys: `up -d server` does not touch it. While the only
 instance drains and restarts it holds incoming requests (up to 10 s, `lb_try_duration`) until
 `/ready` answers again, so a deploy shows up as a few seconds of latency rather than errors. Open
-SSE streams are closed by the drain and reconnect on their own.
+SSE streams are closed by the drain and reconnect on their own. A shared terminal survives the
+restart only when its host runs an app from the first release after 0.92.0, which sends `resume=1`;
+on older apps it ends, as before.
 
 Recreating `voltius-lb` itself (a `Caddyfile` change, a new Caddy image) cuts every open SSE
-stream and terminal socket at once; the apps reconnect. Compose does not notice a changed
+stream and terminal socket at once. The apps reconnect their streams; shared terminals resume only
+on apps from the first release after 0.92.0 and end on older ones. Compose does not notice a changed
 `Caddyfile` (it is a bind mount), so a plain `up -d lb` keeps the old config, and the next restart
 of the container would load the new one unvalidated. Validate, then force the recreate right away:
 
