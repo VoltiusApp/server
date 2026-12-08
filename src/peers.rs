@@ -19,13 +19,17 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::instances::{Instance, Registered};
-use crate::lemonsqueezy::{LsCache, LsSummaryResponse};
+use crate::lemonsqueezy::{LsCache, LsFreshness, LsSummaryResponse};
 use crate::observability::Build;
 
 pub const PEER_HEADER: &str = "x-voltius-peer";
-const STATS_LABEL: &[u8] = b"voltius-peer-stats-v1";
+const PEER_LABEL: &[u8] = b"voltius-peer-v1";
 const STATS_VALID_FOR_SECS: i64 = 30;
 const FETCH_WITHIN: Duration = Duration::from_secs(2);
+const MAX_ANSWER_BYTES: usize = 8 * 1024 * 1024;
+const STATS_PATH: &str = "/internal/stats";
+const LS_FRESHNESS_PATH: &str = "/internal/lemonsqueezy/freshness";
+const LS_SUMMARY_PATH: &str = "/internal/lemonsqueezy";
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Sealed<T> {
@@ -72,7 +76,6 @@ pub struct Stats {
     pub requests_total: u64,
     pub errors_5xx: u64,
     pub metrics: String,
-    pub lemonsqueezy: LsSummaryResponse,
 }
 
 #[derive(Serialize)]
@@ -97,11 +100,16 @@ pub struct Peers {
 
 impl Peers {
     pub fn new(instance: Arc<Instance>, metrics: PrometheusHandle, ls: LsCache, build: Build) -> Self {
-        let client = reqwest::Client::builder().timeout(FETCH_WITHIN).build().expect("build the peer HTTP client");
+        let client = reqwest::Client::builder()
+            .timeout(FETCH_WITHIN)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .expect("build the peer HTTP client");
         Self { instance, ls, metrics, build, client }
     }
 
-    pub async fn stats(&self, pool: &PgPool) -> Stats {
+    pub fn stats(&self, pool: &PgPool) -> Stats {
         let (pool_size, pool_idle) = crate::observability::record_pool(pool);
         let metrics = self.metrics.render();
         let (requests_total, errors_5xx) = request_totals(&metrics);
@@ -113,15 +121,14 @@ impl Peers {
             requests_total,
             errors_5xx,
             metrics,
-            lemonsqueezy: self.ls.summary().await,
         }
     }
 
-    async fn fetch(&self, internal_url: &str) -> Result<Stats, String> {
-        let token = seal(STATS_LABEL, &PeerCall { from: self.instance.id() }, chrono::Utc::now().timestamp() + STATS_VALID_FOR_SECS);
-        let response = self
+    async fn fetch<T: DeserializeOwned>(&self, internal_url: &str, path: &str) -> Result<T, String> {
+        let token = seal(PEER_LABEL, &PeerCall { from: self.instance.id() }, chrono::Utc::now().timestamp() + STATS_VALID_FOR_SECS);
+        let mut response = self
             .client
-            .get(format!("{}/internal/stats", internal_url.trim_end_matches('/')))
+            .get(format!("{}{path}", internal_url.trim_end_matches('/')))
             .header(PEER_HEADER, token)
             .send()
             .await
@@ -129,7 +136,14 @@ impl Peers {
         if !response.status().is_success() {
             return Err(format!("answered {}", response.status()));
         }
-        response.json().await.map_err(|e| e.to_string())
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+            if body.len() + chunk.len() > MAX_ANSWER_BYTES {
+                return Err(format!("answer over {MAX_ANSWER_BYTES} bytes"));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&body).map_err(|e| e.to_string())
     }
 
     /// Every instance with a fresh lease and what it reports, this one read in-process.
@@ -137,7 +151,7 @@ impl Peers {
         let live = crate::instances::live(pool).await?;
         Ok(futures_util::future::join_all(live.into_iter().map(|instance| async move {
             let serving = instance.id == self.instance.id();
-            let fetched = if serving { Ok(self.stats(pool).await) } else { self.fetch(&instance.internal_url).await };
+            let fetched = if serving { Ok(self.stats(pool)) } else { self.fetch(&instance.internal_url, STATS_PATH).await };
             let (stats, error) = match fetched {
                 Ok(stats) => (Some(stats), None),
                 Err(error) => (None, Some(error)),
@@ -147,23 +161,35 @@ impl Peers {
         .await)
     }
 
-    /// The newest Lemon Squeezy data and latest attempt across this instance and every live peer.
-    pub async fn newest_ls(&self, pool: &PgPool) -> LsSummaryResponse {
-        let mut found = vec![self.ls.summary().await];
-        match self.reports(pool).await {
-            Ok(reports) => found.extend(reports.into_iter().filter_map(|r| r.stats).map(|s| s.lemonsqueezy)),
-            Err(e) => warn!(error = %e, "Could not list instances; Lemon Squeezy summary from this one only"),
-        }
-        LsSummaryResponse::newest(found)
-    }
-
-    /// Adopts a peer's newer Lemon Squeezy data, and calls Lemon Squeezy only when nobody has tried recently.
+    /// Copies a peer's newer Lemon Squeezy cache, or calls Lemon Squeezy when no instance has tried for 5 minutes.
     pub async fn sync_ls(&self, pool: &PgPool) {
-        let newest = self.newest_ls(pool).await;
-        if newest.refresh_due(chrono::Utc::now()) {
+        let own = self.ls.freshness().await;
+        let others: Vec<Registered> = match crate::instances::live(pool).await {
+            Ok(live) => live.into_iter().filter(|i| i.id != self.instance.id()).collect(),
+            Err(e) => {
+                warn!(error = %e, "Could not list instances; Lemon Squeezy cache compared with none");
+                Vec::new()
+            }
+        };
+        let seen: Vec<(String, LsFreshness)> = futures_util::future::join_all(others.into_iter().map(|peer| async move {
+            let freshness = self.fetch::<LsFreshness>(&peer.internal_url, LS_FRESHNESS_PATH).await.ok()?;
+            Some((peer.internal_url, freshness))
+        }))
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
+
+        let latest = seen.iter().fold(own, |latest, (_, freshness)| latest.latest(*freshness));
+        if latest.refresh_due(chrono::Utc::now()) {
             let _ = self.ls.refresh().await;
-        } else {
-            self.ls.adopt(newest).await;
+            return;
+        }
+        for (internal_url, _) in seen.iter().filter(|(_, freshness)| freshness.newer_than(&own)) {
+            match self.fetch::<LsSummaryResponse>(internal_url, LS_SUMMARY_PATH).await {
+                Ok(summary) => self.ls.adopt(summary).await,
+                Err(error) => warn!(%internal_url, %error, "Could not copy a peer's Lemon Squeezy cache"),
+            }
         }
     }
 }
@@ -182,13 +208,21 @@ fn request_totals(rendered: &str) -> (u64, u64) {
 }
 
 async fn stats_handler(State(pool): State<PgPool>, Extension(peers): Extension<Peers>) -> Json<Stats> {
-    Json(peers.stats(&pool).await)
+    Json(peers.stats(&pool))
+}
+
+async fn ls_freshness_handler(Extension(peers): Extension<Peers>) -> Json<LsFreshness> {
+    Json(peers.ls.freshness().await)
+}
+
+async fn ls_summary_handler(Extension(peers): Extension<Peers>) -> Json<LsSummaryResponse> {
+    Json(peers.ls.summary().await)
 }
 
 async fn require_peer(request: Request, next: Next) -> Response {
     let token = request.headers().get(PEER_HEADER).and_then(|v| v.to_str().ok());
-    if token.and_then(|t| open::<PeerCall>(STATS_LABEL, t, chrono::Utc::now().timestamp())).is_none() {
-        warn!("Internal stats refused: missing or invalid peer token");
+    if token.and_then(|t| open::<PeerCall>(PEER_LABEL, t, chrono::Utc::now().timestamp())).is_none() {
+        warn!(path = %request.uri().path(), "Internal request refused: missing or invalid peer token");
         return StatusCode::UNAUTHORIZED.into_response();
     }
     next.run(request).await
@@ -196,7 +230,9 @@ async fn require_peer(request: Request, next: Next) -> Response {
 
 pub fn internal_routes(peers: Peers) -> Router<PgPool> {
     Router::new()
-        .route("/internal/stats", get(stats_handler))
+        .route(STATS_PATH, get(stats_handler))
+        .route(LS_FRESHNESS_PATH, get(ls_freshness_handler))
+        .route(LS_SUMMARY_PATH, get(ls_summary_handler))
         .route_layer(from_fn(require_peer))
         .layer(Extension(peers))
 }
@@ -205,16 +241,10 @@ pub fn internal_routes(peers: Peers) -> Router<PgPool> {
 mod tests {
     use super::*;
     use crate::lemonsqueezy::LsMetrics;
-    use crate::test_support::{env_lock, set_jwt_secret, EnvLockGuard};
+    use crate::test_support::keyed;
     use chrono::{DateTime, Utc};
     use metrics_exporter_prometheus::PrometheusBuilder;
     use serde_json::Value;
-
-    fn keyed() -> EnvLockGuard {
-        let env = env_lock();
-        set_jwt_secret();
-        EnvLockGuard(env)
-    }
 
     struct Served {
         peers: Peers,
@@ -226,7 +256,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let instance = Instance::serving(format!("http://{addr}"));
         instance.renew(pool).await.unwrap();
-        let recorder = PrometheusBuilder::new().add_global_label("instance", instance.id().to_string()).build_recorder();
+        let recorder = PrometheusBuilder::new().add_global_label(crate::observability::INSTANCE_LABEL, instance.id().to_string()).build_recorder();
         metrics::with_local_recorder(&recorder, || {
             for &(status, n) in requests {
                 metrics::counter!("voltius_http_requests_total", "method" => "GET", "path" => "/x", "status" => status).increment(n);
@@ -267,8 +297,9 @@ mod tests {
         assert_eq!((from_a["version"].as_str(), from_a["requests_total"].as_u64(), from_a["errors_5xx"].as_u64()), (Some("1.0.0-a"), Some(5), Some(1)));
         assert_eq!((from_b["version"].as_str(), from_b["requests_total"].as_u64(), from_b["errors_5xx"].as_u64()), (Some("1.0.0-b"), Some(3), Some(0)));
         assert_eq!((from_a["serving"].as_bool(), from_b["serving"].as_bool()), (Some(true), Some(false)));
-        assert!(from_b["metrics"].as_str().unwrap().contains(&format!("instance=\"{}\"", b.peers.instance.id())));
+        assert!(from_b["metrics"].as_str().unwrap().contains(&format!("server_instance=\"{}\"", b.peers.instance.id())));
         assert!(from_b["error"].is_null());
+        assert!(from_b.get("lemonsqueezy").is_none());
 
         a.peers.instance.deregister(&pool).await;
         b.peers.instance.deregister(&pool).await;
@@ -301,7 +332,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_lemon_squeezy_summary_is_the_newest_whichever_instance_serves_it() {
+    async fn every_instance_copies_the_newest_lemon_squeezy_cache_without_calling_lemon_squeezy() {
         let _env = keyed();
         let pool = crate::test_pool_or_skip!();
         let a = serve(&pool, "1.0.0", &[]).await;
@@ -311,14 +342,15 @@ mod tests {
         a.peers.ls.adopt(refreshed(100, now - chrono::Duration::minutes(4))).await;
         b.peers.ls.adopt(refreshed(200, now - chrono::Duration::minutes(1))).await;
 
-        for via in [&a.peers, &b.peers, &fresh.peers] {
-            let newest = via.newest_ls(&pool).await;
-            assert_eq!(newest.metrics.as_ref().map(|m| m.mrr_cents), Some(200));
-            assert!(!newest.refresh_due(now));
+        for served in [&a, &b, &fresh] {
+            served.peers.sync_ls(&pool).await;
         }
-
-        fresh.peers.sync_ls(&pool).await;
-        assert_eq!(fresh.peers.ls.summary().await.metrics.map(|m| m.mrr_cents), Some(200), "a new instance adopts a peer's data");
+        for served in [&a, &b, &fresh] {
+            let summary = served.peers.ls.summary().await;
+            assert_eq!(summary.metrics.as_ref().map(|m| m.mrr_cents), Some(200));
+            assert_eq!(summary.freshness(), b.peers.ls.freshness().await);
+            assert_eq!(summary.last_error, None, "Lemon Squeezy was called");
+        }
 
         for served in [a, b, fresh] {
             served.peers.instance.deregister(&pool).await;
@@ -326,23 +358,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn internal_stats_refuse_a_caller_without_a_peer_token() {
+    async fn internal_routes_refuse_a_caller_without_a_peer_token() {
         let _env = keyed();
         let pool = crate::test_pool_or_skip!();
         let a = serve(&pool, "1.0.0", &[]).await;
-        let url = format!("http://{}/internal/stats", a.addr);
         let client = reqwest::Client::new();
         let status = |request: reqwest::RequestBuilder| async move { request.send().await.unwrap().status() };
         let now = Utc::now().timestamp();
 
-        assert_eq!(status(client.get(&url)).await, StatusCode::UNAUTHORIZED);
-        assert_eq!(status(client.get(&url).header(PEER_HEADER, "forged.token")).await, StatusCode::UNAUTHORIZED);
-        let expired = seal(STATS_LABEL, &PeerCall { from: Uuid::new_v4() }, now - 1);
-        assert_eq!(status(client.get(&url).header(PEER_HEADER, expired)).await, StatusCode::UNAUTHORIZED);
-        let other_label = seal(b"voltius-terminal-relay-v1", &PeerCall { from: Uuid::new_v4() }, now + 30);
-        assert_eq!(status(client.get(&url).header(PEER_HEADER, other_label)).await, StatusCode::UNAUTHORIZED);
-        let valid = seal(STATS_LABEL, &PeerCall { from: Uuid::new_v4() }, now + 30);
-        assert_eq!(status(client.get(&url).header(PEER_HEADER, valid)).await, StatusCode::OK);
+        for path in [STATS_PATH, LS_FRESHNESS_PATH, LS_SUMMARY_PATH] {
+            let url = format!("http://{}{path}", a.addr);
+            assert_eq!(status(client.get(&url)).await, StatusCode::UNAUTHORIZED);
+            assert_eq!(status(client.get(&url).header(PEER_HEADER, "forged.token")).await, StatusCode::UNAUTHORIZED);
+            let expired = seal(PEER_LABEL, &PeerCall { from: Uuid::new_v4() }, now - 1);
+            assert_eq!(status(client.get(&url).header(PEER_HEADER, expired)).await, StatusCode::UNAUTHORIZED);
+            let other_label = seal(b"voltius-terminal-relay-v1", &PeerCall { from: Uuid::new_v4() }, now + 30);
+            assert_eq!(status(client.get(&url).header(PEER_HEADER, other_label)).await, StatusCode::UNAUTHORIZED);
+            let valid = seal(PEER_LABEL, &PeerCall { from: Uuid::new_v4() }, now + 30);
+            assert_eq!(status(client.get(&url).header(PEER_HEADER, valid)).await, StatusCode::OK);
+        }
 
         a.peers.instance.deregister(&pool).await;
     }
@@ -350,10 +384,10 @@ mod tests {
     #[test]
     fn request_totals_sum_every_series_and_the_5xx_ones() {
         let rendered = "# TYPE voltius_http_requests_total counter\n\
-            voltius_http_requests_total{instance=\"x\",method=\"GET\",path=\"/a\",status=\"200\"} 7\n\
-            voltius_http_requests_total{instance=\"x\",method=\"GET\",path=\"/a\",status=\"503\"} 2\n\
-            voltius_http_requests_total{instance=\"x\",method=\"GET\",path=\"/5\",status=\"404\"} 1\n\
-            voltius_http_request_duration_seconds_count{instance=\"x\",method=\"GET\",path=\"/a\"} 9\n";
+            voltius_http_requests_total{server_instance=\"x\",method=\"GET\",path=\"/a\",status=\"200\"} 7\n\
+            voltius_http_requests_total{server_instance=\"x\",method=\"GET\",path=\"/a\",status=\"503\"} 2\n\
+            voltius_http_requests_total{server_instance=\"x\",method=\"GET\",path=\"/5\",status=\"404\"} 1\n\
+            voltius_http_request_duration_seconds_count{server_instance=\"x\",method=\"GET\",path=\"/a\"} 9\n";
         assert_eq!(request_totals(rendered), (10, 2));
     }
 }

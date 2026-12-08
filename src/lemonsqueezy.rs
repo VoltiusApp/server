@@ -1,10 +1,4 @@
-//! Lemon Squeezy metrics: real MRR, paying-subscriber count, revenue,
-//! failed payments, refunds, recent orders.
-//!
-//! Pulls live from the LS API and caches in-process. One instance at a time calls
-//! Lemon Squeezy every 5 minutes; the others adopt its result (`peers::Peers::sync_ls`),
-//! and the admin summary reads the newest cache across instances, so page loads
-//! never block on LS.
+//! Lemon Squeezy metrics cached in-process; peers copy the newest cache (`peers::Peers::sync_ls`).
 
 use chrono::{DateTime, Datelike, Duration, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
@@ -74,7 +68,34 @@ pub struct LsSummaryResponse {
     pub refreshing: bool,
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize, Default, Debug, PartialEq)]
+pub struct LsFreshness {
+    pub refreshed_at: Option<DateTime<Utc>>,
+    pub attempted_at: Option<DateTime<Utc>>,
+}
+
+impl LsFreshness {
+    pub fn newer_than(&self, other: &LsFreshness) -> bool {
+        self.refreshed_at > other.refreshed_at || self.attempted_at > other.attempted_at
+    }
+
+    pub fn latest(self, other: LsFreshness) -> LsFreshness {
+        LsFreshness {
+            refreshed_at: self.refreshed_at.max(other.refreshed_at),
+            attempted_at: self.attempted_at.max(other.attempted_at),
+        }
+    }
+
+    pub fn refresh_due(&self, now: DateTime<Utc>) -> bool {
+        self.attempted_at.is_none_or(|at| now - at >= Duration::from_std(REFRESH_EVERY).expect("in range"))
+    }
+}
+
 impl LsSummaryResponse {
+    pub fn freshness(&self) -> LsFreshness {
+        LsFreshness { refreshed_at: self.refreshed_at, attempted_at: self.attempted_at }
+    }
+
     /// Data from the newest successful refresh, error from the latest attempt.
     fn absorb(&mut self, other: LsSummaryResponse) {
         if other.refreshed_at > self.refreshed_at {
@@ -87,22 +108,15 @@ impl LsSummaryResponse {
         }
     }
 
-    pub fn newest(found: impl IntoIterator<Item = LsSummaryResponse>) -> LsSummaryResponse {
-        found.into_iter().fold(LsSummaryResponse::default(), |mut newest, other| {
-            newest.refreshing |= other.refreshing;
-            newest.absorb(other);
-            newest
-        })
-    }
-
-    pub fn refresh_due(&self, now: DateTime<Utc>) -> bool {
-        self.attempted_at.is_none_or(|at| now - at >= Duration::from_std(REFRESH_EVERY).expect("in range"))
-    }
 }
 
 impl LsCache {
     pub async fn summary(&self) -> LsSummaryResponse {
         self.inner.read().await.summary.clone()
+    }
+
+    pub async fn freshness(&self) -> LsFreshness {
+        self.inner.read().await.summary.freshness()
     }
 
     pub async fn adopt(&self, newer: LsSummaryResponse) {
@@ -534,7 +548,7 @@ mod tests {
     }
 
     #[test]
-    fn newest_keeps_the_newest_data_and_the_latest_attempts_error() {
+    fn absorbing_keeps_the_newest_data_and_the_latest_attempts_error() {
         let ok = LsSummaryResponse {
             metrics: Some(LsMetrics { mrr_cents: 500, ..Default::default() }),
             refreshed_at: at(3),
@@ -546,19 +560,28 @@ mod tests {
             last_error: Some("LS down".into()),
             ..Default::default()
         };
-        let older = LsSummaryResponse {
+        let mut merged = LsSummaryResponse {
             metrics: Some(LsMetrics { mrr_cents: 100, ..Default::default() }),
             refreshed_at: at(9),
             attempted_at: at(9),
             ..Default::default()
         };
 
-        let newest = LsSummaryResponse::newest([older, failed, ok.clone()]);
-        assert_eq!(newest.metrics.as_ref().map(|m| m.mrr_cents), Some(500));
-        assert_eq!(newest.refreshed_at, ok.refreshed_at);
-        assert_eq!(newest.last_error.as_deref(), Some("LS down"));
-        assert!(!newest.refresh_due(Utc::now()));
-        assert!(LsSummaryResponse::default().refresh_due(Utc::now()));
-        assert!(ok.refresh_due(Utc::now() + Duration::minutes(3)));
+        merged.absorb(failed.clone());
+        merged.absorb(ok.clone());
+        assert_eq!(merged.metrics.as_ref().map(|m| m.mrr_cents), Some(500));
+        assert_eq!(merged.refreshed_at, ok.refreshed_at);
+        assert_eq!(merged.last_error.as_deref(), Some("LS down"));
+        assert_eq!(merged.freshness(), ok.freshness().latest(failed.freshness()));
+        assert!(failed.freshness().newer_than(&ok.freshness()));
+        assert!(!ok.freshness().newer_than(&merged.freshness()));
+    }
+
+    #[test]
+    fn a_refresh_is_due_five_minutes_after_the_latest_attempt() {
+        let now = Utc::now();
+        assert!(LsFreshness::default().refresh_due(now));
+        assert!(!LsFreshness { refreshed_at: None, attempted_at: at(4) }.refresh_due(now));
+        assert!(LsFreshness { refreshed_at: at(6), attempted_at: at(6) }.refresh_due(now));
     }
 }

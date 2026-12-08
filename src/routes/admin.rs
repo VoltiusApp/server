@@ -51,14 +51,13 @@ pub struct LsSummaryQuery {
 }
 
 pub async fn get_lemonsqueezy_summary(
-    State(pool): State<PgPool>,
     Extension(peers): Extension<Peers>,
     Query(q): Query<LsSummaryQuery>,
 ) -> Json<LsSummaryResponse> {
     if q.refresh.unwrap_or(false) {
         let _ = peers.ls.refresh().await;
     }
-    Json(peers.newest_ls(&pool).await)
+    Json(peers.ls.summary().await)
 }
 
 // ─── Instances ────────────────────────────────────────────────────────────────

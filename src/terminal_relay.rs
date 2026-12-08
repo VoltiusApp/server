@@ -162,13 +162,8 @@ pub async fn relay(mut client: WebSocket, who: SocketIdentity, internal_url: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::keyed;
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-
-    fn keyed() -> std::sync::MutexGuard<'static, ()> {
-        let env = crate::test_support::env_lock();
-        crate::test_support::set_jwt_secret();
-        env
-    }
 
     fn someone(session_id: Uuid) -> SocketIdentity {
         SocketIdentity {

@@ -118,7 +118,7 @@ mod tests {
             "build info missing from:\n{body}"
         );
         assert!(
-            body.contains(&format!("instance=\"{}\"", uuid::Uuid::nil())),
+            body.contains(&format!("server_instance=\"{}\"", uuid::Uuid::nil())),
             "instance label missing from:\n{body}"
         );
     }
