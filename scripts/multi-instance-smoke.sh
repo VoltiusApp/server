@@ -164,6 +164,29 @@ check_terminal() {
   fi
 }
 
+check_half_open() {
+  local host guest session since frozen
+  host=$(uuid); guest=$(uuid); session=$(uuid)
+  seed_team "$host" "$guest"
+  sql "INSERT INTO terminal_sessions (id, host_user_id, connection_name, visibility) VALUES ('$session', '$host', 'smoke', 'direct');
+       INSERT INTO terminal_session_invitees (session_id, user_id, invited_by) VALUES ('$session', '$guest', '$host');" >/dev/null
+  client half-open half-open "$session" "$host" "$guest"
+  await_line half-open FLOWING 60 || { fail "sockets that stop answering are dropped (never flowing)"; return; }
+  since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  docker pause "$PROJECT-half-open" >/dev/null
+  frozen=$SECONDS
+  until compose logs --since "$since" server-a server-b 2>&1 | grep -q "WS participant silent"; do
+    [ $((SECONDS - frozen)) -le 90 ] || { compose logs --since "$since" server-a server-b 2>&1 | grep -E "WS|relay|Terminal|warn|WARN" | tail -15; fail "a direct socket that stops answering is dropped within 90 s"; return; }
+    sleep 1
+  done
+  pass "a direct socket that stops answering is dropped after $((SECONDS - frozen)) s"
+  until compose logs --since "$since" server-a server-b 2>&1 | grep -q "Terminal relay closed"; do
+    [ $((SECONDS - frozen)) -le 90 ] || { fail "a relayed socket that stops answering is dropped within 90 s"; return; }
+    sleep 1
+  done
+  pass "a relayed socket that stops answering is dropped after $((SECONDS - frozen)) s"
+}
+
 main() {
   log "image $SERVER_IMAGE, project $PROJECT"
   docker build -q -t "$CLIENT_IMAGE" - >/dev/null <<'DOCKERFILE'
@@ -173,7 +196,7 @@ DOCKERFILE
   compose up -d --wait >/dev/null
   JWT=$(compose exec -T server-a printenv JWT_SECRET)
 
-  for check in check_cross_instance_event check_forwarded_for check_drain_with_stream check_terminal; do
+  for check in ${ONLY:-check_cross_instance_event check_forwarded_for check_drain_with_stream check_half_open check_terminal}; do
     both_ready || { fail "both instances ready before $check"; break; }
     rm -f "$WORK"/*
     "$check"
