@@ -14,7 +14,7 @@ use tokio_tungstenite::tungstenite::{
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::routes::terminal::{bid_restart, end_socket};
+use crate::routes::terminal::{bid_restart, end_socket, SILENCE_LIMIT};
 use crate::shutdown::Drain;
 
 pub const RELAY_HEADER: &str = "x-voltius-relay";
@@ -93,13 +93,14 @@ impl Frame for OwnerMessage {
     }
 }
 
-/// Forwards one direction until a close passes through (its code) or either side fails (`None`).
+/// Forwards one direction until a close passes through (its code), either side fails or `from` is silent for `idle` (`None`).
 async fn pump<In: Frame, Out, E>(
     from: &mut (impl Stream<Item = Result<In, E>> + Unpin),
     to: &mut (impl Sink<Out> + Unpin),
     convert: fn(In) -> Option<Out>,
+    idle: Duration,
 ) -> Option<u16> {
-    while let Some(Ok(frame)) = from.next().await {
+    while let Ok(Some(Ok(frame))) = tokio::time::timeout(idle, from.next()).await {
         let closing = frame.close_code();
         let delivered = match convert(frame) {
             Some(frame) => to.send(frame).await.is_ok(),
@@ -142,8 +143,8 @@ pub async fn relay(mut client: WebSocket, who: SocketIdentity, internal_url: &st
     let (mut owner_tx, mut owner_rx) = upstream.split();
     let ended = tokio::select! {
         () = drain.stopping() => None,
-        code = pump(&mut owner_rx, &mut client_tx, to_client) => Some(code),
-        code = pump(&mut client_rx, &mut owner_tx, to_owner) => Some(code),
+        code = pump(&mut owner_rx, &mut client_tx, to_client, SILENCE_LIMIT) => Some(code),
+        code = pump(&mut client_rx, &mut owner_tx, to_owner, SILENCE_LIMIT) => Some(code),
     };
     let code = match ended {
         Some(code) => code,
@@ -217,5 +218,17 @@ mod tests {
         let id = Uuid::nil();
         assert_eq!(attach_url("http://10.0.0.5:8081/", id), format!("ws://10.0.0.5:8081/internal/terminal/{id}/attach"));
         assert_eq!(attach_url("https://a:8081", id), format!("wss://a:8081/internal/terminal/{id}/attach"));
+    }
+
+    #[tokio::test]
+    async fn a_side_that_goes_silent_ends_the_pump() {
+        let mut silent = futures_util::stream::pending::<Result<ClientMessage, ()>>();
+        let mut sink = futures_util::sink::drain::<OwnerMessage>();
+        let ended = tokio::time::timeout(
+            Duration::from_secs(5),
+            pump(&mut silent, &mut sink, to_owner, Duration::from_millis(30)),
+        )
+        .await;
+        assert_eq!(ended, Ok(None));
     }
 }
