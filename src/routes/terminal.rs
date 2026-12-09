@@ -1628,6 +1628,9 @@ const SERVER_RESTART_FRAME: &str = r#"{"type":"session_ended","reason":"server_r
 const HOST_AWAY_FRAME: &str = r#"{"type":"host_away"}"#;
 const HOST_BACK_FRAME: &str = r#"{"type":"host_back"}"#;
 const SNAPSHOT_REQUEST_FRAME: &str = r#"{"type":"snapshot_request"}"#;
+const PING_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
+// The relay answers the owner's pings itself, so only frames from the client prove it is alive.
+pub(crate) const SILENCE_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 const CLOSE_GONE: u16 = 4404;
 const CLOSE_REFUSED: u16 = 4403;
 
@@ -2006,6 +2009,7 @@ async fn handle_socket(mut socket: WebSocket, who: SocketIdentity, owner: Sessio
         tokio::spawn(async move {
             tokio::pin!(stopping);
             tokio::pin!(signed_out);
+            let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + PING_EVERY, PING_EVERY);
             loop {
                 tokio::select! {
                     biased;
@@ -2024,6 +2028,11 @@ async fn handle_socket(mut socket: WebSocket, who: SocketIdentity, owner: Sessio
                         if let Some(Admission { authorized: false, removed, .. }) = admission {
                             info!(session_id = %session_id, user_id = %user_id, removed, "WS participant lost access");
                             end_socket(&mut ws_sender, Some(if removed { REMOVED_FRAME } else { ACCESS_REVOKED_FRAME }), None).await;
+                            break;
+                        }
+                    }
+                    _ = ping.tick() => {
+                        if ws_sender.send(Message::Ping(Vec::new())).await.is_err() {
                             break;
                         }
                     }
@@ -2050,7 +2059,13 @@ async fn handle_socket(mut socket: WebSocket, who: SocketIdentity, owner: Sessio
 
     loop {
         let msg = tokio::select! {
-            msg = ws_receiver.next() => msg,
+            msg = tokio::time::timeout(SILENCE_LIMIT, ws_receiver.next()) => match msg {
+                Ok(msg) => msg,
+                Err(_) => {
+                    info!(session_id = %session_id, user_id = %user_id, "WS participant silent; dropping");
+                    break;
+                }
+            },
             _ = &mut send_task => break,
             Ok(()) = removal_rx.changed() => {
                 if manager.sessions.lock().await.get(&session_id).is_some_and(|s| s.removed.contains(&user_id)) {
