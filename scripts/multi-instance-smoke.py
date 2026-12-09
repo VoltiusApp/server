@@ -250,7 +250,15 @@ async def terminal(session, host_user, guest_user):
     await signal("owner-killed")
 
 
-COMMANDS = {"cross": cross, "forwarded": forwarded, "drain-sse": drain_sse, "terminal": terminal}
+async def half_open(session, host_user, guest_user):
+    host = await join(A, session, host_user)
+    guest = await join(B, session, guest_user)
+    await output(host, guest, "before-the-freeze")
+    say("FLOWING")
+    await asyncio.sleep(300)
+
+
+COMMANDS = {"cross": cross, "forwarded": forwarded, "drain-sse": drain_sse, "terminal": terminal, "half-open": half_open}
 
 if __name__ == "__main__":
     command, *args = sys.argv[1:]

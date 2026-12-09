@@ -2057,10 +2057,14 @@ async fn handle_socket(mut socket: WebSocket, who: SocketIdentity, owner: Sessio
         })
     };
 
+    let mut heard = tokio::time::Instant::now();
     loop {
         let msg = tokio::select! {
-            msg = tokio::time::timeout(SILENCE_LIMIT, ws_receiver.next()) => match msg {
-                Ok(msg) => msg,
+            msg = tokio::time::timeout_at(heard + SILENCE_LIMIT, ws_receiver.next()) => match msg {
+                Ok(msg) => {
+                    heard = tokio::time::Instant::now();
+                    msg
+                }
                 Err(_) => {
                     info!(session_id = %session_id, user_id = %user_id, "WS participant silent; dropping");
                     break;
