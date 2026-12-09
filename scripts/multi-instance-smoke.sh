@@ -165,7 +165,7 @@ check_terminal() {
 }
 
 check_half_open() {
-  local host guest session since frozen
+  local host guest session since logs
   host=$(uuid); guest=$(uuid); session=$(uuid)
   seed_team "$host" "$guest"
   sql "INSERT INTO terminal_sessions (id, host_user_id, connection_name, visibility) VALUES ('$session', '$host', 'smoke', 'direct');
@@ -174,17 +174,19 @@ check_half_open() {
   await_line half-open FLOWING 60 || { fail "sockets that stop answering are dropped (never flowing)"; return; }
   since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   docker pause "$PROJECT-half-open" >/dev/null
-  frozen=$SECONDS
-  until compose logs --since "$since" server-a server-b 2>&1 | grep -q "WS participant silent"; do
-    [ $((SECONDS - frozen)) -le 90 ] || { compose logs --since "$since" server-a server-b 2>&1 | grep -E "WS|relay|Terminal|warn|WARN" | tail -15; fail "a direct socket that stops answering is dropped within 90 s"; return; }
-    sleep 1
-  done
-  pass "a direct socket that stops answering is dropped after $((SECONDS - frozen)) s"
-  until compose logs --since "$since" server-a server-b 2>&1 | grep -q "Terminal relay closed"; do
-    [ $((SECONDS - frozen)) -le 90 ] || { fail "a relayed socket that stops answering is dropped within 90 s"; return; }
-    sleep 1
-  done
-  pass "a relayed socket that stops answering is dropped after $((SECONDS - frozen)) s"
+  sleep 75
+  logs=$(compose logs --since "$since" server-a server-b 2>&1)
+  if grep -q "WS participant silent" <<<"$logs"; then
+    pass "a direct socket that stops answering is dropped within 75 s"
+  else
+    grep -E "WS|Terminal" <<<"$logs" | tail -15
+    fail "a direct socket that stops answering is dropped within 75 s"
+  fi
+  if grep -q "Terminal relay closed" <<<"$logs"; then
+    pass "a relayed socket that stops answering is dropped within 75 s"
+  else
+    fail "a relayed socket that stops answering is dropped within 75 s"
+  fi
 }
 
 main() {
