@@ -55,7 +55,7 @@ Owner picked A on 2026-12-13.
 
 ### 5.1 Storage
 New table `sync_blob_versions` (next free migration number at implementation time):
-- `id uuid pk`, `user_id uuid not null references users(id) on delete cascade`, `device_id text not null`, `blob bytea not null`, `metadata jsonb not null`, `size_bytes int not null`, `captured_at timestamptz not null default now()`, `reason text not null default 'auto'` (`'auto' | 'pre_restore'`).
+- `id uuid pk`, `user_id uuid not null references users(id) on delete cascade`, `device_id text not null`, `blob bytea not null`, `metadata jsonb not null`, `size_bytes int not null`, `captured_at timestamptz not null` (when that state was live: the copied row's `updated_at`), `created_at timestamptz not null default now()` (when the server saved it; drives the hourly rule), `reason text not null default 'auto'` (`'auto' | 'pre_restore'`).
 - Index `(user_id, captured_at desc)`.
 
 ### 5.2 Capturing versions
