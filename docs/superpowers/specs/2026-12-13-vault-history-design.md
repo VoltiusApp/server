@@ -66,13 +66,13 @@ A version is the vault **as it was before a change**, so the last good state sur
 - Versions are only captured for uploads that pass the existing Pro tier check (blob routes are already Pro-only), so no extra gating is needed here.
 
 ### 5.3 Retention
-Added to the daily retention job (under `jobs::exclusive`):
+Run at startup and in the daily retention job (both under `jobs::exclusive`):
 - Delete versions older than 30 days.
 - For `auto` versions older than 24 h: keep only the newest per user per UTC day (the vault as it was at the end of that day).
-- `pre_restore` versions are never thinned by day (only the newest 10 per user are kept): they live the full 30 days, so a restore stays undoable for the whole history window.
+- `pre_restore` versions are never thinned by day (only the newest 10 per user are kept): they live up to 30 days, so a restore stays undoable for the history window.
 - Configurable through env (`VAULT_HISTORY_DAYS`, default 30), like `SYNC_BLOB_RETENTION_DAYS`.
 
-Cost: at most ~54 versions per user × ~74 KB ≈ 4 MB per Pro user; negligible at current scale. Admin storage metrics should count the new table.
+Cost: at most ~64 versions per user (54 auto + 10 pre_restore) × ~74 KB ≈ 4 MB per Pro user; negligible at current scale. Admin storage metrics should count the new table.
 
 ### 5.4 Routes (Pro-only, same middleware stack as blob routes)
 - `GET /v1/sync/versions` → `{ "versions": [{ id, captured_at, device_id, metadata, size_bytes, reason }] }`, newest first. Metadata only, no blob.
