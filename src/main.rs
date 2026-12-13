@@ -131,6 +131,13 @@ async fn expire_and_purge(pool: &sqlx::PgPool, user_purge_grace_days: i64) {
     purge_soft_deleted_users(pool, user_purge_grace_days).await;
 }
 
+async fn prune_vault_history(pool: &sqlx::PgPool, vault_history_days: i64) {
+    match vault_history::prune(pool, vault_history_days).await {
+        Ok(n) => tracing::info!(deleted = n, retention_days = vault_history_days, "Vault history prune completed"),
+        Err(e) => tracing::error!(error = %e, "Vault history prune failed"),
+    }
+}
+
 async fn run_daily_retention(
     pool: &sqlx::PgPool,
     sync_blob_retention_days: i64,
@@ -168,10 +175,7 @@ async fn run_daily_retention(
         Err(e) => tracing::error!(error = %e, "Stale sync blob cleanup failed"),
     }
 
-    match vault_history::prune(pool, vault_history_days).await {
-        Ok(n) => tracing::info!(deleted = n, retention_days = vault_history_days, "Vault history prune completed"),
-        Err(e) => tracing::error!(error = %e, "Vault history prune failed"),
-    }
+    prune_vault_history(pool, vault_history_days).await;
 
     match object_authz::sweep_unattached_rule_sets(pool).await {
         Ok(n) => tracing::info!(deleted = n, "Unattached rule set sweep completed"),
@@ -254,8 +258,9 @@ async fn main() {
     );
     // Expire lapsed trials immediately on boot so the DB and admin metrics are
     // truthful right after deploy, then keep them so via the daily sweep below.
-    jobs::exclusive(&retention_pool, jobs::Job::Daily, || {
-        expire_and_purge(&retention_pool, user_purge_grace_days)
+    jobs::exclusive(&retention_pool, jobs::Job::Daily, || async {
+        expire_and_purge(&retention_pool, user_purge_grace_days).await;
+        prune_vault_history(&retention_pool, vault_history_days).await;
     })
     .await;
     tokio::spawn(async move {

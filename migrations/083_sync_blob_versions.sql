@@ -7,7 +7,7 @@ CREATE TABLE sync_blob_versions (
     size_bytes  int NOT NULL,
     captured_at timestamptz NOT NULL,
     created_at  timestamptz NOT NULL DEFAULT now(),
-    reason      text NOT NULL CHECK (reason IN ('auto', 'pre_restore'))
+    reason      text NOT NULL DEFAULT 'auto' CHECK (reason IN ('auto', 'pre_restore'))
 );
 
 CREATE INDEX idx_sync_blob_versions_user_captured ON sync_blob_versions (user_id, captured_at DESC);

@@ -1,6 +1,20 @@
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
+const PRE_RESTORE_PER_DAY: i64 = 5;
+const PRE_RESTORE_KEPT: i64 = 10;
+
+pub fn history_days() -> i64 {
+    static DAYS: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *DAYS.get_or_init(|| {
+        std::env::var("VAULT_HISTORY_DAYS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|d| *d > 0)
+            .unwrap_or(30)
+    })
+}
+
 /// Saves the device's live row as a version before an upload replaces it.
 /// Must run in the same transaction as the upsert.
 pub async fn capture_before_put(
@@ -8,6 +22,7 @@ pub async fn capture_before_put(
     user_id: Uuid,
     device_id: &str,
     snapshot_before: bool,
+    history_days: i64,
 ) -> sqlx::Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('vault_history:' || $1::text))")
         .bind(user_id)
@@ -15,17 +30,32 @@ pub async fn capture_before_put(
         .await?;
 
     let live: Option<(bool,)> = sqlx::query_as(
-        "SELECT true FROM sync_blobs WHERE user_id = $1 AND device_id = $2 FOR UPDATE",
+        "SELECT updated_at < now() - ($3 * INTERVAL '1 day') FROM sync_blobs WHERE user_id = $1 AND device_id = $2 FOR UPDATE",
     )
     .bind(user_id)
     .bind(device_id)
+    .bind(history_days)
     .fetch_optional(&mut *tx)
     .await?;
-    if live.is_none() {
+    let Some((stale,)) = live else {
+        return Ok(());
+    };
+
+    let pre_restore = snapshot_before && {
+        let recent: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sync_blob_versions \
+             WHERE user_id = $1 AND reason = 'pre_restore' AND created_at > now() - interval '24 hours'",
+        )
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        recent < PRE_RESTORE_PER_DAY
+    };
+    if stale && !pre_restore {
         return Ok(());
     }
 
-    let reason = if snapshot_before { "pre_restore" } else { "auto" };
+    let reason = if pre_restore { "pre_restore" } else { "auto" };
     sqlx::query(
         r#"
         INSERT INTO sync_blob_versions (user_id, device_id, blob, metadata, size_bytes, captured_at, reason)
@@ -34,21 +64,21 @@ pub async fn capture_before_put(
         WHERE user_id = $1 AND device_id = $2
           AND ($4 OR NOT EXISTS (
               SELECT 1 FROM sync_blob_versions
-              WHERE user_id = $1 AND reason = 'auto' AND created_at >= date_trunc('hour', now())
+              WHERE user_id = $1 AND reason = 'auto' AND created_at >= date_trunc('hour', now(), 'UTC')
           ))
         "#,
     )
     .bind(user_id)
     .bind(device_id)
     .bind(reason)
-    .bind(snapshot_before)
+    .bind(pre_restore)
     .execute(&mut *tx)
     .await?;
     Ok(())
 }
 
 /// Expires versions past `days` and thins `auto` ones older than 24 h to the
-/// newest per user per UTC day. `pre_restore` versions are never thinned.
+/// newest per user per UTC day. Only the newest 10 `pre_restore` per user are kept.
 pub async fn prune(pool: &PgPool, days: i64) -> sqlx::Result<u64> {
     let expired = sqlx::query(
         "DELETE FROM sync_blob_versions WHERE captured_at < now() - ($1 * INTERVAL '1 day')",
@@ -74,7 +104,22 @@ pub async fn prune(pool: &PgPool, days: i64) -> sqlx::Result<u64> {
     .execute(pool)
     .await?
     .rows_affected();
-    Ok(expired + thinned)
+    let capped = sqlx::query(
+        r#"
+        DELETE FROM sync_blob_versions
+        WHERE id IN (
+            SELECT id FROM (
+                SELECT id, row_number() OVER (PARTITION BY user_id ORDER BY captured_at DESC, id DESC) AS rn
+                FROM sync_blob_versions WHERE reason = 'pre_restore'
+            ) ranked WHERE rn > $1
+        )
+        "#,
+    )
+    .bind(PRE_RESTORE_KEPT)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(expired + thinned + capped)
 }
 
 #[cfg(test)]
@@ -334,5 +379,60 @@ mod tests {
         super::prune(&pool, 30).await.unwrap();
         assert_eq!(total(&pool, alice).await, 1);
         assert_eq!(total(&pool, bob).await, 1);
+    }
+
+    #[tokio::test]
+    async fn pre_restore_is_capped_at_5_per_24h() {
+        let pool = test_pool_or_skip!();
+        let user = seed_user(&pool).await;
+        put(&pool, user, "a", b"v0", false).await;
+        for i in 0..7 {
+            put(&pool, user, "a", format!("r{i}").as_bytes(), true).await;
+        }
+        assert_eq!(count(&pool, user, "pre_restore").await, 5);
+        assert_eq!(count(&pool, user, "auto").await, 1);
+    }
+
+    #[tokio::test]
+    async fn prune_keeps_only_newest_10_pre_restore_per_user() {
+        let pool = test_pool_or_skip!();
+        let user = seed_user(&pool).await;
+        let other = seed_user(&pool).await;
+        for h in 1..=12 {
+            ins(&pool, user, "pre_restore", &format!("now() - interval '{h} hours'")).await;
+        }
+        ins(&pool, other, "pre_restore", "now() - interval '1 hours'").await;
+        super::prune(&pool, 30).await.unwrap();
+        assert_eq!(count(&pool, user, "pre_restore").await, 10);
+        assert_eq!(count(&pool, other, "pre_restore").await, 1);
+        let oldest: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sync_blob_versions WHERE user_id = $1 AND captured_at < now() - interval '10.5 hours'",
+        )
+        .bind(user)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(oldest, 0);
+    }
+
+    #[tokio::test]
+    async fn stale_device_row_is_not_versioned() {
+        let pool = test_pool_or_skip!();
+        let user = seed_user(&pool).await;
+        put(&pool, user, "a", b"v1", false).await;
+        sqlx::query("UPDATE sync_blobs SET updated_at = now() - interval '45 days' WHERE user_id = $1")
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
+        put(&pool, user, "a", b"v2", false).await;
+        assert_eq!(total(&pool, user).await, 0);
+        sqlx::query("UPDATE sync_blobs SET updated_at = now() - interval '45 days' WHERE user_id = $1")
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
+        put(&pool, user, "a", b"v3", true).await;
+        assert_eq!(count(&pool, user, "pre_restore").await, 1);
     }
 }

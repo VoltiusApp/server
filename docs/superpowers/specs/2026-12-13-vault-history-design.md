@@ -60,8 +60,8 @@ New table `sync_blob_versions` (next free migration number at implementation tim
 
 ### 5.2 Capturing versions
 A version is the vault **as it was before a change**, so the last good state survives even when the damaging upload is the first one of an hour. In `put_blob`, in the same transaction as the upsert (designer's call, see §8):
-- Before overwriting, if this user has no `auto` version whose `captured_at` falls in the current UTC hour, copy the **uploading device's current live row** (the state it pushed last, `captured_at` = that row's `updated_at`) into `sync_blob_versions` with `reason = 'auto'`. The first ever upload of a device has no previous row and stores nothing.
-- `PutBlobRequest` gets an optional `snapshot_before: bool`. When true, the server copies the uploading device's live row with `reason = 'pre_restore'`, regardless of the hourly rule. The app always pushes its current state with a normal upload first, then sends the restored state with `snapshot_before: true` (two uploads), so the pre-restore version is exactly "my vault right before the restore", including this device's latest edits.
+- Before overwriting, if this user has no `auto` version whose `created_at` (when the server saved it) falls in the current UTC hour, copy the **uploading device's current live row** (the state it pushed last, `captured_at` = that row's `updated_at`) into `sync_blob_versions` with `reason = 'auto'`. The first ever upload of a device has no previous row and stores nothing.
+- `PutBlobRequest` gets an optional `snapshot_before: bool`. When true, the server copies the uploading device's live row with `reason = 'pre_restore'`, regardless of the hourly rule, but capped at 5 per user per 24 h (beyond that the upload follows the normal auto rule); prune keeps the newest 10 `pre_restore` per user. A device whose live row is older than the history window is not versioned as `auto` (it would be pruned at once). The app always pushes its current state with a normal upload first, then sends the restored state with `snapshot_before: true` (two uploads), so the pre-restore version is exactly "my vault right before the restore", including this device's latest edits.
 - Each device pushes only after pulling and merging the other devices' blobs (`syncNow`: `pullAndMerge` then `push`), so a live row is a merged view of the whole personal vault, with one exception handled in §6.4: objects this device excludes from sync are absent from its blob.
 - Versions are only captured for uploads that pass the existing Pro tier check (blob routes are already Pro-only), so no extra gating is needed here.
 
@@ -69,14 +69,14 @@ A version is the vault **as it was before a change**, so the last good state sur
 Added to the daily retention job (under `jobs::exclusive`):
 - Delete versions older than 30 days.
 - For `auto` versions older than 24 h: keep only the newest per user per UTC day (the vault as it was at the end of that day).
-- `pre_restore` versions are never thinned: they live the full 30 days, so a restore stays undoable for the whole history window.
+- `pre_restore` versions are never thinned by day (only the newest 10 per user are kept): they live the full 30 days, so a restore stays undoable for the whole history window.
 - Configurable through env (`VAULT_HISTORY_DAYS`, default 30), like `SYNC_BLOB_RETENTION_DAYS`.
 
 Cost: at most ~54 versions per user × ~74 KB ≈ 4 MB per Pro user; negligible at current scale. Admin storage metrics should count the new table.
 
 ### 5.4 Routes (Pro-only, same middleware stack as blob routes)
-- `GET /v1/sync/versions` → `[{ id, captured_at, device_id, metadata, size_bytes, reason }]`, newest first. Metadata only, no blob.
-- `GET /v1/sync/versions/:id` → `{ blob (base64), metadata, captured_at }`; 404 if not the caller's.
+- `GET /v1/sync/versions` → `{ "versions": [{ id, captured_at, device_id, metadata, size_bytes, reason }] }`, newest first. Metadata only, no blob.
+- `GET /v1/sync/versions/:id` → `{ blob (base64), metadata, captured_at, reason }`; 404 if not the caller's.
 - No delete route this cycle.
 - When a user drops to Free, versions are kept until they expire normally; the routes answer 402 like the other blob routes, and the app shows the upsell (5.5). If they come back to Pro within 30 days, their history is still there.
 

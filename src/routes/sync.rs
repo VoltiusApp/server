@@ -205,7 +205,13 @@ pub async fn put_blob(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
-    crate::vault_history::capture_before_put(&mut tx, auth.0, &body.device_id, body.snapshot_before)
+    crate::vault_history::capture_before_put(
+        &mut tx,
+        auth.0,
+        &body.device_id,
+        body.snapshot_before,
+        crate::vault_history::history_days(),
+    )
         .await
         .map_err(|err| {
             error!(error = %err, user_id = %auth.0, device_id = %body.device_id, "Failed to capture vault version");
@@ -623,6 +629,32 @@ mod authz_tests {
             .body(axum::body::Body::from(body))
             .unwrap();
         app.oneshot(req).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn a_free_user_gets_402_on_the_versions_list() {
+        use tower::ServiceExt;
+        let pool = test_pool_or_skip!();
+        let user = seed_user(&pool).await;
+        let token = crate::auth::jwt::create_access_token(
+            user,
+            crate::auth::jwt::PlanClaims::own("free"),
+            None,
+            false,
+            false,
+            false,
+            true,
+            None,
+        )
+        .unwrap();
+        let limiter = crate::rate_limit::SyncRateLimiter(crate::rate_limit::RateLimiter::new(100, Duration::from_secs(3600)));
+        let app = pro_routes(&pool, limiter, SyncNotifier::new()).with_state(pool.clone());
+        let req = axum::http::Request::builder()
+            .uri("/v1/sync/versions")
+            .header("authorization", format!("Bearer {token}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::PAYMENT_REQUIRED);
     }
 
     #[tokio::test]
