@@ -1,4 +1,4 @@
-use sqlx::PgConnection;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 /// Saves the device's live row as a version before an upload replaces it.
@@ -45,6 +45,36 @@ pub async fn capture_before_put(
     .execute(&mut *tx)
     .await?;
     Ok(())
+}
+
+/// Expires versions past `days` and thins `auto` ones older than 24 h to the
+/// newest per user per UTC day. `pre_restore` versions are never thinned.
+pub async fn prune(pool: &PgPool, days: i64) -> sqlx::Result<u64> {
+    let expired = sqlx::query(
+        "DELETE FROM sync_blob_versions WHERE captured_at < now() - ($1 * INTERVAL '1 day')",
+    )
+    .bind(days)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    let thinned = sqlx::query(
+        r#"
+        DELETE FROM sync_blob_versions v
+        WHERE v.reason = 'auto'
+          AND v.captured_at < now() - interval '24 hours'
+          AND EXISTS (
+              SELECT 1 FROM sync_blob_versions n
+              WHERE n.user_id = v.user_id
+                AND n.reason = 'auto'
+                AND date_trunc('day', n.captured_at, 'UTC') = date_trunc('day', v.captured_at, 'UTC')
+                AND (n.captured_at, n.id) > (v.captured_at, v.id)
+          )
+        "#,
+    )
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(expired + thinned)
 }
 
 #[cfg(test)]
@@ -185,5 +215,124 @@ mod tests {
                 .unwrap();
             assert_eq!(blobs, vec![expected.to_vec()]);
         }
+    }
+
+    async fn ins(pool: &PgPool, user: Uuid, reason: &str, captured: &str) {
+        sqlx::query(&format!(
+            "INSERT INTO sync_blob_versions (user_id, device_id, blob, metadata, size_bytes, captured_at, reason) \
+             VALUES ($1, 'a', 'x', '{{}}', 1, {captured}, $2)"
+        ))
+        .bind(user)
+        .bind(reason)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    const DAY3: &str = "date_trunc('day', now() - interval '3 days', 'UTC')";
+
+    async fn at_day3(pool: &PgPool, user: Uuid, reason: &str, hour: i32) {
+        sqlx::query(&format!(
+            "INSERT INTO sync_blob_versions (user_id, device_id, blob, metadata, size_bytes, captured_at, reason) \
+             VALUES ($1, 'a', 'x', '{{}}', 1, {DAY3} + make_interval(hours => $2), $3)"
+        ))
+        .bind(user)
+        .bind(hour)
+        .bind(reason)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn total(pool: &PgPool, user: Uuid) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM sync_blob_versions WHERE user_id = $1")
+            .bind(user)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn prune_deletes_versions_past_the_window() {
+        let pool = test_pool_or_skip!();
+        let user = seed_user(&pool).await;
+        for r in ["auto", "pre_restore"] {
+            sqlx::query(
+                "INSERT INTO sync_blob_versions (user_id, device_id, blob, metadata, size_bytes, captured_at, reason) \
+                 VALUES ($1, 'a', 'x', '{}', 1, now() - interval '31 days', $2), ($1, 'a', 'x', '{}', 1, now() - interval '29 days', $2)",
+            )
+            .bind(user)
+            .bind(r)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        super::prune(&pool, 30).await.unwrap();
+        assert_eq!(count(&pool, user, "pre_restore").await, 1);
+        assert_eq!(count(&pool, user, "auto").await, 1);
+        let old: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sync_blob_versions WHERE user_id = $1 AND captured_at < now() - interval '30 days'",
+        )
+        .bind(user)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(old, 0);
+    }
+
+    #[tokio::test]
+    async fn prune_keeps_every_auto_version_of_the_last_24h() {
+        let pool = test_pool_or_skip!();
+        let user = seed_user(&pool).await;
+        for h in [1, 5, 9, 14, 23] {
+            ins(&pool, user, "auto", &format!("now() - interval '{h} hours'")).await;
+        }
+        super::prune(&pool, 30).await.unwrap();
+        assert_eq!(total(&pool, user).await, 5);
+    }
+
+    #[tokio::test]
+    async fn prune_keeps_the_newest_auto_per_utc_day_after_24h() {
+        let pool = test_pool_or_skip!();
+        let user = seed_user(&pool).await;
+        for h in [8, 12, 21] {
+            at_day3(&pool, user, "auto", h).await;
+        }
+        super::prune(&pool, 30).await.unwrap();
+        let hours: Vec<f64> = sqlx::query_scalar(&format!(
+            "SELECT extract(hour from captured_at at time zone 'UTC')::float8 FROM sync_blob_versions WHERE user_id = $1 AND captured_at >= {DAY3}"
+        ))
+        .bind(user)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(hours, vec![21.0]);
+        assert_eq!(total(&pool, user).await, 1);
+    }
+
+    #[tokio::test]
+    async fn prune_never_thins_pre_restore() {
+        let pool = test_pool_or_skip!();
+        let user = seed_user(&pool).await;
+        at_day3(&pool, user, "pre_restore", 8).await;
+        at_day3(&pool, user, "pre_restore", 12).await;
+        at_day3(&pool, user, "auto", 18).await;
+        super::prune(&pool, 30).await.unwrap();
+        assert_eq!(total(&pool, user).await, 3);
+    }
+
+    #[tokio::test]
+    async fn prune_is_per_user() {
+        let pool = test_pool_or_skip!();
+        let alice = seed_user(&pool).await;
+        let bob = seed_user(&pool).await;
+        for u in [alice, bob] {
+            for h in [8, 20] {
+                at_day3(&pool, u, "auto", h).await;
+            }
+        }
+        super::prune(&pool, 30).await.unwrap();
+        assert_eq!(total(&pool, alice).await, 1);
+        assert_eq!(total(&pool, bob).await, 1);
     }
 }

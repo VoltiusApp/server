@@ -267,7 +267,8 @@ pub async fn get_overview(State(pool): State<PgPool>) -> Result<Json<OverviewRes
 
     // ── Storage ──────────────────────────────────────────────────────────────
     let blob_row = sqlx::query_as::<_, (Option<f64>,)>(
-        "SELECT SUM(size_bytes)::float8 / 1073741824.0 FROM sync_blobs",
+        "SELECT ((SELECT COALESCE(SUM(size_bytes), 0) FROM sync_blobs)
+               + (SELECT COALESCE(SUM(size_bytes), 0) FROM sync_blob_versions))::float8 / 1073741824.0",
     )
     .fetch_one(&pool)
     .await
