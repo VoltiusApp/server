@@ -24,6 +24,7 @@ mod session_grants;
 mod team_authority;
 mod team_join_grants;
 mod team_plan;
+mod vault_history;
 mod team_policy;
 mod trials;
 mod vault_key_exposure;

@@ -95,6 +95,8 @@ pub struct PutBlobRequest {
     pub device_id: String,
     pub blob: String, // base64
     pub metadata: serde_json::Value,
+    #[serde(default)]
+    pub snapshot_before: bool,
 }
 
 #[derive(Serialize)]
@@ -128,6 +130,18 @@ pub async fn put_blob(
 
     let size_bytes = blob_bytes.len() as i32;
 
+    let mut tx = pool.begin().await.map_err(|err| {
+        error!(error = %err, user_id = %auth.0, "Failed to begin sync blob transaction");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+
+    crate::vault_history::capture_before_put(&mut tx, auth.0, &body.device_id, body.snapshot_before)
+        .await
+        .map_err(|err| {
+            error!(error = %err, user_id = %auth.0, device_id = %body.device_id, "Failed to capture vault version");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+
     let row = sqlx::query_as::<_, (DateTime<Utc>,)>(
         r#"
         INSERT INTO sync_blobs (user_id, device_id, blob, metadata, size_bytes)
@@ -143,10 +157,15 @@ pub async fn put_blob(
     .bind(&blob_bytes)
     .bind(&body.metadata)
     .bind(size_bytes)
-    .fetch_one(&pool)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|err| {
         error!(error = %err, user_id = %auth.0, device_id = %body.device_id, "Failed to upsert sync blob");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+
+    tx.commit().await.map_err(|err| {
+        error!(error = %err, user_id = %auth.0, device_id = %body.device_id, "Failed to commit sync blob");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
@@ -406,6 +425,7 @@ mod authz_tests {
                 device_id: "shared-name".into(),
                 blob: b64(b"bob-secret"),
                 metadata: serde_json::json!({}),
+                snapshot_before: false,
             }),
         ).await.unwrap();
 
@@ -432,6 +452,7 @@ mod authz_tests {
                 device_id: "d1".into(),
                 blob: "!!!not-base64!!!".into(),
                 metadata: serde_json::json!({}),
+                snapshot_before: false,
             }),
         ).await;
 
@@ -502,6 +523,7 @@ mod authz_tests {
                 device_id: "dev-x".into(),
                 blob: b64(b"payload"),
                 metadata: serde_json::json!({"os": "linux"}),
+                snapshot_before: false,
             }),
         ).await.unwrap();
 
