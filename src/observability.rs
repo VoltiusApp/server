@@ -67,6 +67,13 @@ pub async fn refresh_storage_gauge(pool: &sqlx::PgPool) {
         Ok(bytes) => metrics::gauge!("voltius_sync_blobs_bytes").set(bytes as f64),
         Err(e) => tracing::error!(error = %e, "sync_blobs size query failed"),
     }
+    match sqlx::query_scalar::<_, i64>("SELECT pg_total_relation_size('sync_blob_versions')")
+        .fetch_one(pool)
+        .await
+    {
+        Ok(bytes) => metrics::gauge!("voltius_sync_blob_versions_bytes").set(bytes as f64),
+        Err(e) => tracing::error!(error = %e, "sync_blob_versions size query failed"),
+    }
 }
 
 pub fn spawn_storage_refresher(pool: sqlx::PgPool) {
@@ -281,6 +288,10 @@ mod tests {
         assert!(
             rendered.contains("voltius_sync_blobs_bytes"),
             "storage gauge missing from:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("voltius_sync_blob_versions_bytes"),
+            "versions gauge missing from:\n{rendered}"
         );
     }
 }

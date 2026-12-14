@@ -28,6 +28,8 @@ pub fn pro_routes(pool: &PgPool, limiter: crate::rate_limit::SyncRateLimiter, no
     Router::new()
         .route("/v1/sync/blob", get(get_blob))
         .route("/v1/sync/blob", put(put_blob).layer(DefaultBodyLimit::max(MAX_PUT_BODY)))
+        .route("/v1/sync/versions", get(list_versions))
+        .route("/v1/sync/versions/:id", get(get_version))
         .layer(middleware::from_fn(crate::auth::require_pro))
         .layer(middleware::from_fn(crate::rate_limit::sync_rate_limit))
         .layer(Extension(limiter))
@@ -88,6 +90,74 @@ pub async fn get_blob(
     }))
 }
 
+// ─── Versions ────────────────────────────────────────────────────────────────
+
+#[derive(Serialize, sqlx::FromRow)]
+pub struct VersionSummary {
+    pub id: Uuid,
+    pub captured_at: DateTime<Utc>,
+    pub device_id: String,
+    pub metadata: serde_json::Value,
+    pub size_bytes: i32,
+    pub reason: String,
+}
+
+#[derive(Serialize)]
+pub struct VersionList {
+    pub versions: Vec<VersionSummary>,
+}
+
+pub async fn list_versions(
+    State(pool): State<PgPool>,
+    Extension(auth): Extension<AuthUser>,
+) -> Result<Json<VersionList>, StatusCode> {
+    let versions = sqlx::query_as::<_, VersionSummary>(
+        "SELECT id, captured_at, device_id, metadata, size_bytes, reason \
+         FROM sync_blob_versions WHERE user_id = $1 ORDER BY captured_at DESC",
+    )
+    .bind(auth.0)
+    .fetch_all(&pool)
+    .await
+    .map_err(|err| {
+        error!(error = %err, user_id = %auth.0, "Failed to list vault versions");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    Ok(Json(VersionList { versions }))
+}
+
+#[derive(Serialize)]
+pub struct VersionBlob {
+    pub blob: String, // base64
+    pub metadata: serde_json::Value,
+    pub captured_at: DateTime<Utc>,
+    pub reason: String,
+}
+
+pub async fn get_version(
+    State(pool): State<PgPool>,
+    Extension(auth): Extension<AuthUser>,
+    axum::extract::Path(id): axum::extract::Path<Uuid>,
+) -> Result<Json<VersionBlob>, StatusCode> {
+    let row = sqlx::query_as::<_, (Vec<u8>, serde_json::Value, DateTime<Utc>, String)>(
+        "SELECT blob, metadata, captured_at, reason FROM sync_blob_versions WHERE id = $1 AND user_id = $2",
+    )
+    .bind(id)
+    .bind(auth.0)
+    .fetch_optional(&pool)
+    .await
+    .map_err(|err| {
+        error!(error = %err, user_id = %auth.0, "Failed to fetch vault version");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?
+    .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(VersionBlob {
+        blob: base64::engine::general_purpose::STANDARD.encode(&row.0),
+        metadata: row.1,
+        captured_at: row.2,
+        reason: row.3,
+    }))
+}
+
 // ─── Put blob ────────────────────────────────────────────────────────────────
 
 #[derive(Deserialize)]
@@ -95,6 +165,8 @@ pub struct PutBlobRequest {
     pub device_id: String,
     pub blob: String, // base64
     pub metadata: serde_json::Value,
+    #[serde(default)]
+    pub snapshot_before: bool,
 }
 
 #[derive(Serialize)]
@@ -128,6 +200,24 @@ pub async fn put_blob(
 
     let size_bytes = blob_bytes.len() as i32;
 
+    let mut tx = pool.begin().await.map_err(|err| {
+        error!(error = %err, user_id = %auth.0, "Failed to begin sync blob transaction");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+
+    crate::vault_history::capture_before_put(
+        &mut tx,
+        auth.0,
+        &body.device_id,
+        body.snapshot_before,
+        crate::vault_history::history_days(),
+    )
+        .await
+        .map_err(|err| {
+            error!(error = %err, user_id = %auth.0, device_id = %body.device_id, "Failed to capture vault version");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+
     let row = sqlx::query_as::<_, (DateTime<Utc>,)>(
         r#"
         INSERT INTO sync_blobs (user_id, device_id, blob, metadata, size_bytes)
@@ -143,10 +233,15 @@ pub async fn put_blob(
     .bind(&blob_bytes)
     .bind(&body.metadata)
     .bind(size_bytes)
-    .fetch_one(&pool)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|err| {
         error!(error = %err, user_id = %auth.0, device_id = %body.device_id, "Failed to upsert sync blob");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+
+    tx.commit().await.map_err(|err| {
+        error!(error = %err, user_id = %auth.0, device_id = %body.device_id, "Failed to commit sync blob");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
@@ -377,6 +472,75 @@ mod authz_tests {
         base64::engine::general_purpose::STANDARD.encode(bytes)
     }
 
+    async fn insert_version(pool: &PgPool, user: Uuid, bytes: &[u8], at: &str, reason: &str) -> Uuid {
+        sqlx::query_scalar(
+            "INSERT INTO sync_blob_versions (user_id, device_id, blob, metadata, size_bytes, captured_at, reason) \
+             VALUES ($1, 'd', $2, '{\"k\":1}', $3, $4::timestamptz, $5) RETURNING id",
+        )
+        .bind(user)
+        .bind(bytes)
+        .bind(bytes.len() as i32)
+        .bind(at)
+        .bind(reason)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn list_versions_newest_first_without_blobs() {
+        let pool = test_pool_or_skip!();
+        let user = seed_user(&pool).await;
+        let old = insert_version(&pool, user, b"old", "2026-01-01T10:00:00Z", "auto").await;
+        let new = insert_version(&pool, user, b"newer", "2026-01-02T10:00:00Z", "pre_restore").await;
+
+        let Json(res) = list_versions(State(pool.clone()), Extension(AuthUser(user))).await.unwrap();
+        let json = serde_json::to_value(&res).unwrap();
+        assert!(!json.to_string().contains("\"blob\""));
+        let v = json["versions"].as_array().unwrap();
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0]["id"], new.to_string());
+        assert_eq!(v[0]["reason"], "pre_restore");
+        assert_eq!(v[0]["size_bytes"], 5);
+        assert_eq!(v[0]["device_id"], "d");
+        assert_eq!(v[0]["metadata"]["k"], 1);
+        assert_eq!(v[1]["id"], old.to_string());
+        assert!(v[0]["captured_at"].as_str().unwrap().starts_with("2026-01-02T10:00:00"));
+    }
+
+    #[tokio::test]
+    async fn get_version_returns_the_bytes() {
+        let pool = test_pool_or_skip!();
+        let user = seed_user(&pool).await;
+        let id = insert_version(&pool, user, b"vault-bytes", "2026-01-01T10:00:00Z", "auto").await;
+
+        let Json(res) = get_version(State(pool.clone()), Extension(AuthUser(user)), axum::extract::Path(id)).await.unwrap();
+        assert_eq!(res.blob, b64(b"vault-bytes"));
+        assert_eq!(res.reason, "auto");
+        assert_eq!(res.metadata["k"], 1);
+    }
+
+    #[tokio::test]
+    async fn get_version_of_another_user_is_404() {
+        let pool = test_pool_or_skip!();
+        let alice = seed_user(&pool).await;
+        let bob = seed_user(&pool).await;
+        let id = insert_version(&pool, bob, b"bob-secret", "2026-01-01T10:00:00Z", "auto").await;
+
+        let res = get_version(State(pool.clone()), Extension(AuthUser(alice)), axum::extract::Path(id)).await;
+        assert!(matches!(res, Err(StatusCode::NOT_FOUND)));
+        let Json(list) = list_versions(State(pool.clone()), Extension(AuthUser(alice))).await.unwrap();
+        assert!(list.versions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_version_unknown_id_is_404() {
+        let pool = test_pool_or_skip!();
+        let user = seed_user(&pool).await;
+        let res = get_version(State(pool.clone()), Extension(AuthUser(user)), axum::extract::Path(Uuid::new_v4())).await;
+        assert!(matches!(res, Err(StatusCode::NOT_FOUND)));
+    }
+
     #[tokio::test]
     async fn get_blob_not_found_when_absent() {
         let pool = test_pool_or_skip!();
@@ -406,6 +570,7 @@ mod authz_tests {
                 device_id: "shared-name".into(),
                 blob: b64(b"bob-secret"),
                 metadata: serde_json::json!({}),
+                snapshot_before: false,
             }),
         ).await.unwrap();
 
@@ -432,6 +597,7 @@ mod authz_tests {
                 device_id: "d1".into(),
                 blob: "!!!not-base64!!!".into(),
                 metadata: serde_json::json!({}),
+                snapshot_before: false,
             }),
         ).await;
 
@@ -463,6 +629,32 @@ mod authz_tests {
             .body(axum::body::Body::from(body))
             .unwrap();
         app.oneshot(req).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn a_free_user_gets_402_on_the_versions_list() {
+        use tower::ServiceExt;
+        let pool = test_pool_or_skip!();
+        let user = seed_user(&pool).await;
+        let token = crate::auth::jwt::create_access_token(
+            user,
+            crate::auth::jwt::PlanClaims::own("free"),
+            None,
+            false,
+            false,
+            false,
+            true,
+            None,
+        )
+        .unwrap();
+        let limiter = crate::rate_limit::SyncRateLimiter(crate::rate_limit::RateLimiter::new(100, Duration::from_secs(3600)));
+        let app = pro_routes(&pool, limiter, SyncNotifier::new()).with_state(pool.clone());
+        let req = axum::http::Request::builder()
+            .uri("/v1/sync/versions")
+            .header("authorization", format!("Bearer {token}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::PAYMENT_REQUIRED);
     }
 
     #[tokio::test]
@@ -502,6 +694,7 @@ mod authz_tests {
                 device_id: "dev-x".into(),
                 blob: b64(b"payload"),
                 metadata: serde_json::json!({"os": "linux"}),
+                snapshot_before: false,
             }),
         ).await.unwrap();
 
