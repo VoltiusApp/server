@@ -450,6 +450,9 @@ pub(crate) mod tests {
         assert_eq!((api_key.as_str(), from.as_str()), ("re_x", "Voltius <noreply@voltius.app>"));
         let Ok(Transport::Resend { from, .. }) = parse(&[("RESEND_API_KEY", "re_x"), ("RESEND_FROM", "A <a@b.c>")]) else { panic!() };
         assert_eq!(from, "A <a@b.c>");
+        // compose.yml passes RESEND_FROM as "" when it is unset.
+        let Ok(Transport::Resend { from, .. }) = parse(&[("RESEND_API_KEY", "re_x"), ("RESEND_FROM", "")]) else { panic!() };
+        assert_eq!(from, "Voltius <noreply@voltius.app>");
     }
 
     #[test]

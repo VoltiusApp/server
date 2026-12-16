@@ -47,8 +47,9 @@ services:
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}
       SMTP_FROM: ${SMTP_FROM:-}
       SMTP_TIMEOUT_SECS: ${SMTP_TIMEOUT_SECS:-}
+      # Empty means unset, so the server's default applies and the dashboard can change it.
+      RESEND_FROM: ${RESEND_FROM:-}
       # The server treats an empty string as a value, so these carry its defaults.
-      RESEND_FROM: ${RESEND_FROM:-Voltius <noreply@voltius.app>}
       RESEND_LOGO_URL: ${RESEND_LOGO_URL:-https://voltius.app/logo.png}
       VOLTIUS_APP_URL: ${VOLTIUS_APP_URL:-https://app.voltius.app}
       VOLTIUS_MARKETING_URL: ${VOLTIUS_MARKETING_URL:-https://voltius.app}
