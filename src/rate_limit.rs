@@ -17,10 +17,81 @@ pub const DURABLE_WINDOW_MAX: Duration = Duration::from_secs(86_400);
 pub const SHARED_WINDOW_MAX: Duration = Duration::from_secs(3600);
 const SHARED_CHECK_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// The limits an operator can set, with what applies when nothing is set.
+const CONFIGURED: &[(Setting, usize)] = &[
+    (Setting::AuthRateLimit, 10),
+    (Setting::RegisterRateLimit, 20),
+    (Setting::SyncRateLimit, 10000),
+    (Setting::InviteRateLimit, 20),
+    (Setting::WaitlistRateLimit, 10),
+    (Setting::UserSearchRateLimit, 60),
+    (Setting::StrangerKnockRateLimit, 20),
+];
+
+/// Above this a limit stops limiting, and every admitted request is still kept in memory per key.
+const CONFIGURED_MAX: usize = 1_000_000;
+
+/// Whether `setting` is one of the limits in [`CONFIGURED`].
+pub fn is_configured(setting: Setting) -> bool {
+    CONFIGURED.iter().any(|(s, _)| *s == setting)
+}
+
+/// The current value of a configured limit: the environment, then the dashboard, then the default.
+pub fn configured(setting: Setting) -> usize {
+    let default = CONFIGURED.iter().find(|(s, _)| *s == setting).map(|(_, d)| *d);
+    let default = default.unwrap_or_else(|| panic!("{} is not a rate limit", setting.key()));
+    settings::parsed(setting).unwrap_or(default)
+}
+
+/// Checks a limit an admin is about to save. Zero would refuse every request.
+pub fn check_configured(setting: Setting, value: &str) -> Result<(), String> {
+    match value.parse::<usize>() {
+        Ok(n) if (1..=CONFIGURED_MAX).contains(&n) => Ok(()),
+        _ => Err(format!("{}={value:?} is not a whole number from 1 to {CONFIGURED_MAX}", setting.key())),
+    }
+}
+
+/// How many requests a window admits: fixed, or read from a setting on every check so a change
+/// saved in the dashboard applies to the next request, in memory and in Postgres alike.
+#[derive(Clone, Copy, Debug)]
+pub enum Limit {
+    Fixed(usize),
+    Configured { setting: Setting, factor: usize },
+}
+
+impl Limit {
+    /// A multiple of a configured limit, e.g. for routes that sit beside sign-in.
+    pub fn times(self, factor: usize) -> Self {
+        match self {
+            Limit::Fixed(n) => Limit::Fixed(n.saturating_mul(factor)),
+            Limit::Configured { setting, factor: f } => Limit::Configured { setting, factor: f.saturating_mul(factor) },
+        }
+    }
+
+    fn now(self) -> usize {
+        match self {
+            Limit::Fixed(n) => n,
+            Limit::Configured { setting, factor } => configured(setting).saturating_mul(factor),
+        }
+    }
+}
+
+impl From<usize> for Limit {
+    fn from(n: usize) -> Self {
+        Limit::Fixed(n)
+    }
+}
+
+impl From<Setting> for Limit {
+    fn from(setting: Setting) -> Self {
+        Limit::Configured { setting, factor: 1 }
+    }
+}
+
 /// Per-key sliding window rate limiter. Key is typically IpAddr or Uuid.
 pub struct RateLimiter<K = IpAddr> {
     state: Arc<Mutex<Buckets<K>>>,
-    max_requests: usize,
+    limit: Limit,
     window: Duration,
     durable: Option<Durable>,
     shared: Option<Shared>,
@@ -75,7 +146,7 @@ impl<K> Clone for RateLimiter<K> {
     fn clone(&self) -> Self {
         Self {
             state: Arc::clone(&self.state),
-            max_requests: self.max_requests,
+            limit: self.limit,
             window: self.window,
             durable: self.durable.clone(),
             shared: self.shared.clone(),
@@ -84,13 +155,16 @@ impl<K> Clone for RateLimiter<K> {
 }
 
 impl<K: Eq + Hash + Display + Send + 'static> RateLimiter<K> {
-    pub fn new(max_requests: usize, window: Duration) -> Self {
+    pub fn new(limit: impl Into<Limit>, window: Duration) -> Self {
+        let limit = limit.into();
+        // A limiter on a setting outside CONFIGURED stops the server here, not on its first request.
+        limit.now();
         Self {
             state: Arc::new(Mutex::new(Buckets {
                 by_key: HashMap::new(),
                 last_sweep: Instant::now(),
             })),
-            max_requests,
+            limit,
             window,
             durable: None,
             shared: None,
@@ -115,16 +189,17 @@ impl<K: Eq + Hash + Display + Send + 'static> RateLimiter<K> {
 
     pub async fn check(&self, key: K) -> bool {
         let shown = (self.durable.is_some() || self.shared.is_some()).then(|| key.to_string());
-        let Some(memory_count) = self.check_memory(key).await else {
+        let max_requests = self.limit.now();
+        let Some(memory_count) = self.check_memory(key, max_requests).await else {
             return false;
         };
         if let (Some(shared), Some(key)) = (&self.shared, &shown) {
-            return decide_shared(shared, key, memory_count, self.max_requests, self.window).await;
+            return decide_shared(shared, key, memory_count, max_requests, self.window).await;
         }
         let (Some(durable), Some(key)) = (&self.durable, shown) else {
             return true;
         };
-        match admit_durable(durable, &key, self.max_requests, self.window).await {
+        match admit_durable(durable, &key, max_requests, self.window).await {
             Ok(admitted) => admitted,
             Err(e) => {
                 error!(error = %e, bucket = durable.bucket, "Durable rate limit check failed; using the in-memory count");
@@ -134,7 +209,7 @@ impl<K: Eq + Hash + Display + Send + 'static> RateLimiter<K> {
     }
 
     /// The key's hits in the window including this one, or `None` when refused.
-    async fn check_memory(&self, key: K) -> Option<usize> {
+    async fn check_memory(&self, key: K, max_requests: usize) -> Option<usize> {
         let mut state = self.state.lock().await;
         let now = Instant::now();
         let window = self.window;
@@ -147,7 +222,7 @@ impl<K: Eq + Hash + Display + Send + 'static> RateLimiter<K> {
         }
         let entries = state.by_key.entry(key).or_default();
         entries.retain(|t| now.duration_since(*t) < window);
-        if entries.len() >= self.max_requests {
+        if entries.len() >= max_requests {
             return None;
         }
         entries.push(now);
@@ -839,6 +914,80 @@ mod tests {
             .count();
         assert_eq!(admitted, 5);
         assert_eq!(hits_for(&pool, key).await, 5);
+    }
+
+    #[test]
+    fn every_configured_limit_is_editable_and_the_other_way_round() {
+        let editable: Vec<_> = settings::EDITABLE
+            .iter()
+            .filter(|e| e.group == settings::Group::RateLimits)
+            .map(|e| e.setting)
+            .collect();
+        let configured: Vec<_> = CONFIGURED.iter().map(|(s, _)| *s).collect();
+        assert_eq!(editable, configured);
+    }
+
+    #[tokio::test]
+    async fn postgres_decides_with_the_limit_saved_now() {
+        let pool = crate::test_pool_or_skip!();
+        let _env = crate::test_support::EnvLockGuard(crate::test_support::env_lock());
+        let saved_env = crate::test_support::swap_env(Setting::AuthRateLimit.key(), None);
+        sqlx::query("DELETE FROM rate_limit_counters WHERE bucket = 'test_saved_limit_shared'").execute(&pool).await.unwrap();
+        sqlx::query("DELETE FROM rate_limit_hits WHERE bucket = 'test_saved_limit_durable'").execute(&pool).await.unwrap();
+        let window = Duration::from_secs(60);
+        // Each limiter has its own memory, so a refusal of the second one can only come from Postgres.
+        let shared = || {
+            RateLimiter::<IpAddr>::new(Setting::AuthRateLimit, window).shared(pool.clone(), "test_saved_limit_shared", ShortSource::Postgres)
+        };
+        let durable = || RateLimiter::<IpAddr>::new(Setting::AuthRateLimit, window).durable(pool.clone(), "test_saved_limit_durable");
+        let ip: IpAddr = "192.0.2.8".parse().unwrap();
+
+        let stored = crate::settings::store::StoredForTest::set(&[(Setting::AuthRateLimit, "1")]);
+        for (label, make) in [("shared", &shared as &dyn Fn() -> RateLimiter<IpAddr>), ("durable", &durable)] {
+            assert!(make().check(ip).await, "{label}: first request");
+            assert!(!make().check(ip).await, "{label}: Postgres refuses the second at a limit of 1");
+        }
+        drop(stored);
+        let _stored = crate::settings::store::StoredForTest::set(&[(Setting::AuthRateLimit, "3")]);
+        for (label, make) in [("shared", &shared as &dyn Fn() -> RateLimiter<IpAddr>), ("durable", &durable)] {
+            assert!(make().check(ip).await, "{label}: a raised limit admits again in the same window");
+        }
+        crate::test_support::swap_env(Setting::AuthRateLimit.key(), saved_env.as_deref());
+    }
+
+    #[tokio::test]
+    async fn a_saved_limit_applies_to_the_next_check() {
+        let _env = crate::test_support::EnvLockGuard(crate::test_support::env_lock());
+        let saved_env = crate::test_support::swap_env(Setting::AuthRateLimit.key(), None);
+        let limiter = RateLimiter::<IpAddr>::new(Setting::AuthRateLimit, Duration::from_secs(60));
+        let beside = RateLimiter::<IpAddr>::new(Limit::from(Setting::AuthRateLimit).times(3), Duration::from_secs(60));
+        let ip: IpAddr = "192.0.2.7".parse().unwrap();
+
+        let stored = crate::settings::store::StoredForTest::set(&[(Setting::AuthRateLimit, "1")]);
+        assert!(limiter.check(ip).await);
+        assert!(!limiter.check(ip).await, "a limit of 1 refuses the second request");
+        for _ in 0..3 {
+            assert!(beside.check(ip).await);
+        }
+        assert!(!beside.check(ip).await, "three times the limit");
+
+        drop(stored);
+        let _stored = crate::settings::store::StoredForTest::set(&[(Setting::AuthRateLimit, "5")]);
+        assert!(limiter.check(ip).await, "raising it admits again within the same window");
+        crate::test_support::swap_env(Setting::AuthRateLimit.key(), saved_env.as_deref());
+    }
+
+    #[test]
+    fn a_configured_limit_falls_back_to_its_default_and_refuses_zero() {
+        let _env = crate::test_support::EnvLockGuard(crate::test_support::env_lock());
+        let saved_env = crate::test_support::swap_env(Setting::SyncRateLimit.key(), None);
+        assert_eq!(configured(Setting::SyncRateLimit), 10000);
+        crate::test_support::swap_env(Setting::SyncRateLimit.key(), saved_env.as_deref());
+        assert!(check_configured(Setting::SyncRateLimit, "500").is_ok());
+        assert!(check_configured(Setting::SyncRateLimit, "1000000").is_ok());
+        for bad in ["0", "-1", "ten", " 5", "", "1000001"] {
+            assert!(check_configured(Setting::SyncRateLimit, bad).is_err(), "{bad:?}");
+        }
     }
 
     #[tokio::test]

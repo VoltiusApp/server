@@ -339,22 +339,15 @@ async fn main() {
     let drain = shutdown::Drain::new();
 
     // Rate limiters (configurable via env for dev)
-    let sync_rate: usize = settings::parsed(Setting::SyncRateLimit).unwrap_or(10000);
-    let register_per_day: usize = settings::parsed(Setting::RegisterRateLimit).unwrap_or(20);
-    let invite_per_hour: usize = settings::parsed(Setting::InviteRateLimit).unwrap_or(20);
-    let waitlist_per_hour: usize = settings::parsed(Setting::WaitlistRateLimit).unwrap_or(10);
-    let search_rate: usize = settings::parsed(Setting::UserSearchRateLimit).unwrap_or(60);
-    let knock_per_hour: usize = settings::parsed(Setting::StrangerKnockRateLimit).unwrap_or(20);
-    let auth_per_minute: usize = settings::parsed(Setting::AuthRateLimit).unwrap_or(10);
     let short_source = rate_limit::ShortSource::from_env();
     tracing::info!(source = ?short_source, "Short-window rate limits");
-    let auth_limiter = RateLimiter::<std::net::IpAddr>::new(auth_per_minute, Duration::from_secs(60))
+    let auth_limiter = RateLimiter::<std::net::IpAddr>::new(Setting::AuthRateLimit, Duration::from_secs(60))
         .shared(pool.clone(), "auth", short_source);
-    let hourly = |max: usize, bucket: &'static str| {
-        RateLimiter::<uuid::Uuid>::new(max, Duration::from_secs(3600)).durable(pool.clone(), bucket)
+    let hourly = |limit: rate_limit::Limit, bucket: &'static str| {
+        RateLimiter::<uuid::Uuid>::new(limit, Duration::from_secs(3600)).durable(pool.clone(), bucket)
     };
     let register_limiter = RegisterRateLimiter(
-        RateLimiter::new(register_per_day, Duration::from_secs(86400)).durable(pool.clone(), "register"),
+        RateLimiter::new(Setting::RegisterRateLimit, Duration::from_secs(86400)).durable(pool.clone(), "register"),
     );
     let enrollment_resolve_limiter =
         EnrollmentResolveLimiter(RateLimiter::<std::net::IpAddr>::new(60, Duration::from_secs(60)).shared(
@@ -371,26 +364,26 @@ async fn main() {
             "enrollment_policy",
             short_source,
         ));
-    let invite_limiter = InviteRateLimiter(hourly(invite_per_hour, "invite"));
+    let invite_limiter = InviteRateLimiter(hourly(Setting::InviteRateLimit.into(), "invite"));
     let waitlist_limiter = WaitlistRateLimiter(
-        RateLimiter::new(waitlist_per_hour, Duration::from_secs(3600)).durable(pool.clone(), "waitlist"),
+        RateLimiter::new(Setting::WaitlistRateLimit, Duration::from_secs(3600)).durable(pool.clone(), "waitlist"),
     );
     let sync_limiter = SyncRateLimiter(
-        RateLimiter::<uuid::Uuid>::new(sync_rate, Duration::from_secs(3600)).shared(pool.clone(), "sync", short_source),
+        RateLimiter::<uuid::Uuid>::new(Setting::SyncRateLimit, Duration::from_secs(3600)).shared(pool.clone(), "sync", short_source),
     );
     let audit_client_limiter = AuditClientRateLimiter(
         RateLimiter::<String>::new(100, Duration::from_secs(60)).shared(pool.clone(), "audit_client", short_source),
     );
     let search_limiter = SearchRateLimiter(
-        RateLimiter::<uuid::Uuid>::new(search_rate, Duration::from_secs(60)).shared(pool.clone(), "search", short_source),
+        RateLimiter::<uuid::Uuid>::new(Setting::UserSearchRateLimit, Duration::from_secs(60)).shared(pool.clone(), "search", short_source),
     );
-    let knock_limiter = KnockRateLimiter(hourly(knock_per_hour, "knock"));
-    let session_code_limiter = SessionCodeRateLimiter(hourly(30, "session_code"));
-    let redeem_limiter = RedeemRateLimiter(hourly(20, "redeem"));
-    let grant_mint_limiter = GrantMintRateLimiter(hourly(30, "grant_mint"));
-    let grant_redeem_limiter = GrantRedeemRateLimiter(hourly(20, "grant_redeem"));
-    let enrollment_redeem_limiter = EnrollmentRedeemRateLimiter(hourly(20, "enrollment_redeem"));
-    let resend_verification_limiter = ResendVerificationRateLimiter(hourly(5, "resend_verification"));
+    let knock_limiter = KnockRateLimiter(hourly(Setting::StrangerKnockRateLimit.into(), "knock"));
+    let session_code_limiter = SessionCodeRateLimiter(hourly(30.into(), "session_code"));
+    let redeem_limiter = RedeemRateLimiter(hourly(20.into(), "redeem"));
+    let grant_mint_limiter = GrantMintRateLimiter(hourly(30.into(), "grant_mint"));
+    let grant_redeem_limiter = GrantRedeemRateLimiter(hourly(20.into(), "grant_redeem"));
+    let enrollment_redeem_limiter = EnrollmentRedeemRateLimiter(hourly(20.into(), "enrollment_redeem"));
+    let resend_verification_limiter = ResendVerificationRateLimiter(hourly(5.into(), "resend_verification"));
 
     let peers = peers::Peers::new(
         instance.clone(),
@@ -407,13 +400,13 @@ async fn main() {
     }
     tracing::info!(
         trusted_proxies = rate_limit::trusted_proxy_count(),
-        auth_per_minute,
-        register_per_day,
-        invite_per_hour,
-        waitlist_per_hour,
-        sync_per_hour = sync_rate,
-        search_per_minute = search_rate,
-        knock_per_hour,
+        auth_per_minute = rate_limit::configured(Setting::AuthRateLimit),
+        register_per_day = rate_limit::configured(Setting::RegisterRateLimit),
+        invite_per_hour = rate_limit::configured(Setting::InviteRateLimit),
+        waitlist_per_hour = rate_limit::configured(Setting::WaitlistRateLimit),
+        sync_per_hour = rate_limit::configured(Setting::SyncRateLimit),
+        search_per_minute = rate_limit::configured(Setting::UserSearchRateLimit),
+        knock_per_hour = rate_limit::configured(Setting::StrangerKnockRateLimit),
         "Configured rate limits"
     );
     let features = features::Features::from_env();
@@ -458,7 +451,7 @@ async fn main() {
     // A revoked session retries refresh every few seconds, and a passkey ceremony runs in the
     // browser beside the sign-in it completes; neither may spend the sign-in budget.
     let beside_sign_in = |bucket: &'static str| {
-        RateLimiter::<std::net::IpAddr>::new(auth_per_minute * 3, Duration::from_secs(60))
+        RateLimiter::<std::net::IpAddr>::new(rate_limit::Limit::from(Setting::AuthRateLimit).times(3), Duration::from_secs(60))
             .shared(pool.clone(), bucket, short_source)
     };
     let refresh_route = Router::new()
