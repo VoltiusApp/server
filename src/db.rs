@@ -1,3 +1,4 @@
+use crate::settings::{self, Setting};
 use sqlx::migrate::Migrator;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
@@ -18,13 +19,13 @@ pub(crate) fn max_connections(value: Option<&str>) -> u32 {
 }
 
 pub async fn create_pool() -> PgPool {
-    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+    let database_url = settings::get(Setting::DatabaseUrl).expect("DATABASE_URL must be set");
 
     info!("Initializing PostgreSQL connection pool");
 
     let pool = PgPoolOptions::new()
         .max_connections(max_connections(
-            std::env::var("DATABASE_MAX_CONNECTIONS").ok().as_deref(),
+            settings::get(Setting::DatabaseMaxConnections).as_deref(),
         ))
         .connect(&database_url)
         .await

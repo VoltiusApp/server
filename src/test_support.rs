@@ -68,7 +68,7 @@ impl Drop for BillingMode {
     }
 }
 
-fn swap_env(name: &str, value: Option<&str>) -> Option<String> {
+pub fn swap_env(name: &str, value: Option<&str>) -> Option<String> {
     let prev = std::env::var(name).ok();
     match value {
         Some(v) => std::env::set_var(name, v),

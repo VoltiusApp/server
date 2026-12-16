@@ -1,3 +1,4 @@
+#![cfg_attr(test, allow(clippy::disallowed_methods))] // tests set up and restore the environment directly
 mod auth;
 mod body_drain;
 mod db;
@@ -16,6 +17,7 @@ mod permissions;
 mod rate_limit;
 mod routes;
 mod self_host;
+mod settings;
 mod shutdown;
 mod single_instance;
 mod instances;
@@ -51,6 +53,7 @@ use rate_limit::{
     SyncRateLimiter, WaitlistRateLimiter,
 };
 use routes::audit::AuditClientRateLimiter;
+use settings::Setting;
 use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -216,15 +219,15 @@ async fn main() {
     }
 
     // Before anything serves or writes, so an instance the lock refuses has touched nothing.
-    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+    let database_url = settings::get(Setting::DatabaseUrl).expect("DATABASE_URL must be set");
     let _instance_lock = single_instance::acquire(&database_url).await;
 
     let pool = db::create_pool().await;
 
-    let internal_port: u16 = env_or("INTERNAL_PORT", 8081);
+    let internal_port: u16 = settings::parsed(Setting::InternalPort).unwrap_or(8081);
     let instance = instances::register(
         &pool,
-        instances::internal_url(std::env::var("INTERNAL_URL").ok().as_deref(), internal_port, &database_url),
+        instances::internal_url(settings::get(Setting::InternalUrl).as_deref(), internal_port, &database_url),
     )
     .await;
     instance.spawn_renewal(pool.clone());
@@ -234,27 +237,16 @@ async fn main() {
     let retention_pool = pool.clone();
     // Prune device blobs idle longer than this, but never a user's most recent one
     // (it's their only backup) — only redundant older copies are reclaimed.
-    let sync_blob_retention_days: i64 = std::env::var("SYNC_BLOB_RETENTION_DAYS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(90);
-    let vault_history_days: i64 = std::env::var("VAULT_HISTORY_DAYS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|d| *d > 0)
-        .unwrap_or(30);
-    let user_purge_grace_days: i64 = std::env::var("USER_PURGE_GRACE_DAYS")
-        .ok()
-        .and_then(|v| v.parse().ok())
+    let sync_blob_retention_days: i64 = settings::parsed(Setting::SyncBlobRetentionDays).unwrap_or(90);
+    let vault_history_days = vault_history::history_days();
+    let user_purge_grace_days: i64 = settings::parsed(Setting::UserPurgeGraceDays)
         .filter(|d| *d >= 0)
         .unwrap_or(30);
     // Opt-in floor for clients WRITING team vault objects. Unset by default so
     // self-hosted deployments keep working until their operator opts in. See
     // routes::client_version for why this is not a security control.
     let min_client_version = routes::client_version::MinClientVersion::from_env_value(
-        std::env::var("TEAM_OBJECTS_MIN_CLIENT_VERSION")
-            .ok()
-            .as_deref(),
+        settings::get(Setting::TeamObjectsMinClientVersion).as_deref(),
     );
     // Expire lapsed trials immediately on boot so the DB and admin metrics are
     // truthful right after deploy, then keep them so via the daily sweep below.
@@ -340,34 +332,13 @@ async fn main() {
     let drain = shutdown::Drain::new();
 
     // Rate limiters (configurable via env for dev)
-    let sync_rate: usize = std::env::var("SYNC_RATE_LIMIT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(10000);
-    let register_per_day: usize = std::env::var("REGISTER_RATE_LIMIT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(20);
-    let invite_per_hour: usize = std::env::var("INVITE_RATE_LIMIT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(20);
-    let waitlist_per_hour: usize = std::env::var("WAITLIST_RATE_LIMIT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(10);
-    let search_rate: usize = std::env::var("USER_SEARCH_RATE_LIMIT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(60);
-    let knock_per_hour: usize = std::env::var("STRANGER_KNOCK_RATE_LIMIT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(20);
-    let auth_per_minute: usize = std::env::var("AUTH_RATE_LIMIT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(10);
+    let sync_rate: usize = settings::parsed(Setting::SyncRateLimit).unwrap_or(10000);
+    let register_per_day: usize = settings::parsed(Setting::RegisterRateLimit).unwrap_or(20);
+    let invite_per_hour: usize = settings::parsed(Setting::InviteRateLimit).unwrap_or(20);
+    let waitlist_per_hour: usize = settings::parsed(Setting::WaitlistRateLimit).unwrap_or(10);
+    let search_rate: usize = settings::parsed(Setting::UserSearchRateLimit).unwrap_or(60);
+    let knock_per_hour: usize = settings::parsed(Setting::StrangerKnockRateLimit).unwrap_or(20);
+    let auth_per_minute: usize = settings::parsed(Setting::AuthRateLimit).unwrap_or(10);
     let short_source = rate_limit::ShortSource::from_env();
     tracing::info!(source = ?short_source, "Short-window rate limits");
     let auth_limiter = RateLimiter::<std::net::IpAddr>::new(auth_per_minute, Duration::from_secs(60))
@@ -1058,8 +1029,8 @@ async fn main() {
         .layer(Extension(ready_notifier))
         .layer(Extension(features))
         .layer({
-            let allow_origin = match std::env::var("CORS_ORIGINS") {
-                Ok(s) => {
+            let allow_origin = match settings::get(Setting::CorsOrigins) {
+                Some(s) => {
                     let origins: Vec<HeaderValue> =
                         s.split(',').filter_map(|o| o.trim().parse().ok()).collect();
                     if origins.is_empty() {
@@ -1068,7 +1039,7 @@ async fn main() {
                         AllowOrigin::list(origins)
                     }
                 }
-                Err(_) => AllowOrigin::any(),
+                None => AllowOrigin::any(),
             };
             CorsLayer::new()
                 .allow_origin(allow_origin)
@@ -1086,7 +1057,7 @@ async fn main() {
         .layer(Extension(passkeys))
         .with_state(pool);
 
-    let port = std::env::var("PORT").unwrap_or_else(|_| "8080".to_string());
+    let port = settings::get(Setting::Port).unwrap_or_else(|| "8080".to_string());
     let addr = format!("0.0.0.0:{port}");
     tracing::info!("Starting server on {addr}");
 
@@ -1094,8 +1065,8 @@ async fn main() {
     let internal_addr = format!("0.0.0.0:{internal_port}");
     let Some(internal_listener) = bind(&internal_addr).await else { return };
 
-    let grace = Duration::from_secs(env_or("SHUTDOWN_GRACE_SECS", 8));
-    let ready_drain_delay = Duration::from_secs(env_or("READY_DRAIN_DELAY_SECS", 3));
+    let grace = Duration::from_secs(settings::parsed(Setting::ShutdownGraceSecs).unwrap_or(8));
+    let ready_drain_delay = Duration::from_secs(settings::parsed(Setting::ReadyDrainDelaySecs).unwrap_or(3));
     tokio::spawn({
         let (drain, instance, pool) = (drain.clone(), instance.clone(), pool_for_shutdown.clone());
         async move {
@@ -1127,13 +1098,6 @@ async fn bind(addr: &str) -> Option<tokio::net::TcpListener> {
             None
         }
     }
-}
-
-fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default)
 }
 
 #[cfg(test)]

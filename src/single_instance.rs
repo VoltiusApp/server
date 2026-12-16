@@ -1,3 +1,4 @@
+use crate::settings::{self, Setting};
 use sqlx::{Connection, PgConnection};
 use tracing::{error, info, warn};
 
@@ -14,7 +15,7 @@ pub struct InstanceLock {
 /// Without `ALLOW_MULTIPLE_INSTANCES=true`, holds a lock on the database and refuses to start while
 /// another such instance holds it. An instance with the flag neither takes nor checks the lock.
 pub async fn acquire(database_url: &str) -> Option<InstanceLock> {
-    if std::env::var("ALLOW_MULTIPLE_INSTANCES")
+    if settings::get(Setting::AllowMultipleInstances)
         .map(|v| v == "true")
         .unwrap_or(false)
     {

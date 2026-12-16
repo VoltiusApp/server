@@ -1,0 +1,10 @@
+# Settings are read through crate::settings, so that values stored in the database can be
+# added there later without touching every caller.
+disallowed-methods = [
+    { path = "std::env::var", reason = "read it through crate::settings::get" },
+    { path = "std::env::var_os", reason = "read it through crate::settings::get" },
+    { path = "std::env::vars", reason = "read it through crate::settings::get" },
+    { path = "std::env::vars_os", reason = "read it through crate::settings::get" },
+    { path = "dotenvy::var", reason = "read it through crate::settings::get" },
+    { path = "dotenvy::vars", reason = "read it through crate::settings::get" },
+]

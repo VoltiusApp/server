@@ -1,3 +1,4 @@
+use crate::settings::{self, Setting};
 use axum::{
     extract::State,
     http::StatusCode,
@@ -75,16 +76,16 @@ const MIN_SEATS: u32 = 3;
 /// Variant id for a plan/interval pair, or `None` when the plan is unknown or
 /// its variant is unconfigured.
 fn variant_id_for(plan: &str, yearly: bool) -> Option<String> {
-    let key = match (plan, yearly) {
-        ("pro", false) => "LS_VARIANT_PRO_MONTHLY",
-        ("pro", true) => "LS_VARIANT_PRO_YEARLY",
-        ("teams", false) => "LS_VARIANT_TEAMS_MONTHLY",
-        ("teams", true) => "LS_VARIANT_TEAMS_YEARLY",
-        ("business", false) => "LS_VARIANT_BUSINESS_MONTHLY",
-        ("business", true) => "LS_VARIANT_BUSINESS_YEARLY",
+    let setting = match (plan, yearly) {
+        ("pro", false) => Setting::LsVariantProMonthly,
+        ("pro", true) => Setting::LsVariantProYearly,
+        ("teams", false) => Setting::LsVariantTeamsMonthly,
+        ("teams", true) => Setting::LsVariantTeamsYearly,
+        ("business", false) => Setting::LsVariantBusinessMonthly,
+        ("business", true) => Setting::LsVariantBusinessYearly,
         _ => return None,
     };
-    std::env::var(key).ok().filter(|v| !v.is_empty())
+    settings::get(setting).filter(|v| !v.is_empty())
 }
 
 #[derive(Serialize)]
@@ -193,7 +194,7 @@ async fn mutate_ls_subscription(
     subscription_id: &str,
     method: reqwest::Method,
 ) -> Result<LemonSubscriptionState, StatusCode> {
-    let api_key = std::env::var("LEMONSQUEEZY_API_KEY").unwrap_or_default();
+    let api_key = settings::get(Setting::LemonsqueezyApiKey).unwrap_or_default();
     if api_key.is_empty() {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
@@ -291,8 +292,8 @@ pub async fn create_checkout(
         return Err(email_not_verified_response());
     }
 
-    let store_id = std::env::var("LEMONSQUEEZY_STORE_ID").unwrap_or_default();
-    let api_key = std::env::var("LEMONSQUEEZY_API_KEY").unwrap_or_default();
+    let store_id = settings::get(Setting::LemonsqueezyStoreId).unwrap_or_default();
+    let api_key = settings::get(Setting::LemonsqueezyApiKey).unwrap_or_default();
     let yearly = body.wants_yearly();
     if !matches!(body.plan.as_str(), "pro" | "teams" | "business") {
         return Err(status_response(StatusCode::BAD_REQUEST));
@@ -315,7 +316,7 @@ pub async fn create_checkout(
         None
     };
 
-    let test_mode = std::env::var("LS_TEST_MODE").as_deref() == Ok("true");
+    let test_mode = settings::get(Setting::LsTestMode).as_deref() == Some("true");
 
     let variant_id_num: u64 = variant_id.parse().map_err(|_| {
         error!("LS variant ID is not a valid number: {variant_id}");
@@ -391,7 +392,7 @@ pub async fn get_portal(
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let subscription_id = fetch_current_subscription_id(&pool, auth.0).await?;
-    let api_key = std::env::var("LEMONSQUEEZY_API_KEY").unwrap_or_default();
+    let api_key = settings::get(Setting::LemonsqueezyApiKey).unwrap_or_default();
     if api_key.is_empty() {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
@@ -445,7 +446,7 @@ pub async fn update_seats(
 
     require_per_seat_plan(&pool, auth.0).await?;
     let subscription_id = fetch_current_subscription_id(&pool, auth.0).await?;
-    let api_key = std::env::var("LEMONSQUEEZY_API_KEY").unwrap_or_default();
+    let api_key = settings::get(Setting::LemonsqueezyApiKey).unwrap_or_default();
     if api_key.is_empty() {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }

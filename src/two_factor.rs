@@ -1,5 +1,6 @@
 //! Optional second factor: TOTP seeds and codes, recovery codes, and the checks every factor goes through.
 
+use crate::settings::{self, Setting};
 use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -41,7 +42,7 @@ pub struct SeedCipher(Option<Arc<XChaCha20Poly1305>>);
 
 impl SeedCipher {
     pub fn from_env() -> Self {
-        Self::parse(std::env::var("TOTP_ENC_KEY").ok().as_deref())
+        Self::parse(settings::get(Setting::TotpEncKey).as_deref())
             .unwrap_or_else(|why| panic!("TOTP_ENC_KEY {why} (expected 32 bytes, base64)"))
     }
 

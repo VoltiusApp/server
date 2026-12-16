@@ -27,7 +27,7 @@ pub fn is_self_hosted() -> bool {
     #[cfg(test)]
     return TEST_SELF_HOSTED.with(|c| c.get()).unwrap_or(true);
     #[cfg(not(test))]
-    std::env::var("LEMONSQUEEZY_API_KEY")
+    crate::settings::get(crate::settings::Setting::LemonsqueezyApiKey)
         .map(|v| v.trim().is_empty())
         .unwrap_or(true)
 }

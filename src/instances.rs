@@ -1,3 +1,4 @@
+use crate::settings::{self, Setting};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -193,8 +194,7 @@ pub fn internal_url(configured: Option<&str>, port: u16, database_url: &str) -> 
     if let Some(ip) = local_ip_towards(database_url) {
         return format!("http://{}", SocketAddr::new(ip, port));
     }
-    let host = std::env::var("HOSTNAME")
-        .ok()
+    let host = settings::get(Setting::Hostname)
         .filter(|h| !h.is_empty())
         .unwrap_or_else(|| Ipv4Addr::LOCALHOST.to_string());
     format!("http://{host}:{port}")

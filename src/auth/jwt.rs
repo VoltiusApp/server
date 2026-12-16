@@ -1,3 +1,4 @@
+use crate::settings::{self, Setting};
 use chrono::{Duration, Utc};
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
@@ -65,7 +66,7 @@ impl Claims {
 }
 
 pub(crate) fn secret() -> Vec<u8> {
-    std::env::var("JWT_SECRET")
+    settings::get(Setting::JwtSecret)
         .expect("JWT_SECRET must be set")
         .into_bytes()
 }

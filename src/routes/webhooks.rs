@@ -1,3 +1,4 @@
+use crate::settings::{self, Setting};
 use crate::lemonsqueezy::{parse_ls_datetime, tier_from_variant_id};
 use crate::sync_notifier::SyncNotifier;
 use axum::{
@@ -14,9 +15,9 @@ use tracing::{error, info, warn};
 type HmacSha256 = Hmac<Sha256>;
 
 fn verify_ls_signature(body: &[u8], signature_header: &str) -> bool {
-    let secret = match std::env::var("LEMONSQUEEZY_SIGNING_SECRET") {
-        Ok(s) => s,
-        Err(_) => {
+    let secret = match settings::get(Setting::LemonsqueezySigningSecret) {
+        Some(s) => s,
+        None => {
             error!("LEMONSQUEEZY_SIGNING_SECRET not set — rejecting webhook");
             return false;
         }

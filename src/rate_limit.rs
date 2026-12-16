@@ -1,3 +1,4 @@
+use crate::settings::{self, Setting};
 use axum::{extract::Request, http::StatusCode, middleware::Next, response::Response};
 use sqlx::PgPool;
 use std::collections::HashMap;
@@ -41,7 +42,7 @@ pub enum ShortSource {
 
 impl ShortSource {
     pub fn from_env() -> Self {
-        Self::parse(std::env::var("RATE_LIMIT_SHORT_SOURCE").ok().as_deref())
+        Self::parse(settings::get(Setting::RateLimitShortSource).as_deref())
     }
 
     fn parse(value: Option<&str>) -> Self {
@@ -332,8 +333,8 @@ fn prefix_matches(net: &[u8], ip: &[u8], prefix: u8) -> bool {
 fn trusted_proxies() -> &'static [TrustedNet] {
     static NETS: OnceLock<Vec<TrustedNet>> = OnceLock::new();
     NETS.get_or_init(|| {
-        let raw = std::env::var("TRUSTED_PROXIES")
-            .or_else(|_| std::env::var("TRUSTED_PROXY_IP"))
+        let raw = settings::get(Setting::TrustedProxies)
+            .or_else(|| settings::get(Setting::TrustedProxyIp))
             .unwrap_or_default();
         raw.split(',')
             .map(str::trim)

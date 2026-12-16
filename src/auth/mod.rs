@@ -1,3 +1,4 @@
+use crate::settings::{self, Setting};
 pub mod jwt;
 pub mod password;
 
@@ -111,7 +112,7 @@ pub async fn require_pro(
 /// Middleware that authenticates admin API calls via a shared secret header.
 /// Reads ADMIN_SECRET env var; injects AdminEmail from X-Admin-Email header.
 pub async fn require_admin_key(mut req: Request, next: Next) -> Result<Response, StatusCode> {
-    let secret = std::env::var("ADMIN_SECRET").unwrap_or_default();
+    let secret = settings::get(Setting::AdminSecret).unwrap_or_default();
     if secret.is_empty() {
         warn!("ADMIN_SECRET not set — rejecting admin request");
         return Err(StatusCode::SERVICE_UNAVAILABLE);
