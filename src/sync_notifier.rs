@@ -53,6 +53,8 @@ pub enum SyncEvent {
     AccessChanged { team: Option<Uuid> },
     /// Applied by the instance holding this terminal session in memory; never forwarded.
     SessionCommand { session: Uuid, command: SessionCommand },
+    /// An admin saved settings in the dashboard: every instance reloads its copy; never forwarded.
+    SettingsChanged,
     /// Keeps a silent listener connection provably alive; never forwarded.
     Heartbeat,
     /// Local only: events may have been missed (listener reconnected or a publish failed).
@@ -166,6 +168,10 @@ impl SyncNotifier {
 
     pub fn notify_access_changed(&self, team: Option<Uuid>) {
         self.send(SyncEvent::AccessChanged { team });
+    }
+
+    pub fn notify_settings_changed(&self) {
+        self.send(SyncEvent::SettingsChanged);
     }
 
     pub fn session_command(&self, session: Uuid, command: SessionCommand) {
@@ -536,6 +542,7 @@ mod tests {
             SyncEvent::SessionCommand { session: a, command: SessionCommand::Readmit { user: b } },
             SyncEvent::SessionCommand { session: a, command: SessionCommand::Recheck },
             SyncEvent::SessionCommand { session: a, command: SessionCommand::End },
+            SyncEvent::SettingsChanged,
             SyncEvent::Heartbeat,
         ]
     }

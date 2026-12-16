@@ -1,5 +1,6 @@
 pub mod account_deletion;
 pub mod admin;
+pub mod admin_settings;
 pub mod admin_teams;
 pub mod admin_terminal;
 pub mod audit;
