@@ -1,5 +1,6 @@
 //! Operator switches for self-hosted deployments.
 
+use crate::settings::{self, Setting};
 use axum::{
     extract::Request,
     http::StatusCode,
@@ -18,9 +19,9 @@ pub struct Features {
 impl Features {
     pub fn from_env() -> Self {
         Self {
-            registration: env_flag("REGISTRATION_ENABLED", true),
-            team_invites: env_flag("TEAM_INVITES_ENABLED", true),
-            handles_from_email: env_flag("HANDLES_FROM_EMAIL", false),
+            registration: flag(Setting::RegistrationEnabled, true),
+            team_invites: flag(Setting::TeamInvitesEnabled, true),
+            handles_from_email: flag(Setting::HandlesFromEmail, false),
         }
     }
 
@@ -37,9 +38,9 @@ impl Features {
     }
 }
 
-fn env_flag(key: &str, default: bool) -> bool {
-    parse_flag(std::env::var(key).ok().as_deref(), default)
-        .unwrap_or_else(|v| panic!("{key}={v:?} is not a boolean (use true or false)"))
+fn flag(setting: Setting, default: bool) -> bool {
+    parse_flag(settings::get(setting).as_deref(), default)
+        .unwrap_or_else(|v| panic!("{}={v:?} is not a boolean (use true or false)", setting.key()))
 }
 
 // A typo must not silently leave a feature the operator meant to close open.

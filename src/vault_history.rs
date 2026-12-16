@@ -1,3 +1,4 @@
+use crate::settings::{self, Setting};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -7,9 +8,7 @@ const PRE_RESTORE_KEPT: i64 = 10;
 pub fn history_days() -> i64 {
     static DAYS: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     *DAYS.get_or_init(|| {
-        std::env::var("VAULT_HISTORY_DAYS")
-            .ok()
-            .and_then(|v| v.parse().ok())
+        settings::parsed(Setting::VaultHistoryDays)
             .filter(|d| *d > 0)
             .unwrap_or(30)
     })

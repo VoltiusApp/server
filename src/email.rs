@@ -1,3 +1,4 @@
+use crate::settings::{self, Setting};
 use std::fmt;
 use std::time::Duration;
 
@@ -43,11 +44,10 @@ fn branded_email_html(
     let cta_url = escape_html(cta_url);
     let footer_note = escape_html(footer_note);
     let logo_url = escape_html(
-        &std::env::var("RESEND_LOGO_URL")
-            .unwrap_or_else(|_| "https://voltius.app/logo.png".to_string()),
+        &settings::get(Setting::ResendLogoUrl).unwrap_or_else(|| "https://voltius.app/logo.png".to_string()),
     );
     let website_url = escape_html(
-        &std::env::var("VOLTIUS_MARKETING_URL").unwrap_or_else(|_| "https://voltius.app".to_string()),
+        &settings::get(Setting::VoltiusMarketingUrl).unwrap_or_else(|| "https://voltius.app".to_string()),
     );
 
     format!(
@@ -120,7 +120,7 @@ fn branded_email_html(
 }
 
 pub(crate) fn app_url() -> String {
-    std::env::var("VOLTIUS_APP_URL").unwrap_or_else(|_| "https://app.voltius.app".to_string())
+    settings::get(Setting::VoltiusAppUrl).unwrap_or_else(|| "https://app.voltius.app".to_string())
 }
 
 pub fn delivery_configured() -> bool {
@@ -179,7 +179,7 @@ impl fmt::Display for Transport {
 
 impl Transport {
     pub fn from_env() -> Result<Self, String> {
-        Self::from_lookup(&|key| std::env::var(key).ok())
+        Self::from_lookup(&settings::get)
     }
 
     /// `from_env` plus the checks that build TLS state, so they run once at startup rather than per request.
@@ -191,11 +191,11 @@ impl Transport {
         Ok(transport)
     }
 
-    fn from_lookup(get: &dyn Fn(&str) -> Option<String>) -> Result<Self, String> {
-        let var = |key: &str| get(key).filter(|v| !v.is_empty());
-        let provider = match var("EMAIL_PROVIDER") {
+    fn from_lookup(get: &dyn Fn(Setting) -> Option<String>) -> Result<Self, String> {
+        let var = |setting: Setting| get(setting).filter(|v| !v.is_empty());
+        let provider = match var(Setting::EmailProvider) {
             Some(p) => p.to_ascii_lowercase(),
-            None => match (var("RESEND_API_KEY").is_some(), var("SMTP_HOST").is_some()) {
+            None => match (var(Setting::ResendApiKey).is_some(), var(Setting::SmtpHost).is_some()) {
                 (true, true) => {
                     return Err("RESEND_API_KEY and SMTP_HOST are both set: pick one with EMAIL_PROVIDER=resend or EMAIL_PROVIDER=smtp".into())
                 }
@@ -207,8 +207,8 @@ impl Transport {
         match provider.as_str() {
             "disabled" => Ok(Transport::Disabled),
             "resend" => Ok(Transport::Resend {
-                api_key: var("RESEND_API_KEY").ok_or("EMAIL_PROVIDER=resend needs RESEND_API_KEY")?,
-                from: var("RESEND_FROM").unwrap_or_else(|| "Voltius <noreply@voltius.app>".into()),
+                api_key: var(Setting::ResendApiKey).ok_or("EMAIL_PROVIDER=resend needs RESEND_API_KEY")?,
+                from: var(Setting::ResendFrom).unwrap_or_else(|| "Voltius <noreply@voltius.app>".into()),
             }),
             "smtp" => Smtp::from_lookup(&var).map(Transport::Smtp),
             other => Err(format!("EMAIL_PROVIDER={other:?} is not one of resend, smtp, disabled")),
@@ -227,23 +227,23 @@ impl Transport {
     }
 }
 
-fn parse_positive<T: std::str::FromStr + Default + PartialEq>(key: &str, value: Option<String>) -> Result<Option<T>, String> {
+fn parse_positive<T: std::str::FromStr + Default + PartialEq>(setting: Setting, value: Option<String>) -> Result<Option<T>, String> {
     value
-        .map(|v| v.parse::<T>().ok().filter(|n| *n != T::default()).ok_or(format!("{key}={v:?} is not a positive number")))
+        .map(|v| v.parse::<T>().ok().filter(|n| *n != T::default()).ok_or(format!("{}={v:?} is not a positive number", setting.key())))
         .transpose()
 }
 
 impl Smtp {
-    fn from_lookup(var: &dyn Fn(&str) -> Option<String>) -> Result<Self, String> {
-        let host = var("SMTP_HOST").ok_or("EMAIL_PROVIDER=smtp needs SMTP_HOST")?;
-        let security = match var("SMTP_SECURITY").unwrap_or_default().to_ascii_lowercase().as_str() {
+    fn from_lookup(var: &dyn Fn(Setting) -> Option<String>) -> Result<Self, String> {
+        let host = var(Setting::SmtpHost).ok_or("EMAIL_PROVIDER=smtp needs SMTP_HOST")?;
+        let security = match var(Setting::SmtpSecurity).unwrap_or_default().to_ascii_lowercase().as_str() {
             "" | "starttls" => Security::StartTls,
             "tls" => Security::Tls,
             "none" => Security::None,
             other => return Err(format!("SMTP_SECURITY={other:?} is not one of starttls, tls, none")),
         };
-        let port = parse_positive("SMTP_PORT", var("SMTP_PORT"))?.unwrap_or(security.default_port());
-        let credentials = match (var("SMTP_USERNAME"), var("SMTP_PASSWORD")) {
+        let port = parse_positive(Setting::SmtpPort, var(Setting::SmtpPort))?.unwrap_or(security.default_port());
+        let credentials = match (var(Setting::SmtpUsername), var(Setting::SmtpPassword)) {
             (Some(_), Some(_)) if security == Security::None => {
                 return Err("SMTP_SECURITY=none would send SMTP_PASSWORD unencrypted: use starttls or tls, or drop the credentials for an open relay".into());
             }
@@ -251,9 +251,9 @@ impl Smtp {
             (None, None) => None,
             _ => return Err("SMTP_USERNAME and SMTP_PASSWORD must be set together".into()),
         };
-        let from = var("SMTP_FROM").ok_or("EMAIL_PROVIDER=smtp needs SMTP_FROM, e.g. Voltius <voltius@example.com>")?;
+        let from = var(Setting::SmtpFrom).ok_or("EMAIL_PROVIDER=smtp needs SMTP_FROM, e.g. Voltius <voltius@example.com>")?;
         let from = from.parse::<Mailbox>().map_err(|e| format!("SMTP_FROM={from:?} is not an address: {e}"))?;
-        let timeout = Duration::from_secs(parse_positive("SMTP_TIMEOUT_SECS", var("SMTP_TIMEOUT_SECS"))?.unwrap_or(30));
+        let timeout = Duration::from_secs(parse_positive(Setting::SmtpTimeoutSecs, var(Setting::SmtpTimeoutSecs))?.unwrap_or(30));
         Ok(Smtp { host, port, security, credentials, from, timeout })
     }
 
@@ -426,7 +426,7 @@ mod tests {
 
     fn parse(pairs: &[(&str, &str)]) -> Result<Transport, String> {
         let env: HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        Transport::from_lookup(&|key| env.get(key).cloned())
+        Transport::from_lookup(&|setting| env.get(setting.key()).cloned())
     }
 
     fn smtp(pairs: &[(&str, &str)]) -> Smtp {

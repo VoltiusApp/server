@@ -1,5 +1,6 @@
 //! Lemon Squeezy metrics cached in-process; peers copy the newest cache (`peers::Peers::sync_ls`).
 
+use crate::settings::{self, Setting};
 use chrono::{DateTime, Datelike, Duration, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -153,8 +154,8 @@ impl LsCache {
             w.summary.refreshing = true;
         }
 
-        let api_key = std::env::var("LEMONSQUEEZY_API_KEY").unwrap_or_default();
-        let store_id = std::env::var("LEMONSQUEEZY_STORE_ID").unwrap_or_default();
+        let api_key = settings::get(Setting::LemonsqueezyApiKey).unwrap_or_default();
+        let store_id = settings::get(Setting::LemonsqueezyStoreId).unwrap_or_default();
         if api_key.is_empty() || store_id.is_empty() {
             return self.finish(Err("LEMONSQUEEZY_API_KEY or LEMONSQUEEZY_STORE_ID not set".to_string())).await;
         }
@@ -419,12 +420,12 @@ pub fn parse_ls_datetime(s: Option<&str>) -> Option<DateTime<Utc>> {
 /// Map a Lemon Squeezy variant id to our internal tier, reading the configured
 /// `LS_VARIANT_*` env vars. Returns `None` for unconfigured/unknown variants.
 pub fn tier_from_variant_id(variant_id: &str) -> Option<&'static str> {
-    let pro_monthly = std::env::var("LS_VARIANT_PRO_MONTHLY").ok();
-    let pro_yearly = std::env::var("LS_VARIANT_PRO_YEARLY").ok();
-    let teams_monthly = std::env::var("LS_VARIANT_TEAMS_MONTHLY").ok();
-    let teams_yearly = std::env::var("LS_VARIANT_TEAMS_YEARLY").ok();
-    let business_monthly = std::env::var("LS_VARIANT_BUSINESS_MONTHLY").ok();
-    let business_yearly = std::env::var("LS_VARIANT_BUSINESS_YEARLY").ok();
+    let pro_monthly = settings::get(Setting::LsVariantProMonthly);
+    let pro_yearly = settings::get(Setting::LsVariantProYearly);
+    let teams_monthly = settings::get(Setting::LsVariantTeamsMonthly);
+    let teams_yearly = settings::get(Setting::LsVariantTeamsYearly);
+    let business_monthly = settings::get(Setting::LsVariantBusinessMonthly);
+    let business_yearly = settings::get(Setting::LsVariantBusinessYearly);
 
     if pro_monthly.as_deref() == Some(variant_id) || pro_yearly.as_deref() == Some(variant_id) {
         Some("pro")
