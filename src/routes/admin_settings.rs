@@ -186,11 +186,18 @@ fn apply(saved: &Values, changes: Changes) -> (Changes, Values) {
 /// `password_given` is read from the request before [`apply`], because typing the saved password
 /// again is the usual way to confirm a move and would otherwise be dropped as a no-op.
 async fn check(changes: &Changes, saved: &Values, next: &Values, password_given: bool, admin: &str) -> Result<(), Refusal> {
-    let touches = |group: Group| changes.iter().any(|(s, _)| s.editable().is_some_and(|e| e.group == group));
+    let touches = |group: Group| changes.iter().any(|(s, _)| s.in_group(group));
     let after = |setting: Setting| settings::get_with(setting, next);
     let invalid = |e: String| Refusal::new(StatusCode::UNPROCESSABLE_ENTITY, "INVALID_SETTING").message(e);
     if touches(Group::Features) {
         Features::from_lookup(&after).map_err(invalid)?;
+    }
+    // Each limit stands alone, and only what is being saved is checked: an odd value in the
+    // environment does not block saving another limit.
+    for (setting, value) in changes {
+        if let (Some(value), true) = (value, crate::rate_limit::is_configured(*setting)) {
+            crate::rate_limit::check_configured(*setting, value).map_err(invalid)?;
+        }
     }
     if !touches(Group::Email) {
         return Ok(());
@@ -387,6 +394,27 @@ mod tests {
         save(&pool, Cipher::for_tests(), &admin, &[("REGISTRATION_ENABLED", None)]).await.unwrap();
         assert!(Features::from_env().registration);
         assert!(saved_keys(&pool).await.is_empty());
+        clean(&pool).await;
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_must_be_a_whole_number_above_zero() {
+        let pool = crate::test_pool_or_skip!();
+        let _lock = settings_table_lock().await;
+        let _env = EnvLockGuard(env_lock());
+        clean(&pool).await;
+        let admin = admin();
+        let saved_env = swap_env("AUTH_RATE_LIMIT", None);
+        for bad in ["0", "lots"] {
+            let refused = save(&pool, Cipher::for_tests(), &admin, &[("AUTH_RATE_LIMIT", Some(bad))]).await.unwrap_err();
+            assert_eq!(refused.code, "INVALID_SETTING", "{bad}");
+        }
+        let odd = swap_env("SYNC_RATE_LIMIT", Some("not a number"));
+        save(&pool, Cipher::for_tests(), &admin, &[("AUTH_RATE_LIMIT", Some("30"))]).await.unwrap();
+        swap_env("SYNC_RATE_LIMIT", odd.as_deref());
+        assert_eq!(crate::rate_limit::configured(Setting::AuthRateLimit), 30);
+        swap_env("AUTH_RATE_LIMIT", saved_env.as_deref());
+        assert_eq!(audit_details(&pool, &admin).await, vec![json!({ "key": "AUTH_RATE_LIMIT", "old": null, "new": "30" })]);
         clean(&pool).await;
     }
 

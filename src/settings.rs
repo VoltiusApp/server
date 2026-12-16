@@ -107,8 +107,8 @@ settings! {
 }
 
 /// Settings an admin can change in the dashboard. Each one takes effect without a restart: the
-/// features are read per request and every email is sent with the transport built from the
-/// current values.
+/// features are read per request, every email is sent with the transport built from the current
+/// values, and every rate limiter reads its limit on each check.
 pub const EDITABLE: &[Editable] = &[
     Editable { setting: Setting::RegistrationEnabled, group: Group::Features, kind: Kind::Flag },
     Editable { setting: Setting::TeamInvitesEnabled, group: Group::Features, kind: Kind::Flag },
@@ -123,6 +123,13 @@ pub const EDITABLE: &[Editable] = &[
     Editable { setting: Setting::SmtpTimeoutSecs, group: Group::Email, kind: Kind::Number },
     Editable { setting: Setting::ResendApiKey, group: Group::Email, kind: Kind::Secret },
     Editable { setting: Setting::ResendFrom, group: Group::Email, kind: Kind::Text },
+    Editable { setting: Setting::AuthRateLimit, group: Group::RateLimits, kind: Kind::Number },
+    Editable { setting: Setting::RegisterRateLimit, group: Group::RateLimits, kind: Kind::Number },
+    Editable { setting: Setting::SyncRateLimit, group: Group::RateLimits, kind: Kind::Number },
+    Editable { setting: Setting::InviteRateLimit, group: Group::RateLimits, kind: Kind::Number },
+    Editable { setting: Setting::WaitlistRateLimit, group: Group::RateLimits, kind: Kind::Number },
+    Editable { setting: Setting::UserSearchRateLimit, group: Group::RateLimits, kind: Kind::Number },
+    Editable { setting: Setting::StrangerKnockRateLimit, group: Group::RateLimits, kind: Kind::Number },
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -133,10 +140,11 @@ pub struct Editable {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum Group {
     Features,
     Email,
+    RateLimits,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,6 +173,10 @@ impl Setting {
 
     pub fn editable_by_key(key: &str) -> Option<&'static Editable> {
         EDITABLE.iter().find(|e| e.setting.key() == key)
+    }
+
+    pub fn in_group(self, group: Group) -> bool {
+        self.editable().is_some_and(|e| e.group == group)
     }
 
     pub fn is_secret(self) -> bool {
