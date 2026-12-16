@@ -183,7 +183,9 @@ fn apply(saved: &Values, changes: Changes) -> (Changes, Values) {
 }
 
 /// Checks each group a change touches with the parser the server reads it with.
-async fn check(changes: &Changes, saved: &Values, next: &Values, admin: &str) -> Result<(), Refusal> {
+/// `password_given` is read from the request before [`apply`], because typing the saved password
+/// again is the usual way to confirm a move and would otherwise be dropped as a no-op.
+async fn check(changes: &Changes, saved: &Values, next: &Values, password_given: bool, admin: &str) -> Result<(), Refusal> {
     let touches = |group: Group| changes.iter().any(|(s, _)| s.editable().is_some_and(|e| e.group == group));
     let after = |setting: Setting| settings::get_with(setting, next);
     let invalid = |e: String| Refusal::new(StatusCode::UNPROCESSABLE_ENTITY, "INVALID_SETTING").message(e);
@@ -200,7 +202,6 @@ async fn check(changes: &Changes, saved: &Values, next: &Values, admin: &str) ->
     let has = |setting| after(setting).is_some_and(|v| !v.is_empty());
     let credentials = matches!(transport, Transport::Smtp(_)) && has(Setting::SmtpUsername) && has(Setting::SmtpPassword);
     let moved = SMTP_DESTINATION.iter().any(|s| settings::get_with(*s, saved) != after(*s));
-    let password_given = changes.iter().any(|(s, v)| *s == Setting::SmtpPassword && v.is_some());
     if credentials && moved && !password_given {
         let refusal = Refusal::new(StatusCode::UNPROCESSABLE_ENTITY, "SMTP_PASSWORD_REQUIRED").key(Setting::SmtpPassword);
         return Err(if settings::env_wins(Setting::SmtpPassword) {
@@ -234,13 +235,14 @@ pub async fn update_settings(
 ) -> Result<Json<SettingsView>, Refusal> {
     let changes = parse_changes(body, &cipher)?;
     let saved = load_saved(&pool, &cipher).await?;
+    let password_given = changes.iter().any(|(s, v)| *s == Setting::SmtpPassword && v.is_some());
     let (changes, next) = apply(&saved, changes);
     if changes.is_empty() {
         return Ok(Json(view(&cipher)));
     }
     // Checked, test email included, before the lock is taken, so a slow mail server holds no
     // connection and blocks no other save; the lock then makes sure nothing changed meanwhile.
-    check(&changes, &saved, &next, &admin).await?;
+    check(&changes, &saved, &next, password_given, &admin).await?;
 
     let mut tx = pool.begin().await.map_err(|e| Refusal::internal("begin", e))?;
     store::lock(&mut tx).await.map_err(|e| Refusal::internal("lock", e))?;
@@ -455,6 +457,8 @@ mod tests {
         }
         let with_password = save(&pool, cipher.clone(), &admin, &[("SMTP_PORT", Some(other.as_str())), ("SMTP_PASSWORD", Some("hunter3"))]).await;
         assert_eq!(with_password.unwrap_err().code, "TEST_EMAIL_FAILED", "past the guard, on to the test email");
+        let same_password = save(&pool, cipher.clone(), &admin, &[("SMTP_PORT", Some(other.as_str())), ("SMTP_PASSWORD", Some("hunter2"))]).await;
+        assert_eq!(same_password.unwrap_err().code, "TEST_EMAIL_FAILED", "the saved password typed again confirms the move");
         let same_server = save(&pool, cipher.clone(), &admin, &[("SMTP_FROM", Some("other@example.com"))]).await;
         assert_eq!(same_server.unwrap_err().code, "TEST_EMAIL_FAILED", "the same server needs no password");
 

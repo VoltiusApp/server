@@ -15,7 +15,7 @@ use super::{Setting, EDITABLE};
 use crate::sync_notifier::{SyncEvent, SyncNotifier};
 use crate::two_factor::{open_bytes, seal_bytes};
 use chacha20poly1305::{aead::KeyInit, XChaCha20Poly1305};
-use hmac::{Hmac, Mac};
+use hkdf::Hkdf;
 use sha2::Sha256;
 use sqlx::{PgConnection, PgPool};
 use std::collections::HashMap;
@@ -215,17 +215,11 @@ impl Cipher {
     }
 }
 
-/// HKDF-SHA256 (RFC 5869) without a salt, for one 32-byte key: one HMAC to extract, one to expand.
-/// Written out over the `hmac` this crate already uses; the `hkdf` crate's current release needs a
-/// newer `sha2` than the rest of the server.
+/// HKDF-SHA256 (RFC 5869) without a salt, for one 32-byte key.
 fn hkdf_sha256(ikm: &[u8], info: &[u8]) -> [u8; 32] {
-    let mut extract = <Hmac<Sha256> as Mac>::new_from_slice(&[0u8; 32]).expect("hmac accepts any key length");
-    extract.update(ikm);
-    let prk = extract.finalize().into_bytes();
-    let mut expand = <Hmac<Sha256> as Mac>::new_from_slice(&prk).expect("hmac accepts any key length");
-    expand.update(info);
-    expand.update(&[1]);
-    expand.finalize().into_bytes().into()
+    let mut okm = [0u8; 32];
+    Hkdf::<Sha256>::new(None, ikm).expand(info, &mut okm).expect("32 bytes is a valid HKDF-SHA256 length");
+    okm
 }
 
 /// Fills this thread's copy for a test, and empties it again when dropped.
@@ -265,6 +259,13 @@ mod tests {
         let expected = "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d";
         let hex: String = okm.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(hex, expected);
+    }
+
+    #[test]
+    fn the_settings_key_stays_the_same() {
+        // Pinned so that secrets sealed with an earlier build still open; computed outside Rust.
+        let hex: String = hkdf_sha256(&[7u8; 32], HKDF_INFO).iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "8f73ce81f9acee4bc7d53aef97583a3aae06a807bb3e0f5d23bca9f8a177fc49");
     }
 
     #[test]
