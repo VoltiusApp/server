@@ -184,7 +184,12 @@ impl Transport {
 
     /// `from_env` plus the checks that build TLS state, so they run once at startup rather than per request.
     pub fn validated_from_env() -> Result<Self, String> {
-        let transport = Self::from_env()?;
+        Self::validated_from_lookup(&settings::get)
+    }
+
+    /// The same checks for a change an admin is about to save.
+    pub fn validated_from_lookup(get: &dyn Fn(Setting) -> Option<String>) -> Result<Self, String> {
+        let transport = Self::from_lookup(get)?;
         if let Transport::Smtp(smtp) = &transport {
             smtp.transport().map_err(|e| format!("SMTP_HOST={:?}: {e}", smtp.host))?;
         }
@@ -318,7 +323,8 @@ async fn send(to: &str, subject: &str, html: String, text: String) -> SendResult
 
 const TEST_EMAIL_BODY: &str = "Your Voltius server handed this message to its mail provider, so verification emails, team invitations and security notices will be sent the same way.";
 
-pub async fn send_test_email(transport: &Transport, to: &str) -> SendResult {
+/// `reason` ends the email and says what sent it.
+pub async fn send_test_email(transport: &Transport, to: &str, reason: &str) -> SendResult {
     if let Transport::Disabled = transport {
         return Err("email delivery is disabled: set EMAIL_PROVIDER with RESEND_API_KEY or SMTP_HOST".into());
     }
@@ -330,7 +336,7 @@ pub async fn send_test_email(transport: &Transport, to: &str) -> SendResult {
         &format!(r#"<p style="margin:0;">{TEST_EMAIL_BODY}</p>"#),
         "Open Voltius",
         &url,
-        "Sent by the send-test-email command of voltius-server.",
+        reason,
     );
     transport.send(to, "Voltius test email", html, TEST_EMAIL_BODY.to_string()).await
 }
@@ -416,7 +422,7 @@ pub async fn send_password_changed_email(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::time::Instant;
@@ -444,6 +450,9 @@ mod tests {
         assert_eq!((api_key.as_str(), from.as_str()), ("re_x", "Voltius <noreply@voltius.app>"));
         let Ok(Transport::Resend { from, .. }) = parse(&[("RESEND_API_KEY", "re_x"), ("RESEND_FROM", "A <a@b.c>")]) else { panic!() };
         assert_eq!(from, "A <a@b.c>");
+        // compose.yml passes RESEND_FROM as "" when it is unset.
+        let Ok(Transport::Resend { from, .. }) = parse(&[("RESEND_API_KEY", "re_x"), ("RESEND_FROM", "")]) else { panic!() };
+        assert_eq!(from, "Voltius <noreply@voltius.app>");
     }
 
     #[test]
@@ -516,13 +525,13 @@ mod tests {
     }
 
     #[derive(Clone, Copy, PartialEq)]
-    enum Mock {
+    pub(crate) enum Mock {
         Accept,
         RejectAuth,
         Silent,
     }
 
-    async fn mock_smtp(mode: Mock) -> (u16, JoinHandle<String>) {
+    pub(crate) async fn mock_smtp(mode: Mock) -> (u16, JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let handle = tokio::spawn(async move {
@@ -659,7 +668,7 @@ mod tests {
 
     #[tokio::test]
     async fn disabled_transport_refuses_the_test_email() {
-        assert!(send_test_email(&Transport::Disabled, "alice@example.org").await.is_err());
+        assert!(send_test_email(&Transport::Disabled, "alice@example.org", "test").await.is_err());
     }
 
     #[tokio::test]

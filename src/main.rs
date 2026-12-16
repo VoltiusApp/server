@@ -199,16 +199,16 @@ async fn main() {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
 
-    let email_transport = email::Transport::validated_from_env()
-        .unwrap_or_else(|e| panic!("Invalid email configuration: {e}"));
-    tracing::info!(transport = %email_transport, "Email delivery");
     let mut args = std::env::args().skip(1);
     if args.next().as_deref() == Some("send-test-email") {
         let Some(to) = args.next() else {
             eprintln!("usage: voltius-server send-test-email <address>");
             std::process::exit(2);
         };
-        match email::send_test_email(&email_transport, &to).await {
+        load_saved_settings_read_only().await;
+        let email_transport = email::Transport::validated_from_env()
+            .unwrap_or_else(|e| panic!("Invalid email configuration: {e}"));
+        match email::send_test_email(&email_transport, &to, "Sent by the send-test-email command of voltius-server.").await {
             Ok(()) => println!("Accepted for delivery to {to} by: {email_transport}"),
             Err(e) => {
                 eprintln!("Sending to {to} failed: {e}");
@@ -223,6 +223,12 @@ async fn main() {
     let _instance_lock = single_instance::acquire(&database_url).await;
 
     let pool = db::create_pool().await;
+
+    let settings_cipher = settings::store::Cipher::from_env();
+    if let Err(error) = settings::store::reload(&pool, &settings_cipher).await {
+        tracing::error!(%error, "Failed to load the settings saved in the dashboard; using the environment only");
+    }
+    check_email_settings();
 
     let internal_port: u16 = settings::parsed(Setting::InternalPort).unwrap_or(8081);
     let instance = instances::register(
@@ -271,6 +277,7 @@ async fn main() {
     observability::spawn_storage_refresher(pool.clone());
 
     let notifier = SyncNotifier::start(pool.clone(), &database_url).await;
+    settings::store::spawn_reload(&notifier, pool.clone(), settings_cipher.clone());
     let terminal_manager = TerminalManager::new();
     terminal_manager::spawn_session_events(&notifier, terminal_manager.clone(), pool.clone(), instance.id());
     let ready_notifier = notifier.clone();
@@ -981,8 +988,13 @@ async fn main() {
         .route("/v1/admin/churn", get(routes::admin::list_churn))
         .route("/v1/admin/presence", get(routes::admin::get_presence))
         .route("/v1/admin/instances", get(routes::admin::list_instances))
+        .route(
+            "/v1/admin/settings",
+            get(routes::admin_settings::get_settings).put(routes::admin_settings::update_settings),
+        )
         .layer(middleware::from_fn(terminal_manager::recheck_sessions_after_access_write))
         .layer(middleware::from_fn(auth::require_admin_key))
+        .layer(Extension(settings_cipher))
         .layer(Extension(notifier.clone()))
         .layer(Extension(peers.clone()));
 
@@ -1027,7 +1039,7 @@ async fn main() {
         .fallback(not_found)
         .layer(Extension(instance.clone()))
         .layer(Extension(ready_notifier))
-        .layer(Extension(features))
+        .layer(middleware::from_fn_with_state(features, features::current))
         .layer({
             let allow_origin = match settings::get(Setting::CorsOrigins) {
                 Some(s) => {
@@ -1088,6 +1100,33 @@ async fn main() {
         .serve(async { tokio::try_join!(public, internal).map(|_| ()) }, grace)
         .await;
     instance.deregister(&pool_for_shutdown).await;
+}
+
+/// Email checked once at startup, with the settings saved in the dashboard: a broken environment
+/// stops the server as it always did, a saved setting that no longer fits the environment does not,
+/// since the dashboard is where it gets fixed.
+fn check_email_settings() {
+    match email::Transport::validated_from_env() {
+        Ok(transport) => tracing::info!(%transport, "Email delivery"),
+        Err(error) if settings::store::any_stored(settings::Group::Email) => tracing::error!(
+            %error,
+            "The email settings saved in the dashboard do not work with the environment; emails fail until they are fixed"
+        ),
+        Err(error) => panic!("Invalid email configuration: {error}"),
+    }
+}
+
+/// For a command that runs before this instance takes its lock: reads the saved settings, writes nothing.
+async fn load_saved_settings_read_only() {
+    let Some(url) = settings::get(Setting::DatabaseUrl) else { return };
+    let options = sqlx::postgres::PgPoolOptions::new().max_connections(1).acquire_timeout(Duration::from_secs(5));
+    let loaded = match options.connect(&url).await {
+        Ok(pool) => settings::store::reload(&pool, &settings::store::Cipher::from_env()).await,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = loaded {
+        tracing::warn!(%error, "Could not read the settings saved in the dashboard; using the environment only");
+    }
 }
 
 async fn bind(addr: &str) -> Option<tokio::net::TcpListener> {

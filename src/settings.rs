@@ -1,15 +1,20 @@
 //! Every setting the server reads, and the one place that reads it.
 //!
-//! All values come from the environment today. Code asks for a [`Setting`] here instead of
-//! calling `std::env::var` itself, so that a value stored in the database can later be added
-//! behind [`get`] without touching the callers. `clippy.toml` rejects a direct read elsewhere.
+//! Code asks for a [`Setting`] here instead of calling `std::env::var` itself; `clippy.toml`
+//! rejects a direct read elsewhere. A value comes from the environment, or, for the settings in
+//! [`EDITABLE`], from what an admin saved in the dashboard ([`store`]). A variable set to a
+//! non-empty value in the environment always wins, so an install configured through `.env`
+//! behaves as before and the hosted service stays on its environment.
 
+pub mod store;
+
+use serde::Serialize;
 use std::str::FromStr;
 
 macro_rules! settings {
     ($($name:ident => $key:literal,)*) => {
         /// A value the server reads from its configuration.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum Setting {
             $($name,)*
         }
@@ -101,9 +106,116 @@ settings! {
     LsVariantBusinessYearly => "LS_VARIANT_BUSINESS_YEARLY",
 }
 
-/// The raw value, or `None` when it is unset or not valid UTF-8 (what `std::env::var(..).ok()` gives).
-#[allow(clippy::disallowed_methods)] // the one sanctioned read
+/// Settings an admin can change in the dashboard. Each one takes effect without a restart: the
+/// features are read per request and every email is sent with the transport built from the
+/// current values.
+pub const EDITABLE: &[Editable] = &[
+    Editable { setting: Setting::RegistrationEnabled, group: Group::Features, kind: Kind::Flag },
+    Editable { setting: Setting::TeamInvitesEnabled, group: Group::Features, kind: Kind::Flag },
+    Editable { setting: Setting::HandlesFromEmail, group: Group::Features, kind: Kind::Flag },
+    Editable { setting: Setting::EmailProvider, group: Group::Email, kind: Kind::Choice(&["resend", "smtp", "disabled"]) },
+    Editable { setting: Setting::SmtpHost, group: Group::Email, kind: Kind::Text },
+    Editable { setting: Setting::SmtpPort, group: Group::Email, kind: Kind::Number },
+    Editable { setting: Setting::SmtpSecurity, group: Group::Email, kind: Kind::Choice(&["starttls", "tls", "none"]) },
+    Editable { setting: Setting::SmtpUsername, group: Group::Email, kind: Kind::Text },
+    Editable { setting: Setting::SmtpPassword, group: Group::Email, kind: Kind::Secret },
+    Editable { setting: Setting::SmtpFrom, group: Group::Email, kind: Kind::Text },
+    Editable { setting: Setting::SmtpTimeoutSecs, group: Group::Email, kind: Kind::Number },
+    Editable { setting: Setting::ResendApiKey, group: Group::Email, kind: Kind::Secret },
+    Editable { setting: Setting::ResendFrom, group: Group::Email, kind: Kind::Text },
+];
+
+#[derive(Clone, Copy, Debug)]
+pub struct Editable {
+    pub setting: Setting,
+    pub group: Group,
+    pub kind: Kind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Group {
+    Features,
+    Email,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Flag,
+    Text,
+    Number,
+    Choice(&'static [&'static str]),
+    /// Stored sealed and never returned, only whether one is set.
+    Secret,
+}
+
+/// Where the value [`get`] returns comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    Env,
+    Database,
+    Default,
+}
+
+impl Setting {
+    pub fn editable(self) -> Option<&'static Editable> {
+        EDITABLE.iter().find(|e| e.setting == self)
+    }
+
+    pub fn editable_by_key(key: &str) -> Option<&'static Editable> {
+        EDITABLE.iter().find(|e| e.setting.key() == key)
+    }
+
+    pub fn is_secret(self) -> bool {
+        self.editable().is_some_and(|e| e.kind == Kind::Secret)
+    }
+}
+
+/// The value, or `None` when it is unset or not valid UTF-8.
+///
+/// A non-empty environment variable wins. Otherwise a value saved in the dashboard is used, and
+/// without one the environment's answer stands, empty string included, as it always did.
 pub fn get(setting: Setting) -> Option<String> {
+    resolve(setting, store::stored(setting))
+}
+
+/// What [`get`] would return were `saved` the dashboard's values, to check a change before saving it.
+pub fn get_with(setting: Setting, saved: &store::Values) -> Option<String> {
+    resolve(setting, saved.get(&setting).cloned())
+}
+
+fn resolve(setting: Setting, saved: Option<String>) -> Option<String> {
+    let env = from_env(setting);
+    if set_in_env(&env) {
+        return env;
+    }
+    saved.or(env)
+}
+
+/// Where [`get`] takes its answer from.
+pub fn source(setting: Setting) -> Source {
+    if env_wins(setting) {
+        Source::Env
+    } else if store::stored(setting).is_some() {
+        Source::Database
+    } else {
+        Source::Default
+    }
+}
+
+/// The environment alone. Compose passes every variable it knows, unset ones as `""`, so only a
+/// non-empty value counts as set.
+pub fn env_wins(setting: Setting) -> bool {
+    set_in_env(&from_env(setting))
+}
+
+fn set_in_env(value: &Option<String>) -> bool {
+    value.as_deref().is_some_and(|v| !v.is_empty())
+}
+
+#[allow(clippy::disallowed_methods)] // the one sanctioned read
+fn from_env(setting: Setting) -> Option<String> {
     std::env::var(setting.key()).ok()
 }
 
@@ -124,6 +236,27 @@ mod tests {
         let before = keys.len();
         keys.dedup();
         assert_eq!(before, keys.len(), "two settings share a key");
+    }
+
+    #[test]
+    fn a_non_empty_variable_wins_over_a_saved_value() {
+        let _env = EnvLockGuard(env_lock());
+        let key = Setting::SmtpHost.key();
+        let saved_env = swap_env(key, None);
+        let _stored = store::StoredForTest::set(&[(Setting::SmtpHost, "saved.example.org")]);
+
+        assert_eq!(get(Setting::SmtpHost).as_deref(), Some("saved.example.org"));
+        assert_eq!(source(Setting::SmtpHost), Source::Database);
+
+        swap_env(key, Some(""));
+        assert_eq!(get(Setting::SmtpHost).as_deref(), Some("saved.example.org"), "compose passes unset variables as empty");
+
+        swap_env(key, Some("env.example.org"));
+        assert_eq!(get(Setting::SmtpHost).as_deref(), Some("env.example.org"));
+        assert_eq!(source(Setting::SmtpHost), Source::Env);
+        assert!(env_wins(Setting::SmtpHost));
+
+        swap_env(key, saved_env.as_deref());
     }
 
     #[test]

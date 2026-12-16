@@ -2,7 +2,7 @@
 
 use crate::settings::{self, Setting};
 use axum::{
-    extract::Request,
+    extract::{Request, State},
     http::StatusCode,
     middleware::Next,
     response::Response,
@@ -18,11 +18,20 @@ pub struct Features {
 
 impl Features {
     pub fn from_env() -> Self {
-        Self {
-            registration: flag(Setting::RegistrationEnabled, true),
-            team_invites: flag(Setting::TeamInvitesEnabled, true),
-            handles_from_email: flag(Setting::HandlesFromEmail, false),
-        }
+        Self::from_lookup(&settings::get).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// The switches as `get` reports them; also checks a change before it is saved.
+    pub fn from_lookup(get: &dyn Fn(Setting) -> Option<String>) -> Result<Self, String> {
+        let flag = |setting: Setting, default: bool| {
+            parse_flag(get(setting).as_deref(), default)
+                .map_err(|v| format!("{}={v:?} is not a boolean (use true or false)", setting.key()))
+        };
+        Ok(Self {
+            registration: flag(Setting::RegistrationEnabled, true)?,
+            team_invites: flag(Setting::TeamInvitesEnabled, true)?,
+            handles_from_email: flag(Setting::HandlesFromEmail, false)?,
+        })
     }
 
     pub(crate) fn registration_open(&self) -> Result<(), crate::routes::ApiError> {
@@ -38,11 +47,6 @@ impl Features {
     }
 }
 
-fn flag(setting: Setting, default: bool) -> bool {
-    parse_flag(settings::get(setting).as_deref(), default)
-        .unwrap_or_else(|v| panic!("{}={v:?} is not a boolean (use true or false)", setting.key()))
-}
-
 // A typo must not silently leave a feature the operator meant to close open.
 fn parse_flag(value: Option<&str>, default: bool) -> Result<bool, String> {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
@@ -51,6 +55,17 @@ fn parse_flag(value: Option<&str>, default: bool) -> Result<bool, String> {
         Some("false") | Some("0") | Some("no") | Some("off") => Ok(false),
         Some(other) => Err(other.to_string()),
     }
+}
+
+/// Puts the switches as they are now on each request, so a change saved in the dashboard applies
+/// to the next request. `startup` stands in should they ever fail to parse, which saving prevents.
+pub async fn current(State(startup): State<Features>, mut req: Request, next: Next) -> Response {
+    let features = Features::from_lookup(&settings::get).unwrap_or_else(|e| {
+        tracing::error!(error = %e, "Feature switches do not parse; keeping the ones from startup");
+        startup
+    });
+    req.extensions_mut().insert(features);
+    next.run(req).await
 }
 
 async fn deny_unless(enabled: bool, code: &'static str, req: Request, next: Next) -> Response {
@@ -108,6 +123,28 @@ mod tests {
             statuses.push(resp.status());
         }
         (statuses[0], statuses[1])
+    }
+
+    #[tokio::test]
+    async fn a_saved_switch_applies_to_the_next_request() {
+        let app = Router::new()
+            .route("/register", post(register_handler))
+            .layer(axum::middleware::from_fn_with_state(Features::open(), current));
+        let status = |app: Router| async move {
+            app.oneshot(Request::post("/register").body(Body::empty()).unwrap()).await.unwrap().status()
+        };
+        assert_eq!(status(app.clone()).await, StatusCode::OK);
+        let _saved = crate::settings::store::StoredForTest::set(&[(Setting::RegistrationEnabled, "false")]);
+        assert_eq!(status(app).await, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn a_bad_value_names_its_setting() {
+        let lookup = |s: Setting| (s == Setting::TeamInvitesEnabled).then(|| "maybe".to_string());
+        assert_eq!(
+            Features::from_lookup(&lookup),
+            Err("TEAM_INVITES_ENABLED=\"maybe\" is not a boolean (use true or false)".to_string())
+        );
     }
 
     #[test]

@@ -7,7 +7,7 @@ use axum::{
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use chacha20poly1305::{
-    aead::{Aead, AeadCore, KeyInit, OsRng},
+    aead::{Aead, AeadCore, KeyInit, OsRng, Payload},
     XChaCha20Poly1305, XNonce,
 };
 use chrono::Utc;
@@ -47,12 +47,8 @@ impl SeedCipher {
     }
 
     fn parse(value: Option<&str>) -> Result<Self, &'static str> {
-        let Some(encoded) = value.map(str::trim).filter(|v| !v.is_empty()) else {
-            return Ok(Self(None));
-        };
-        let key = B64.decode(encoded).map_err(|_| "is not valid base64")?;
-        let cipher = XChaCha20Poly1305::new_from_slice(&key).map_err(|_| "is not 32 bytes long")?;
-        Ok(Self(Some(Arc::new(cipher))))
+        let cipher = decode_key(value)?.map(|key| Arc::new(XChaCha20Poly1305::new_from_slice(&key).expect("32 bytes")));
+        Ok(Self(cipher))
     }
 
     pub fn available(&self) -> bool {
@@ -60,21 +56,11 @@ impl SeedCipher {
     }
 
     pub fn seal(&self, seed: &[u8]) -> Option<String> {
-        let cipher = self.0.as_ref()?;
-        let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
-        let mut sealed = nonce.to_vec();
-        sealed.extend(cipher.encrypt(&nonce, seed).ok()?);
-        Some(B64.encode(sealed))
+        seal_bytes(self.0.as_ref()?, seed, b"").map(|sealed| B64.encode(sealed))
     }
 
     fn open(&self, sealed: &str) -> Option<Vec<u8>> {
-        let cipher = self.0.as_ref()?;
-        let bytes = B64.decode(sealed).ok()?;
-        if bytes.len() <= NONCE_LEN {
-            return None;
-        }
-        let (nonce, ciphertext) = bytes.split_at(NONCE_LEN);
-        cipher.decrypt(XNonce::from_slice(nonce), ciphertext).ok()
+        open_bytes(self.0.as_ref()?, &B64.decode(sealed).ok()?, b"")
     }
 
     #[cfg(test)]
@@ -86,6 +72,31 @@ impl SeedCipher {
     pub fn absent() -> Self {
         Self(None)
     }
+}
+
+/// A fresh nonce followed by the ciphertext of `msg`, authenticated together with `aad`.
+pub(crate) fn seal_bytes(cipher: &XChaCha20Poly1305, msg: &[u8], aad: &[u8]) -> Option<Vec<u8>> {
+    let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+    let mut sealed = nonce.to_vec();
+    sealed.extend(cipher.encrypt(&nonce, Payload { msg, aad }).ok()?);
+    Some(sealed)
+}
+
+pub(crate) fn open_bytes(cipher: &XChaCha20Poly1305, sealed: &[u8], aad: &[u8]) -> Option<Vec<u8>> {
+    if sealed.len() <= NONCE_LEN {
+        return None;
+    }
+    let (nonce, msg) = sealed.split_at(NONCE_LEN);
+    cipher.decrypt(XNonce::from_slice(nonce), Payload { msg, aad }).ok()
+}
+
+/// `TOTP_ENC_KEY` as raw key bytes, or `None` when it is unset or empty.
+pub(crate) fn decode_key(value: Option<&str>) -> Result<Option<[u8; 32]>, &'static str> {
+    let Some(encoded) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let key = B64.decode(encoded).map_err(|_| "is not valid base64")?;
+    key.try_into().map(Some).map_err(|_| "is not 32 bytes long")
 }
 
 pub fn generate_seed() -> [u8; 20] {
