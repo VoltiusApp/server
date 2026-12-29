@@ -218,4 +218,4 @@ Verify: the key no longer authenticates; the account is gone. Rollback: none (sa
 - Unknown: how long SEPA stays `incomplete`; if days, `effective_tier` treats any linked sub as paid and must be fixed.
 - No plan-change portal under MP: upgrades use the new upgrade endpoint; downgrades are scheduled at renewal by `POST /v1/billing/downgrade` (subscription schedule; never `/cancel` a schedule, it cancels the subscription).
 - Seat decrease below the member count is refused with 422 `SEATS_BELOW_MEMBERS` (body carries `used`); new teams still show `seat_plan='free'` until reconcile (pre-existing).
-- Cosmetic and race items (sync_subscription last-writer-wins, admin counts include incomplete, repo-wide `cargo fmt` PR) are not cutover blockers.
+- Cosmetic and race items (admin counts include incomplete, repo-wide `cargo fmt` PR) are not cutover blockers.
