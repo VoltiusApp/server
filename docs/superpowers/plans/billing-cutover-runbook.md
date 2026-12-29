@@ -77,6 +77,19 @@ Action: owner edits `.env.prod` himself (nobody else reads or prints it; edit in
 Verify: owner reads each id against the live dashboard: right plan and interval, USD, live mode (not sandbox ids from `acct_1UjIWQEhMj99zb8w`); for each `BILLING_PRODUCT_*` both live product ids of the plan are listed.
 Rollback: restore the dated copy of `.env.prod`.
 
+## Step 2b: Failed payment settings
+
+- [ ] GO (owner)
+
+The server keeps the plan while a subscription is `past_due`, `unpaid` or `paused`. Only a subscription that ends in Stripe (`customer.subscription.deleted`) takes the plan away, so Stripe has to end it after the last retry.
+
+Action: Stripe dashboard (live mode) → Billing → Revenue recovery → Retries → Subscription status:
+- "If all retries for a payment fail": **Cancel the subscription**. With the other choices (leave past due, mark unpaid, pause), an account that stopped paying keeps its plan for good.
+- "When the first payment attempt for a renewal fails": do not choose **Pause the subscription**.
+
+Verify: reload the page and read both settings back. They apply to the whole account, so check them in live mode and not in the sandbox. If they are missing or locked for Managed Payments subscriptions, ask Stripe support what happens after the last retry before step 3.
+Rollback: set the previous values again (no effect on LS).
+
 ## Step 3-pre: Build the image
 
 - [ ] GO (owner)
@@ -208,6 +221,8 @@ Verify: the key no longer authenticates; the account is gone. Rollback: none (sa
 - Confirm no dev or staging DB applied the old migration 077, nor a pre-`billing_interval` version of migration 078 (078 was edited on the branch); reset or recreate any such DB before running this branch. Prod never ran either. This is a pre-deploy concern: check it before step 3.
 - Watch a customer cancelling via the Managed Payments portal while a downgrade schedule is active: check the schedule is released or cancelled consistently and the webhook cleared `billing_scheduled_*` in the DB; if not, fix by hand in Stripe.
 - Watch the first real scheduled downgrade (the sandbox cannot simulate the renewal). Before its `effective_at` (admin user page "Scheduled", or `billing_scheduled_at`): the Stripe subscription has a schedule with two phases, phase 0 the current price and quantity ending at the period end, phase 1 the lower price, `iterations` 1, both `proration_behavior` none, `end_behavior` release. After the renewal: the renewal invoice amount equals the lower price (times the scheduled seats, plus tax) with no proration line and no credit; the `customer.subscription.updated` webhook moved `subscription_tier` to the scheduled tier and cleared `billing_scheduled_*`; the payment method carried over (invoice paid); a Pro target's team members lost access as for any tier drop. If the invoice or tier is wrong, fix the subscription in Stripe by hand before the customer notices, and stop offering self-serve downgrades until understood.
+
+- Watch the first renewal whose payment fails for good: after the last retry Stripe cancels the subscription, the `customer.subscription.deleted` webhook arrives and the user is on `free`. If the subscription stays `past_due` or `unpaid` instead, step 2b is not set as described.
 
 ## Remaining items from plan 1 relevant to cutover
 
