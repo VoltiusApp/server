@@ -1,4 +1,5 @@
 use super::{config::stripe_secret_key, normalise_stripe_status, SubscriptionState};
+use crate::settings::{self, Setting};
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use serde_json::Value;
@@ -37,8 +38,7 @@ pub struct CheckoutParams<'a> {
 }
 
 fn base_url() -> String {
-    std::env::var("STRIPE_API_BASE")
-        .ok()
+    settings::get(Setting::StripeApiBase)
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "https://api.stripe.com".to_string())
 }

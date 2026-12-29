@@ -445,8 +445,6 @@ mod db_tests {
         assert_eq!(stored(&pool, team, user).await.as_deref(), Some("Jan Nováková"));
     }
 
-    use crate::PresenceMap;
-
     #[tokio::test]
     async fn members_list_returns_the_name() {
         let pool = test_pool_or_skip!();
@@ -457,9 +455,8 @@ mod db_tests {
         add_member(&pool, team, target).await;
         put(&pool, admin, team, target, Some("Jan")).await.unwrap();
 
-        let presence: PresenceMap = std::sync::Arc::new(dashmap::DashMap::new());
         let Json(rows) = crate::routes::teams::list_members(
-            State(pool.clone()), Extension(AuthUser(admin)), Extension(presence), Path(team),
+            State(pool.clone()), Extension(AuthUser(admin)), Path(team),
         )
         .await
         .unwrap();

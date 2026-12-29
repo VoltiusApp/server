@@ -1,5 +1,6 @@
 //! Passkeys as a second factor: the relying party, browser ceremonies and the codes they hand back.
 
+use crate::settings::{self, Setting};
 use std::sync::Arc;
 
 use axum::http::StatusCode;
@@ -195,7 +196,7 @@ impl ReturnTo {
 
 impl Passkeys {
     pub fn from_env() -> Self {
-        Self::parse(std::env::var("WEBAUTHN_RP_ID").ok().as_deref(), &crate::email::app_url())
+        Self::parse(settings::get(Setting::WebauthnRpId).as_deref(), &crate::email::app_url())
             .unwrap_or_else(|why| panic!("WEBAUTHN_RP_ID {why}"))
     }
 

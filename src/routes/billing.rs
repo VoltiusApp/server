@@ -1,3 +1,4 @@
+use crate::settings::{self, Setting};
 use axum::{
     extract::State,
     http::StatusCode,
@@ -112,8 +113,7 @@ pub(crate) fn migration_pending_response() -> Response {
 }
 
 fn return_url() -> String {
-    std::env::var("BILLING_RETURN_URL")
-        .ok()
+    settings::get(Setting::BillingReturnUrl)
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| DEFAULT_RETURN_URL.to_string())
@@ -784,6 +784,7 @@ mod tests {
         user
     }
 
+    #[allow(clippy::result_large_err)]
     async fn set_seats(pool: &PgPool, user: Uuid, seats: u32) -> Result<StatusCode, Response> {
         let res = update_seats(
             State(pool.clone()),

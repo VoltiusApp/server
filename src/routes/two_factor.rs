@@ -270,7 +270,7 @@ pub(crate) mod tests {
 
     pub(crate) fn jwt_env() -> EnvLockGuard {
         let guard = env_lock();
-        std::env::set_var("JWT_SECRET", "ci-test-secret");
+        crate::test_support::set_jwt_secret();
         EnvLockGuard(guard)
     }
 

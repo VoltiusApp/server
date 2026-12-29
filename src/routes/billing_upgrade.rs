@@ -589,6 +589,7 @@ mod tests {
         })
     }
 
+    #[allow(clippy::result_large_err)]
     async fn preview(
         pool: &PgPool,
         user: Uuid,
@@ -603,6 +604,7 @@ mod tests {
         .await
     }
 
+    #[allow(clippy::result_large_err)]
     async fn apply(
         pool: &PgPool,
         user: Uuid,

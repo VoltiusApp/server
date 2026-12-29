@@ -1,3 +1,4 @@
+use crate::settings::{self, Setting};
 use chrono::{Duration, Utc};
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
@@ -64,10 +65,14 @@ impl Claims {
     }
 }
 
-fn secret() -> Vec<u8> {
-    std::env::var("JWT_SECRET")
+pub(crate) fn secret() -> Vec<u8> {
+    settings::get(Setting::JwtSecret)
         .expect("JWT_SECRET must be set")
         .into_bytes()
+}
+
+fn sign<T: Serialize>(claims: &T) -> Result<String, jsonwebtoken::errors::Error> {
+    encode(&Header::default(), claims, &EncodingKey::from_secret(&secret())?)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -99,11 +104,7 @@ pub fn create_access_token(
         seat_team: plan.seat_team,
         sid,
     };
-    encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(&secret()),
-    )
+    sign(&claims)
 }
 
 pub const PENDING_SECOND_FACTOR: &str = "2fa_pending";
@@ -135,11 +136,7 @@ fn bare_token(
         seat_team: None,
         sid,
     };
-    encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(&secret()),
-    )
+    sign(&claims)
 }
 
 pub fn create_refresh_token(
@@ -163,7 +160,7 @@ pub fn validate_token(
 ) -> Result<Claims, jsonwebtoken::errors::Error> {
     let data = decode::<Claims>(
         token,
-        &DecodingKey::from_secret(&secret()),
+        &DecodingKey::from_secret(&secret())?,
         &Validation::default(),
     )?;
     if data.claims.kind != expected_kind {
@@ -172,6 +169,17 @@ pub fn validate_token(
         ));
     }
     Ok(data.claims)
+}
+
+/// The `sub` of a token whose signature was not checked: for logs only, never for access.
+pub fn unverified_subject(token: &str) -> Option<Uuid> {
+    #[derive(Deserialize)]
+    struct Subject {
+        sub: Uuid,
+    }
+    jsonwebtoken::dangerous::insecure_decode_claims::<Subject>(token)
+        .ok()
+        .map(|claims| claims.sub)
 }
 
 #[cfg(test)]
@@ -207,7 +215,7 @@ pub(crate) mod tests {
                 is_admin: false,
                 is_banned: false,
             },
-            &EncodingKey::from_secret(secret.as_bytes()),
+            &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
         )
         .unwrap()
     }
@@ -217,7 +225,7 @@ pub(crate) mod tests {
         // Serialize JWT_SECRET mutation against other env-touching tests (e.g. the
         // auth middleware tests set a different secret); the lock has no async here.
         let _guard = crate::test_support::env_lock();
-        std::env::set_var("JWT_SECRET", "test-secret");
+        crate::test_support::set_jwt_secret();
         let user_id = Uuid::new_v4();
 
         let token = create_access_token(user_id, PlanClaims::own("pro"), None, false, false, false, true, None).unwrap();
@@ -230,10 +238,10 @@ pub(crate) mod tests {
     #[test]
     fn legacy_token_decodes_with_defaults_for_later_claims() {
         let _guard = crate::test_support::env_lock();
-        std::env::set_var("JWT_SECRET", "test-secret");
+        crate::test_support::set_jwt_secret();
         let user_id = Uuid::new_v4();
 
-        let claims = validate_token(&legacy_token(user_id, "access", "test-secret"), "access").unwrap();
+        let claims = validate_token(&legacy_token(user_id, "access", crate::test_support::TEST_JWT_SECRET), "access").unwrap();
 
         assert!(!claims.email_verified);
         assert_eq!(claims.ver, 0);
@@ -243,7 +251,7 @@ pub(crate) mod tests {
     #[test]
     fn a_pending_token_passes_for_nothing_else() {
         let _guard = crate::test_support::env_lock();
-        std::env::set_var("JWT_SECRET", "test-secret");
+        crate::test_support::set_jwt_secret();
 
         let token = create_pending_token(Uuid::new_v4(), 3).unwrap();
 
@@ -255,7 +263,7 @@ pub(crate) mod tests {
     #[test]
     fn two_pending_tokens_for_one_account_never_match() {
         let _guard = crate::test_support::env_lock();
-        std::env::set_var("JWT_SECRET", "test-secret");
+        crate::test_support::set_jwt_secret();
         let user = Uuid::new_v4();
 
         assert_ne!(create_pending_token(user, 3).unwrap(), create_pending_token(user, 3).unwrap());
@@ -264,7 +272,7 @@ pub(crate) mod tests {
     #[test]
     fn refresh_token_carries_the_token_version() {
         let _guard = crate::test_support::env_lock();
-        std::env::set_var("JWT_SECRET", "test-secret");
+        crate::test_support::set_jwt_secret();
 
         let token = create_refresh_token(Uuid::new_v4(), 7, None).unwrap();
 
@@ -274,8 +282,8 @@ pub(crate) mod tests {
     #[test]
     fn old_token_without_seat_claims_falls_back_to_tier() {
         let _guard = crate::test_support::env_lock();
-        std::env::set_var("JWT_SECRET", "test-secret");
-        let claims = validate_token(&legacy_token(Uuid::new_v4(), "access", "test-secret"), "access").unwrap();
+        crate::test_support::set_jwt_secret();
+        let claims = validate_token(&legacy_token(Uuid::new_v4(), "access", crate::test_support::TEST_JWT_SECRET), "access").unwrap();
         assert_eq!(claims.seat_team, None);
         assert_eq!(claims.billing_tier(), "pro");
     }
@@ -283,7 +291,7 @@ pub(crate) mod tests {
     #[test]
     fn seat_claims_round_trip() {
         let _guard = crate::test_support::env_lock();
-        std::env::set_var("JWT_SECRET", "test-secret");
+        crate::test_support::set_jwt_secret();
         let seat = SeatTeamClaim { id: Uuid::new_v4(), trial: true };
         let token =
             create_access_token(
@@ -302,5 +310,13 @@ pub(crate) mod tests {
         assert_eq!(claims.billing_tier(), "free");
         assert_eq!(claims.seat_team, Some(seat));
         assert!(!claims.owns_teams_plan());
+    }
+
+    #[test]
+    fn unverified_subject_reads_any_signature() {
+        let user_id = Uuid::new_v4();
+        let token = legacy_token(user_id, "refresh", "some-other-secret");
+        assert_eq!(unverified_subject(&token), Some(user_id));
+        assert_eq!(unverified_subject("not.a.jwt"), None);
     }
 }

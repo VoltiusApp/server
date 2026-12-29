@@ -1,3 +1,4 @@
+use crate::settings::{self, Setting};
 use axum::{
     body::Bytes,
     extract::State,
@@ -93,8 +94,7 @@ pub async fn resend_webhook(
     headers: HeaderMap,
     body: Bytes,
 ) -> StatusCode {
-    let Some(secret) = std::env::var("RESEND_WEBHOOK_SECRET")
-        .ok()
+    let Some(secret) = settings::get(Setting::ResendWebhookSecret)
         .filter(|s| !s.is_empty())
     else {
         error!("RESEND_WEBHOOK_SECRET not set — rejecting Resend webhook");

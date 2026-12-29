@@ -11,11 +11,7 @@ pub async fn get_metrics(
     State(pool): State<PgPool>,
     Extension(handle): Extension<PrometheusHandle>,
 ) -> impl IntoResponse {
-    let size = pool.size() as f64;
-    let idle = pool.num_idle() as f64;
-    metrics::gauge!("voltius_db_pool_connections", "state" => "in_use").set(size - idle);
-    metrics::gauge!("voltius_db_pool_connections", "state" => "idle").set(idle);
-
+    crate::observability::record_pool(&pool);
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
@@ -120,6 +116,10 @@ mod tests {
         assert!(
             body.contains("voltius_build_info"),
             "build info missing from:\n{body}"
+        );
+        assert!(
+            body.contains(&format!("server_instance=\"{}\"", uuid::Uuid::nil())),
+            "instance label missing from:\n{body}"
         );
     }
 }

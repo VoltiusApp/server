@@ -1,9 +1,10 @@
+use crate::settings::{self, Setting};
 use sqlx::{Connection, PgConnection};
 use tracing::{error, info, warn};
 
 /// Arbitrary but fixed: "voltius" in ASCII, truncated. Any second process using
 /// this database must pick the same number or the guard is pointless.
-const LOCK_KEY: i64 = 0x0076_6F6C_7469_7573;
+pub(crate) const LOCK_KEY: i64 = 0x0076_6F6C_7469_7573;
 
 /// Held for the process lifetime. Dropping it releases the lock, which is what
 /// makes a crashed or stopped instance free it without any cleanup step.
@@ -11,13 +12,10 @@ pub struct InstanceLock {
     _conn: PgConnection,
 }
 
-/// Refuses to start when another process already holds the lock on this
-/// database. Several instances cannot serve correctly yet — the sync notifier,
-/// terminal sessions, rate limiters and presence are all per-process, so a
-/// second one disagrees with the first silently. Set
-/// `ALLOW_MULTIPLE_INSTANCES=true` once that is no longer true.
+/// Without `ALLOW_MULTIPLE_INSTANCES=true`, holds a lock on the database and refuses to start while
+/// another such instance holds it. An instance with the flag neither takes nor checks the lock.
 pub async fn acquire(database_url: &str) -> Option<InstanceLock> {
-    if std::env::var("ALLOW_MULTIPLE_INSTANCES")
+    if settings::get(Setting::AllowMultipleInstances)
         .map(|v| v == "true")
         .unwrap_or(false)
     {
@@ -43,11 +41,10 @@ pub async fn acquire(database_url: &str) -> Option<InstanceLock> {
 
     if !taken {
         error!(
-            "another voltius-server is already running against this database. \
-             Several instances cannot serve correctly yet: sync events, terminal \
-             sessions, rate limits and presence are per-process, and a second \
-             instance disagrees with the first without erroring. Stop the other \
-             one, or set ALLOW_MULTIPLE_INSTANCES=true if you know it is safe."
+            "another voltius-server without ALLOW_MULTIPLE_INSTANCES is already \
+             running against this database. Stop it, or to run several instances \
+             on purpose set ALLOW_MULTIPLE_INSTANCES=true on all of them: see \
+             docs/runbooks/deploy-server.md, \"Two instances\"."
         );
         std::process::exit(1);
     }

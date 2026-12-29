@@ -1,9 +1,9 @@
-//! Stripe-backed admin billing metrics, cached in-process and refreshed every
-//! 5 minutes so the admin overview never blocks on Stripe.
+//! Stripe-backed admin billing metrics, cached in-process so the admin overview never blocks on
+//! Stripe; peers copy the newest cache (`peers::Peers::sync_billing`).
 
 use super::{stripe, stripe_secret_key};
 use chrono::{DateTime, Datelike, Duration, TimeZone, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::PgPool;
 use std::collections::HashSet;
@@ -12,23 +12,17 @@ use std::time::Duration as StdDuration;
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 
+pub const REFRESH_EVERY: StdDuration = StdDuration::from_secs(300);
+pub const SYNC_EVERY: StdDuration = StdDuration::from_secs(30);
 const SUBSCRIPTION_PAGE_CAP: usize = 200;
 const INVOICE_PAGE_CAP: usize = 20;
 
 #[derive(Clone, Default)]
 pub struct BillingCache {
-    inner: Arc<RwLock<BillingCacheInner>>,
+    inner: Arc<RwLock<BillingSummaryResponse>>,
 }
 
-#[derive(Default)]
-struct BillingCacheInner {
-    metrics: Option<BillingMetrics>,
-    refreshed_at: Option<DateTime<Utc>>,
-    last_error: Option<String>,
-    refreshing: bool,
-}
-
-#[derive(Clone, Serialize, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug, Default)]
 pub struct BillingMetrics {
     pub mrr_cents: i64,
     pub mrr_monthly_cents: i64,
@@ -44,7 +38,7 @@ pub struct BillingMetrics {
     pub currency: String,
 }
 
-#[derive(Clone, Serialize, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct BillingRecentOrder {
     pub id: String,
     pub email: Option<String>,
@@ -55,22 +49,92 @@ pub struct BillingRecentOrder {
     pub refunded: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 pub struct BillingSummaryResponse {
     pub metrics: Option<BillingMetrics>,
     pub refreshed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub attempted_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
     pub refreshing: bool,
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize, Default, Debug, PartialEq)]
+pub struct BillingFreshness {
+    pub refreshed_at: Option<DateTime<Utc>>,
+    pub attempted_at: Option<DateTime<Utc>>,
+}
+
+impl BillingFreshness {
+    pub fn newer_than(&self, other: &BillingFreshness) -> bool {
+        self.refreshed_at > other.refreshed_at || self.attempted_at > other.attempted_at
+    }
+
+    pub fn latest(self, other: BillingFreshness) -> BillingFreshness {
+        BillingFreshness {
+            refreshed_at: self.refreshed_at.max(other.refreshed_at),
+            attempted_at: self.attempted_at.max(other.attempted_at),
+        }
+    }
+
+    pub fn refresh_due(&self, now: DateTime<Utc>) -> bool {
+        self.attempted_at.is_none_or(|at| now - at >= Duration::from_std(REFRESH_EVERY).expect("in range"))
+    }
+}
+
+impl BillingSummaryResponse {
+    pub fn freshness(&self) -> BillingFreshness {
+        BillingFreshness { refreshed_at: self.refreshed_at, attempted_at: self.attempted_at }
+    }
+
+    /// Data from the newest successful refresh, error from the latest attempt.
+    fn absorb(&mut self, other: BillingSummaryResponse) {
+        if other.refreshed_at > self.refreshed_at {
+            self.metrics = other.metrics;
+            self.refreshed_at = other.refreshed_at;
+        }
+        if other.attempted_at > self.attempted_at {
+            self.attempted_at = other.attempted_at;
+            self.last_error = other.last_error;
+        }
+    }
+}
+
 impl BillingCache {
     pub async fn summary(&self) -> BillingSummaryResponse {
-        let r = self.inner.read().await;
-        BillingSummaryResponse {
-            metrics: r.metrics.clone(),
-            refreshed_at: r.refreshed_at,
-            last_error: r.last_error.clone(),
-            refreshing: r.refreshing,
+        self.inner.read().await.clone()
+    }
+
+    pub async fn freshness(&self) -> BillingFreshness {
+        self.inner.read().await.freshness()
+    }
+
+    pub async fn adopt(&self, newer: BillingSummaryResponse) {
+        self.inner.write().await.absorb(newer);
+    }
+
+    /// Takes the metrics plus the non-fatal failures, or why there are none.
+    async fn finish(&self, outcome: Result<(BillingMetrics, Vec<String>), String>) -> Result<(), String> {
+        let now = Utc::now();
+        let mut w = self.inner.write().await;
+        w.refreshing = false;
+        w.attempted_at = Some(now);
+        match outcome {
+            Ok((m, partial)) => {
+                info!(mrr = m.mrr_cents, paying = m.paying_count, "billing metrics refreshed");
+                let partial = (!partial.is_empty()).then(|| partial.join("; "));
+                if let Some(e) = &partial {
+                    warn!(error = %e, "billing metrics partially refreshed");
+                }
+                w.metrics = Some(m);
+                w.refreshed_at = Some(now);
+                w.last_error = partial;
+                Ok(())
+            }
+            Err(e) => {
+                w.last_error = Some(e.clone());
+                Err(e)
+            }
         }
     }
 
@@ -80,12 +144,11 @@ impl BillingCache {
             if w.refreshing {
                 return Ok(());
             }
-            if stripe_secret_key().is_none() {
-                let msg = "STRIPE_SECRET_KEY not set".to_string();
-                w.last_error = Some(msg.clone());
-                return Err(msg);
-            }
             w.refreshing = true;
+        }
+
+        if stripe_secret_key().is_none() {
+            return self.finish(Err("STRIPE_SECRET_KEY not set".to_string())).await;
         }
 
         let result = match compute_stripe_metrics().await {
@@ -96,43 +159,13 @@ impl BillingCache {
                 }
                 Ok((m, partial))
             }
-            Err(e) => Err(e),
-        };
-
-        let mut w = self.inner.write().await;
-        w.refreshing = false;
-        match result {
-            Ok((m, partial)) => {
-                info!(
-                    mrr = m.mrr_cents,
-                    paying = m.paying_count,
-                    "billing metrics refreshed"
-                );
-                let partial = (!partial.is_empty()).then(|| partial.join("; "));
-                if let Some(e) = &partial {
-                    warn!(error = %e, "billing metrics partially refreshed");
-                }
-                w.metrics = Some(m);
-                w.refreshed_at = Some(Utc::now());
-                w.last_error = partial;
-                Ok(())
-            }
             Err(e) => {
                 error!(error = %e, "billing metrics refresh failed");
-                w.last_error = Some(e.clone());
                 Err(e)
             }
-        }
+        };
+        self.finish(result).await
     }
-}
-
-pub fn spawn_refresher(cache: BillingCache, pool: PgPool) {
-    tokio::spawn(async move {
-        loop {
-            let _ = cache.refresh(&pool).await;
-            tokio::time::sleep(StdDuration::from_secs(300)).await;
-        }
-    });
 }
 
 async fn app_trial_count(pool: &PgPool) -> Result<i64, String> {
@@ -514,13 +547,14 @@ mod tests {
                 currency: "EUR".into(),
             }),
             refreshed_at: None,
+            attempted_at: None,
             last_error: None,
             refreshing: false,
         };
         let v = serde_json::to_value(&s).unwrap();
         assert_eq!(
             keys(&v),
-            ["last_error", "metrics", "refreshed_at", "refreshing"]
+            ["attempted_at", "last_error", "metrics", "refreshed_at", "refreshing"]
         );
         assert_eq!(
             keys(&v["metrics"]),
@@ -551,5 +585,47 @@ mod tests {
                 "total_cents"
             ]
         );
+    }
+
+    fn at(minutes_ago: i64) -> Option<DateTime<Utc>> {
+        Some(Utc::now() - Duration::minutes(minutes_ago))
+    }
+
+    #[test]
+    fn absorbing_keeps_the_newest_data_and_the_latest_attempts_error() {
+        let ok = BillingSummaryResponse {
+            metrics: Some(BillingMetrics { mrr_cents: 500, ..Default::default() }),
+            refreshed_at: at(3),
+            attempted_at: at(3),
+            ..Default::default()
+        };
+        let failed = BillingSummaryResponse {
+            attempted_at: at(1),
+            last_error: Some("Stripe down".into()),
+            ..Default::default()
+        };
+        let mut merged = BillingSummaryResponse {
+            metrics: Some(BillingMetrics { mrr_cents: 100, ..Default::default() }),
+            refreshed_at: at(9),
+            attempted_at: at(9),
+            ..Default::default()
+        };
+
+        merged.absorb(failed.clone());
+        merged.absorb(ok.clone());
+        assert_eq!(merged.metrics.as_ref().map(|m| m.mrr_cents), Some(500));
+        assert_eq!(merged.refreshed_at, ok.refreshed_at);
+        assert_eq!(merged.last_error.as_deref(), Some("Stripe down"));
+        assert_eq!(merged.freshness(), ok.freshness().latest(failed.freshness()));
+        assert!(failed.freshness().newer_than(&ok.freshness()));
+        assert!(!ok.freshness().newer_than(&merged.freshness()));
+    }
+
+    #[test]
+    fn a_refresh_is_due_five_minutes_after_the_latest_attempt() {
+        let now = Utc::now();
+        assert!(BillingFreshness::default().refresh_due(now));
+        assert!(!BillingFreshness { refreshed_at: None, attempted_at: at(4) }.refresh_due(now));
+        assert!(BillingFreshness { refreshed_at: at(6), attempted_at: at(6) }.refresh_due(now));
     }
 }

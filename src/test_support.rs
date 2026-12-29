@@ -12,6 +12,20 @@ use sqlx::PgPool;
 use std::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
 
+/// The one `JWT_SECRET` every test sets, equal to CI's, so a test setting it cannot break another's tokens.
+pub const TEST_JWT_SECRET: &str = "ci-test-secret";
+
+pub fn set_jwt_secret() {
+    std::env::set_var("JWT_SECRET", TEST_JWT_SECRET);
+}
+
+/// Holds the env lock with `JWT_SECRET` set, for tests that sign or verify.
+pub fn keyed() -> EnvLockGuard {
+    let env = env_lock();
+    set_jwt_secret();
+    EnvLockGuard(env)
+}
+
 /// Serializes tests that mutate process-global env vars (e.g. `BILLING_PRICE_*`).
 /// Without this, parallel tests race on shared env and fail intermittently.
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -54,7 +68,7 @@ impl Drop for BillingMode {
     }
 }
 
-fn swap_env(name: &str, value: Option<&str>) -> Option<String> {
+pub fn swap_env(name: &str, value: Option<&str>) -> Option<String> {
     let prev = std::env::var(name).ok();
     match value {
         Some(v) => std::env::set_var(name, v),
@@ -126,6 +140,51 @@ pub async fn dead_pool() -> PgPool {
         .acquire_timeout(std::time::Duration::from_millis(250))
         .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
         .expect("build lazy pool")
+}
+
+/// A `server_instances` row whose lease ran out `ago` (a Postgres interval) ago.
+pub async fn expired_instance(pool: &PgPool, ago: &str) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query("INSERT INTO server_instances (id, internal_url, lease_until) VALUES ($1, 'http://gone:8081', now() - $2::interval)")
+        .bind(id)
+        .bind(ago)
+        .execute(pool)
+        .await
+        .expect("insert expired instance");
+    id
+}
+
+pub async fn eventually<F, Fut>(what: &str, mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !check().await {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(waited.is_ok(), "timed out waiting until {what}");
+}
+
+pub async fn started_notifier(pool: &PgPool) -> crate::sync_notifier::SyncNotifier {
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL");
+    let notifier = crate::sync_notifier::SyncNotifier::start(pool.clone(), &url).await;
+    assert!(notifier.is_listening());
+    notifier
+}
+
+pub async fn terminate_listener(pool: &PgPool, notifier: &crate::sync_notifier::SyncNotifier) {
+    let name = notifier.listener_name().expect("a started notifier");
+    let ended: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM (SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1) t",
+    )
+    .bind(&name)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(ended, 1, "exactly one listener connection named {name}");
 }
 
 /// Skip the enclosing test (returning early) unless a test database is configured.
@@ -214,6 +273,33 @@ pub async fn seed_session(pool: &PgPool, host: Uuid, visibility: &str) -> Uuid {
     .fetch_one(pool)
     .await
     .expect("insert session")
+}
+
+pub async fn set_owner(pool: &PgPool, session_id: Uuid, owner: Option<Uuid>) {
+    sqlx::query("UPDATE terminal_sessions SET owner_instance = $2 WHERE id = $1")
+        .bind(session_id)
+        .bind(owner)
+        .execute(pool)
+        .await
+        .expect("set session owner");
+}
+
+#[derive(Debug, PartialEq, sqlx::FromRow)]
+pub struct SessionRow {
+    pub ended: bool,
+    pub owner: Option<Uuid>,
+    pub host_gone: bool,
+}
+
+pub async fn session_row(pool: &PgPool, session_id: Uuid) -> SessionRow {
+    sqlx::query_as(
+        "SELECT ended_at IS NOT NULL AS ended, owner_instance AS owner, host_gone_at IS NOT NULL AS host_gone \
+         FROM terminal_sessions WHERE id = $1",
+    )
+    .bind(session_id)
+    .fetch_one(pool)
+    .await
+    .expect("read session row")
 }
 
 /// Insert a team owned by `owner` and return its id.
@@ -641,4 +727,99 @@ pub async fn seed_vault_key(pool: &PgPool, team: Uuid, user: Uuid, wrapped_by: U
     .execute(pool)
     .await
     .expect("seed vault key");
+}
+
+pub struct TerminalServer {
+    pub public: std::net::SocketAddr,
+    pub internal: std::net::SocketAddr,
+    pub drain: crate::shutdown::Drain,
+    pub instance: std::sync::Arc<crate::instances::Instance>,
+    pub manager: crate::terminal_manager::TerminalManager,
+    attaches: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    severed: tokio_util::sync::CancellationToken,
+}
+
+impl TerminalServer {
+    /// Requests that reached the internal listener.
+    pub fn attaches(&self) -> usize {
+        self.attaches.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Cuts every internal connection at once, as a crashed server would.
+    pub fn sever(&self) {
+        self.severed.cancel();
+    }
+}
+
+/// Its reconcile drops held sessions owned by anyone but `own`: a session owned by a server must use only that server's bus.
+pub fn session_bus(
+    pool: &PgPool,
+    manager: &crate::terminal_manager::TerminalManager,
+    own: Uuid,
+) -> crate::sync_notifier::SyncNotifier {
+    let notifier = crate::sync_notifier::SyncNotifier::new();
+    crate::terminal_manager::spawn_session_events(&notifier, manager.clone(), pool.clone(), own);
+    notifier
+}
+
+async fn loopback() -> tokio::net::TcpListener {
+    tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()
+}
+
+/// Forwards `listener` to `target` until `severed`, which drops every connection mid-stream.
+async fn severable(listener: tokio::net::TcpListener, target: std::net::SocketAddr, severed: tokio_util::sync::CancellationToken) {
+    while let Some(Ok((mut inbound, _))) = severed.run_until_cancelled(listener.accept()).await {
+        let severed = severed.clone();
+        tokio::spawn(async move {
+            let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await else { return };
+            let _ = severed.run_until_cancelled(tokio::io::copy_bidirectional(&mut inbound, &mut outbound)).await;
+        });
+    }
+}
+
+/// Serves terminals as `main` does: a public and an internal listener on loopback sharing one owner.
+pub async fn serve_terminals(
+    pool: &PgPool,
+    manager: crate::terminal_manager::TerminalManager,
+    instance: impl FnOnce(String) -> std::sync::Arc<crate::instances::Instance>,
+) -> TerminalServer {
+    use crate::routes::terminal::{internal_routes, ws_routes, SessionOwner};
+    let (public, internal, front) = (loopback().await, loopback().await, loopback().await);
+    let (public_addr, internal_addr) = (public.local_addr().unwrap(), front.local_addr().unwrap());
+    let instance = instance(format!("http://{internal_addr}"));
+    let drain = crate::shutdown::Drain::new();
+    let owner = SessionOwner {
+        pool: pool.clone(),
+        manager: manager.clone(),
+        notifier: session_bus(pool, &manager, instance.id()),
+        drain: drain.clone(),
+        instance: instance.clone(),
+    };
+    let attaches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = attaches.clone();
+    let internal_app = internal_routes(owner.clone()).layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            next.run(request)
+        },
+    ));
+    let severed = tokio_util::sync::CancellationToken::new();
+    tokio::spawn(severable(front, internal.local_addr().unwrap(), severed.clone()));
+    for (listener, routes) in [(public, ws_routes(owner)), (internal, internal_app)] {
+        let app = routes.with_state(pool.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    }
+    TerminalServer { public: public_addr, internal: internal_addr, drain, instance, manager, attaches, severed }
+}
+
+/// Two registered instances on the shared database, each reachable by the other at its internal address.
+pub async fn two_instances(pool: &PgPool) -> (TerminalServer, TerminalServer) {
+    (live_instance(pool).await, live_instance(pool).await)
+}
+
+async fn live_instance(pool: &PgPool) -> TerminalServer {
+    let server = serve_terminals(pool, crate::terminal_manager::TerminalManager::new(), crate::instances::Instance::serving).await;
+    server.instance.renew(pool).await.expect("register instance");
+    server.instance.spawn_renewal(pool.clone());
+    server
 }

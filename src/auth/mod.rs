@@ -1,3 +1,4 @@
+use crate::settings::{self, Setting};
 pub mod jwt;
 pub mod password;
 
@@ -13,6 +14,7 @@ use sqlx::PgPool;
 use tracing::{error, warn};
 use uuid::Uuid;
 
+use crate::body_drain::refuse;
 use jwt::Claims;
 
 /// Thin wrapper so existing handlers keep using `auth.0` (UUID).
@@ -51,37 +53,33 @@ pub async fn authenticate(pool: &PgPool, token: &str) -> Result<Claims, StatusCo
 pub async fn auth_middleware(State(pool): State<PgPool>, mut req: Request, next: Next) -> Result<Response, StatusCode> {
     let path = req.uri().path().to_owned();
 
-    let header = match req
+    let header = req
         .headers()
         .get("authorization")
         .and_then(|v| v.to_str().ok())
-    {
-        Some(value) => value,
-        None => {
-            warn!(path = %path, "Unauthorized request missing authorization header");
-            return Err(StatusCode::UNAUTHORIZED);
-        }
+        .map(str::to_owned);
+    let Some(header) = header else {
+        warn!(path = %path, "Unauthorized request missing authorization header");
+        return Err(refuse(req, StatusCode::UNAUTHORIZED).await);
     };
 
-    let token = match header.strip_prefix("Bearer ") {
-        Some(token) => token,
-        None => {
-            warn!(path = %path, "Unauthorized request with malformed authorization header");
-            return Err(StatusCode::UNAUTHORIZED);
-        }
+    let Some(token) = header.strip_prefix("Bearer ") else {
+        warn!(path = %path, "Unauthorized request with malformed authorization header");
+        return Err(refuse(req, StatusCode::UNAUTHORIZED).await);
     };
 
     let claims = match authenticate(&pool, token).await {
         Ok(claims) => claims,
         Err(status) => {
             warn!(path = %path, %status, "Unauthorized request with invalid or ended access token");
-            return Err(status);
+            return Err(refuse(req, status).await);
         }
     };
 
     if claims.is_banned {
         let reason = "Your account has been suspended.".to_string();
         warn!(path = %path, user_id = %claims.sub, "Banned user attempted request");
+        crate::body_drain::drain_body(req).await;
         return Ok((
             StatusCode::FORBIDDEN,
             Json(json!({"error": "banned", "reason": reason})),
@@ -105,16 +103,16 @@ pub async fn require_pro(
         Some(AuthClaims(c)) if c.is_pro_active() => Ok(next.run(req).await),
         Some(_) => {
             warn!(path = %req.uri().path(), "Pro feature accessed by free-tier user");
-            Err(StatusCode::PAYMENT_REQUIRED)
+            Err(refuse(req, StatusCode::PAYMENT_REQUIRED).await)
         }
-        None => Err(StatusCode::UNAUTHORIZED),
+        None => Err(refuse(req, StatusCode::UNAUTHORIZED).await),
     }
 }
 
 /// Middleware that authenticates admin API calls via a shared secret header.
 /// Reads ADMIN_SECRET env var; injects AdminEmail from X-Admin-Email header.
 pub async fn require_admin_key(mut req: Request, next: Next) -> Result<Response, StatusCode> {
-    let secret = std::env::var("ADMIN_SECRET").unwrap_or_default();
+    let secret = settings::get(Setting::AdminSecret).unwrap_or_default();
     if secret.is_empty() {
         warn!("ADMIN_SECRET not set — rejecting admin request");
         return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -444,7 +442,7 @@ mod authz_tests {
     #[tokio::test]
     async fn auth_middleware_rejects_invalid_token() {
         let _guard = EnvLockGuard(env_lock());
-        std::env::set_var("JWT_SECRET", "ci-test-secret");
+        crate::test_support::set_jwt_secret();
         let app = Router::new()
             .route("/x", get(ok_handler))
             .layer(from_fn_with_state(dead_pool().await, auth_middleware));
@@ -466,7 +464,7 @@ mod authz_tests {
     #[tokio::test]
     async fn auth_middleware_forbids_banned_user() {
         let _guard = EnvLockGuard(env_lock());
-        std::env::set_var("JWT_SECRET", "ci-test-secret");
+        crate::test_support::set_jwt_secret();
         let pool = crate::test_pool_or_skip!();
         let user = crate::test_support::seed_user(&pool).await;
         sqlx::query("UPDATE users SET is_banned = TRUE WHERE id = $1").bind(user).execute(&pool).await.unwrap();
@@ -493,7 +491,7 @@ mod authz_tests {
     #[tokio::test]
     async fn auth_middleware_allows_valid_user() {
         let _guard = EnvLockGuard(env_lock());
-        std::env::set_var("JWT_SECRET", "ci-test-secret");
+        crate::test_support::set_jwt_secret();
         let pool = crate::test_pool_or_skip!();
         let user = crate::test_support::seed_user(&pool).await;
         let token =
@@ -519,7 +517,7 @@ mod authz_tests {
     #[tokio::test]
     async fn auth_middleware_fails_closed_when_the_session_cannot_be_checked() {
         let _guard = EnvLockGuard(env_lock());
-        std::env::set_var("JWT_SECRET", "ci-test-secret");
+        crate::test_support::set_jwt_secret();
         let token = jwt::create_access_token(
             Uuid::new_v4(),
             jwt::PlanClaims::own("pro"),

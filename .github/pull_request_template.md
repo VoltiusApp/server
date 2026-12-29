@@ -1,0 +1,15 @@
+## What and why
+
+<!-- What does this PR change, and why? Link the issue if there is one, for example "Fixes #123". -->
+
+## Testing
+
+<!-- What did you run or try? Mention anything that needs a migration or a new environment variable. -->
+
+## Checklist
+
+- [ ] `cargo fmt` leaves nothing to change
+- [ ] `cargo clippy --all-targets -- -D warnings` passes
+- [ ] `cargo test --all-targets` passes
+- [ ] New environment variables are documented in `.env.example`
+- [ ] No new state shared between requests lives in process memory (see `CLAUDE.md`)

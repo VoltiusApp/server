@@ -1,4 +1,6 @@
-//! Stripe billing configuration read from the environment.
+//! Stripe billing configuration.
+
+use crate::settings::{self, Setting};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Plan {
@@ -32,23 +34,33 @@ impl Plan {
 
 const PLANS: [Plan; 3] = [Plan::Pro, Plan::Teams, Plan::Business];
 
-fn env_nonblank(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
+fn nonblank(setting: Setting) -> Option<String> {
+    settings::get(setting)
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
 }
 
-fn price_var(plan: Plan, yearly: bool) -> String {
-    format!(
-        "BILLING_PRICE_{}_{}",
-        plan.as_tier().to_uppercase(),
-        if yearly { "YEARLY" } else { "MONTHLY" }
-    )
+fn price_setting(plan: Plan, yearly: bool) -> Setting {
+    match (plan, yearly) {
+        (Plan::Pro, false) => Setting::BillingPriceProMonthly,
+        (Plan::Pro, true) => Setting::BillingPriceProYearly,
+        (Plan::Teams, false) => Setting::BillingPriceTeamsMonthly,
+        (Plan::Teams, true) => Setting::BillingPriceTeamsYearly,
+        (Plan::Business, false) => Setting::BillingPriceBusinessMonthly,
+        (Plan::Business, true) => Setting::BillingPriceBusinessYearly,
+    }
+}
+
+fn product_setting(plan: Plan) -> Setting {
+    match plan {
+        Plan::Pro => Setting::BillingProductPro,
+        Plan::Teams => Setting::BillingProductTeams,
+        Plan::Business => Setting::BillingProductBusiness,
+    }
 }
 
 pub fn price_id_for(plan: Plan, yearly: bool) -> Option<String> {
-    env_nonblank(&price_var(plan, yearly))
+    nonblank(price_setting(plan, yearly))
 }
 
 pub fn tier_for(price_id: Option<&str>, product_id: Option<&str>) -> Option<&'static str> {
@@ -63,10 +75,7 @@ pub fn tier_for(price_id: Option<&str>, product_id: Option<&str>) -> Option<&'st
     }
     let product = product_id.map(str::trim).filter(|p| !p.is_empty())?;
     PLANS.into_iter().find_map(|plan| {
-        let list = env_nonblank(&format!(
-            "BILLING_PRODUCT_{}",
-            plan.as_tier().to_uppercase()
-        ))?;
+        let list = nonblank(product_setting(plan))?;
         list.split(',')
             .any(|p| p.trim() == product)
             .then(|| plan.as_tier())
@@ -74,15 +83,15 @@ pub fn tier_for(price_id: Option<&str>, product_id: Option<&str>) -> Option<&'st
 }
 
 pub fn stripe_secret_key() -> Option<String> {
-    env_nonblank("STRIPE_SECRET_KEY")
+    nonblank(Setting::StripeSecretKey)
 }
 
 pub fn stripe_webhook_secret() -> Option<String> {
-    env_nonblank("STRIPE_WEBHOOK_SECRET")
+    nonblank(Setting::StripeWebhookSecret)
 }
 
 pub fn startup_misconfiguration() -> Option<&'static str> {
-    (env_nonblank("LEMONSQUEEZY_API_KEY").is_some() && stripe_secret_key().is_none()).then_some(
+    (nonblank(Setting::LemonsqueezyApiKey).is_some() && stripe_secret_key().is_none()).then_some(
         "LEMONSQUEEZY_API_KEY is set but STRIPE_SECRET_KEY is not: refusing to start as self-hosted",
     )
 }

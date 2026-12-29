@@ -31,7 +31,7 @@ pub fn is_self_hosted() -> bool {
 }
 
 pub fn self_hosted_from_env() -> bool {
-    std::env::var("STRIPE_SECRET_KEY")
+    crate::settings::get(crate::settings::Setting::StripeSecretKey)
         .map(|v| v.trim().is_empty())
         .unwrap_or(true)
 }

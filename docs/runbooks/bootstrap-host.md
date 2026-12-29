@@ -65,7 +65,7 @@ In order, it installs Docker and age, creates the `cloudflare` network **on the 
 puts every client in one rate-limit bucket), lays out `voltius-db/`, `voltius-server/`,
 `voltius-tofu/` and `cloudflared/` under `/home/ubuntu/fourretout`, installs the systemd path unit
 that copies the OpenTofu state to R2 whenever it changes, checks the three env files are present, then
-starts the database stack, the server and the tunnel and waits for health.
+starts the database stack, the server, the `voltius-lb` load balancer and the tunnel and waits for health.
 
 It stops rather than guess if the database volume `voltius-db_db-data` does not exist: restore it
 first with `restore-database.md`, then re-run.
@@ -86,13 +86,14 @@ live in `/home/ubuntu/fourretout/voltius-server` (`deploy-server.md`), not in a 
   do so on its own. The state is recoverable from `voltius-prod/tofu/` in the backup bucket, and is
   rebuildable from the import blocks even without that.
 - **The API tunnel's connector.** `api.voltius.app` is served by whichever host runs the `voltius-api`
-  connector; `ansible/connector.yml` starts it once the server is healthy (see `ansible/README.md`).
+  connector; `ansible/connector.yml` starts it once the server and `voltius-lb` are healthy (see `ansible/README.md`).
 - **Anything that is not voltius** — other services on the host, the Docker UI, the dev containers. The
   script starts what production needs and nothing else.
 
 ## Verify
 
 ```sh
+curl -fsS http://127.0.0.1:14373/ready
 curl -fsS http://127.0.0.1:14372/health
 curl -fsS https://api.voltius.app/health/deep
 docker logs --tail 5 voltius-backup-watch

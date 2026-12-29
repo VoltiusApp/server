@@ -1,5 +1,7 @@
+#![cfg_attr(test, allow(clippy::disallowed_methods))] // tests set up and restore the environment directly
 mod auth;
 mod billing;
+mod body_drain;
 mod db;
 mod email;
 mod enrollment;
@@ -15,18 +17,26 @@ mod permissions;
 mod rate_limit;
 mod routes;
 mod self_host;
+mod settings;
 mod shutdown;
 mod single_instance;
+mod instances;
+mod jobs;
 mod session_grants;
 mod team_authority;
 mod team_join_grants;
 mod team_plan;
+mod vault_history;
 mod team_policy;
 mod trials;
 mod vault_key_exposure;
 mod sync_notifier;
 mod terminal_manager;
+mod terminal_relay;
+mod terminal_sessions_sweep;
 mod passkeys;
+mod peers;
+mod presence;
 mod two_factor;
 mod user_purge;
 #[cfg(test)]
@@ -37,26 +47,19 @@ use axum::{
     routing::{delete, get, patch, post, put},
     Extension, Router,
 };
-use dashmap::{DashMap, DashSet};
 use rate_limit::{
     EnrollmentPolicyLimiter, EnrollmentRedeemRateLimiter, EnrollmentRegisterLimiter, EnrollmentResolveLimiter, GrantMintRateLimiter, GrantRedeemRateLimiter, InviteRateLimiter, KnockRateLimiter, RateLimiter,
     RedeemRateLimiter, RegisterRateLimiter, ResendVerificationRateLimiter, SearchRateLimiter, SessionCodeRateLimiter,
     SyncRateLimiter, WaitlistRateLimiter,
 };
 use routes::audit::AuditClientRateLimiter;
+use settings::Setting;
 use std::future::IntoFuture;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::time::Duration;
 use sync_notifier::SyncNotifier;
 use terminal_manager::TerminalManager;
-use uuid::Uuid;
 
-/// Open SSE streams per user; a user is online while their count is above zero.
-pub type PresenceMap = Arc<DashMap<Uuid, usize>>;
-/// Per-user set of connection IDs the user is currently broadcasting as "in use".
-/// Connection IDs are stored as strings to match team_vault_objects.object_id (TEXT).
-pub type UsageMap = Arc<DashMap<Uuid, DashSet<String>>>;
 use axum::http::{header, HeaderValue};
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::trace::{DefaultMakeSpan, DefaultOnFailure, DefaultOnResponse, TraceLayer};
@@ -126,6 +129,68 @@ async fn expire_lapsed_trials(pool: &sqlx::PgPool) {
     }
 }
 
+async fn expire_and_purge(pool: &sqlx::PgPool, user_purge_grace_days: i64) {
+    expire_lapsed_trials(pool).await;
+    purge_soft_deleted_users(pool, user_purge_grace_days).await;
+}
+
+async fn prune_vault_history(pool: &sqlx::PgPool, vault_history_days: i64) {
+    match vault_history::prune(pool, vault_history_days).await {
+        Ok(n) => tracing::info!(deleted = n, retention_days = vault_history_days, "Vault history prune completed"),
+        Err(e) => tracing::error!(error = %e, "Vault history prune failed"),
+    }
+}
+
+async fn run_daily_retention(
+    pool: &sqlx::PgPool,
+    sync_blob_retention_days: i64,
+    vault_history_days: i64,
+    user_purge_grace_days: i64,
+) {
+    expire_and_purge(pool, user_purge_grace_days).await;
+    match sqlx::query(
+        r#"DELETE FROM audit_logs
+           USING teams
+           WHERE audit_logs.team_id = teams.id
+             AND audit_logs.created_at < NOW() - (teams.audit_retention_days * INTERVAL '1 day')"#,
+    )
+    .execute(pool)
+    .await
+    {
+        Ok(r) => tracing::info!(deleted = r.rows_affected(), "Audit log retention cleanup completed"),
+        Err(e) => tracing::error!(error = %e, "Audit log retention cleanup failed"),
+    }
+
+    match sqlx::query(
+        r#"DELETE FROM sync_blobs s
+           WHERE s.updated_at < NOW() - ($1 * INTERVAL '1 day')
+             AND EXISTS (
+               SELECT 1 FROM sync_blobs n
+               WHERE n.user_id = s.user_id
+                 AND n.updated_at > s.updated_at
+             )"#,
+    )
+    .bind(sync_blob_retention_days)
+    .execute(pool)
+    .await
+    {
+        Ok(r) => tracing::info!(deleted = r.rows_affected(), retention_days = sync_blob_retention_days, "Stale sync blob cleanup completed"),
+        Err(e) => tracing::error!(error = %e, "Stale sync blob cleanup failed"),
+    }
+
+    prune_vault_history(pool, vault_history_days).await;
+
+    match object_authz::sweep_unattached_rule_sets(pool).await {
+        Ok(n) => tracing::info!(deleted = n, "Unattached rule set sweep completed"),
+        Err(e) => tracing::error!(error = %e, "Unattached rule set sweep failed"),
+    }
+
+    match rate_limit::sweep_durable_hits(pool).await {
+        Ok(n) => tracing::info!(deleted = n, "Expired rate limit hits swept"),
+        Err(e) => tracing::error!(error = %e, "Rate limit hit sweep failed"),
+    }
+}
+
 #[tokio::main]
 async fn main() {
     dotenvy::dotenv().ok();
@@ -139,16 +204,16 @@ async fn main() {
         std::process::exit(1);
     }
 
-    let email_transport = email::Transport::validated_from_env()
-        .unwrap_or_else(|e| panic!("Invalid email configuration: {e}"));
-    tracing::info!(transport = %email_transport, "Email delivery");
     let mut args = std::env::args().skip(1);
     if args.next().as_deref() == Some("send-test-email") {
         let Some(to) = args.next() else {
             eprintln!("usage: voltius-server send-test-email <address>");
             std::process::exit(2);
         };
-        match email::send_test_email(&email_transport, &to).await {
+        load_saved_settings_read_only().await;
+        let email_transport = email::Transport::validated_from_env()
+            .unwrap_or_else(|e| panic!("Invalid email configuration: {e}"));
+        match email::send_test_email(&email_transport, &to, "Sent by the send-test-email command of voltius-server.").await {
             Ok(()) => println!("Accepted for delivery to {to} by: {email_transport}"),
             Err(e) => {
                 eprintln!("Sending to {to} failed: {e}");
@@ -158,184 +223,195 @@ async fn main() {
         return;
     }
 
-    // Before anything serves or writes: a second instance on this database is
-    // silently wrong today, so it must not start.
-    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+    // Before anything serves or writes, so an instance the lock refuses has touched nothing.
+    let database_url = settings::get(Setting::DatabaseUrl).expect("DATABASE_URL must be set");
     let _instance_lock = single_instance::acquire(&database_url).await;
 
     let pool = db::create_pool().await;
+
+    let settings_cipher = settings::store::Cipher::from_env();
+    if let Err(error) = settings::store::reload(&pool, &settings_cipher).await {
+        tracing::error!(%error, "Failed to load the settings saved in the dashboard; using the environment only");
+    }
+    check_email_settings();
+
+    let internal_port: u16 = settings::parsed(Setting::InternalPort).unwrap_or(8081);
+    let instance = instances::register(
+        &pool,
+        instances::internal_url(settings::get(Setting::InternalUrl).as_deref(), internal_port, &database_url),
+    )
+    .await;
+    instance.spawn_renewal(pool.clone());
+    let pool_for_shutdown = pool.clone();
 
     // Daily retention cleanup (runs every 24h): audit logs + redundant sync blobs.
     let retention_pool = pool.clone();
     // Prune device blobs idle longer than this, but never a user's most recent one
     // (it's their only backup) — only redundant older copies are reclaimed.
-    let sync_blob_retention_days: i64 = std::env::var("SYNC_BLOB_RETENTION_DAYS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(90);
-    let user_purge_grace_days: i64 = std::env::var("USER_PURGE_GRACE_DAYS")
-        .ok()
-        .and_then(|v| v.parse().ok())
+    let sync_blob_retention_days: i64 = settings::parsed(Setting::SyncBlobRetentionDays).unwrap_or(90);
+    let vault_history_days = vault_history::history_days();
+    let user_purge_grace_days: i64 = settings::parsed(Setting::UserPurgeGraceDays)
         .filter(|d| *d >= 0)
         .unwrap_or(30);
     // Opt-in floor for clients WRITING team vault objects. Unset by default so
     // self-hosted deployments keep working until their operator opts in. See
     // routes::client_version for why this is not a security control.
     let min_client_version = routes::client_version::MinClientVersion::from_env_value(
-        std::env::var("TEAM_OBJECTS_MIN_CLIENT_VERSION")
-            .ok()
-            .as_deref(),
+        settings::get(Setting::TeamObjectsMinClientVersion).as_deref(),
     );
     // Expire lapsed trials immediately on boot so the DB and admin metrics are
     // truthful right after deploy, then keep them so via the daily sweep below.
-    expire_lapsed_trials(&retention_pool).await;
-    purge_soft_deleted_users(&retention_pool, user_purge_grace_days).await;
+    jobs::exclusive(&retention_pool, jobs::Job::Daily, || async {
+        expire_and_purge(&retention_pool, user_purge_grace_days).await;
+        prune_vault_history(&retention_pool, vault_history_days).await;
+    })
+    .await;
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(86_400));
         interval.tick().await; // skip first immediate tick
         loop {
             interval.tick().await;
-            expire_lapsed_trials(&retention_pool).await;
-            purge_soft_deleted_users(&retention_pool, user_purge_grace_days).await;
-            match sqlx::query(
-                r#"DELETE FROM audit_logs
-                   USING teams
-                   WHERE audit_logs.team_id = teams.id
-                     AND audit_logs.created_at < NOW() - (teams.audit_retention_days * INTERVAL '1 day')"#,
-            )
-            .execute(&retention_pool)
-            .await
-            {
-                Ok(r) => tracing::info!(deleted = r.rows_affected(), "Audit log retention cleanup completed"),
-                Err(e) => tracing::error!(error = %e, "Audit log retention cleanup failed"),
-            }
-
-            match sqlx::query(
-                r#"DELETE FROM sync_blobs s
-                   WHERE s.updated_at < NOW() - ($1 * INTERVAL '1 day')
-                     AND EXISTS (
-                       SELECT 1 FROM sync_blobs n
-                       WHERE n.user_id = s.user_id
-                         AND n.updated_at > s.updated_at
-                     )"#,
-            )
-            .bind(sync_blob_retention_days)
-            .execute(&retention_pool)
-            .await
-            {
-                Ok(r) => tracing::info!(deleted = r.rows_affected(), retention_days = sync_blob_retention_days, "Stale sync blob cleanup completed"),
-                Err(e) => tracing::error!(error = %e, "Stale sync blob cleanup failed"),
-            }
-
-            match object_authz::sweep_unattached_rule_sets(&retention_pool).await {
-                Ok(n) => tracing::info!(deleted = n, "Unattached rule set sweep completed"),
-                Err(e) => tracing::error!(error = %e, "Unattached rule set sweep failed"),
-            }
-
-            match rate_limit::sweep_durable_hits(&retention_pool).await {
-                Ok(n) => tracing::info!(deleted = n, "Expired rate limit hits swept"),
-                Err(e) => tracing::error!(error = %e, "Rate limit hit sweep failed"),
-            }
+            jobs::exclusive(&retention_pool, jobs::Job::Daily, || {
+                run_daily_retention(&retention_pool, sync_blob_retention_days, vault_history_days, user_purge_grace_days)
+            })
+            .await;
         }
     });
 
-    let metrics_handle = observability::init();
+    let metrics_handle = observability::init(instance.id());
     observability::spawn_storage_refresher(pool.clone());
 
-    let notifier = SyncNotifier::new();
+    let notifier = SyncNotifier::start(pool.clone(), &database_url).await;
+    settings::store::spawn_reload(&notifier, pool.clone(), settings_cipher.clone());
     let terminal_manager = TerminalManager::new();
+    terminal_manager::spawn_session_events(&notifier, terminal_manager.clone(), pool.clone(), instance.id());
+    let ready_notifier = notifier.clone();
     {
-        let (pool, notifier, terminal_manager) = (pool.clone(), notifier.clone(), terminal_manager.clone());
+        let (pool, notifier) = (pool.clone(), notifier.clone());
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(60));
             loop {
                 interval.tick().await;
-                team_plan::reconcile_all_teams(&pool, &notifier).await;
-                vault_key_exposure::queue_exposed_key_rotations(&pool, &notifier, None).await;
-                terminal_manager.recheck_sessions(None).await;
+                jobs::exclusive(&pool, jobs::Job::Teams, || async {
+                    team_plan::reconcile_all_teams(&pool, &notifier).await;
+                    vault_key_exposure::queue_exposed_key_rotations(&pool, &notifier, None).await;
+                    notifier.notify_access_changed(None);
+                })
+                .await;
+                jobs::exclusive(&pool, jobs::Job::RateLimits, || async {
+                    if let Err(e) = rate_limit::sweep_counters(&pool).await {
+                        tracing::error!(error = %e, "Rate limit counter sweep failed");
+                    }
+                })
+                .await;
+                jobs::exclusive(&pool, jobs::Job::Instances, || async {
+                    match instances::sweep_expired(&pool).await {
+                        Ok(0) => {}
+                        Ok(n) => tracing::info!(deleted = n, "Expired instance rows swept"),
+                        Err(e) => tracing::error!(error = %e, "Instance row sweep failed"),
+                    }
+                })
+                .await;
+            }
+        });
+    }
+    {
+        let (notifier, own_instance) = (notifier.clone(), instance.id());
+        jobs::spawn_every(pool.clone(), jobs::Job::Presence, presence::SWEEP_EVERY, move |pool| {
+            let notifier = notifier.clone();
+            async move {
+                match presence::sweep(&pool, &notifier, own_instance).await {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(users = n, "Presence sweep turned users offline"),
+                    Err(e) => tracing::error!(error = %e, "Presence sweep failed"),
+                }
+            }
+        });
+    }
+    {
+        let (notifier, own) = (notifier.clone(), instance.id());
+        jobs::spawn_every(pool.clone(), jobs::Job::Sessions, terminal_sessions_sweep::SWEEP_EVERY, move |pool| {
+            let notifier = notifier.clone();
+            async move {
+                match terminal_sessions_sweep::sweep(&pool, &notifier, own).await {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(sessions = n, "Session sweep ended sessions whose server is gone"),
+                    Err(e) => tracing::error!(error = %e, "Session sweep failed"),
+                }
             }
         });
     }
     let drain = shutdown::Drain::new();
-    let presence_map: PresenceMap = Arc::new(DashMap::new());
-    let usage_map: UsageMap = Arc::new(DashMap::new());
 
     // Rate limiters (configurable via env for dev)
-    let sync_rate: usize = std::env::var("SYNC_RATE_LIMIT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(10000);
-    let register_per_day: usize = std::env::var("REGISTER_RATE_LIMIT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(20);
-    let invite_per_hour: usize = std::env::var("INVITE_RATE_LIMIT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(20);
-    let waitlist_per_hour: usize = std::env::var("WAITLIST_RATE_LIMIT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(10);
-    let search_rate: usize = std::env::var("USER_SEARCH_RATE_LIMIT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(60);
-    let knock_per_hour: usize = std::env::var("STRANGER_KNOCK_RATE_LIMIT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(20);
-    let auth_per_minute: usize = std::env::var("AUTH_RATE_LIMIT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(10);
-    let auth_limiter =
-        RateLimiter::<std::net::IpAddr>::new(auth_per_minute, Duration::from_secs(60));
-    let hourly = |max: usize, bucket: &'static str| {
-        RateLimiter::<uuid::Uuid>::new(max, Duration::from_secs(3600)).durable(pool.clone(), bucket)
+    let short_source = rate_limit::ShortSource::from_env();
+    tracing::info!(source = ?short_source, "Short-window rate limits");
+    let auth_limiter = RateLimiter::<std::net::IpAddr>::new(Setting::AuthRateLimit, Duration::from_secs(60))
+        .shared(pool.clone(), "auth", short_source);
+    let hourly = |limit: rate_limit::Limit, bucket: &'static str| {
+        RateLimiter::<uuid::Uuid>::new(limit, Duration::from_secs(3600)).durable(pool.clone(), bucket)
     };
     let register_limiter = RegisterRateLimiter(
-        RateLimiter::new(register_per_day, Duration::from_secs(86400)).durable(pool.clone(), "register"),
+        RateLimiter::new(Setting::RegisterRateLimit, Duration::from_secs(86400)).durable(pool.clone(), "register"),
     );
     let enrollment_resolve_limiter =
-        EnrollmentResolveLimiter(RateLimiter::<std::net::IpAddr>::new(60, Duration::from_secs(60)));
+        EnrollmentResolveLimiter(RateLimiter::<std::net::IpAddr>::new(60, Duration::from_secs(60)).shared(
+            pool.clone(),
+            "enrollment_resolve",
+            short_source,
+        ));
     let enrollment_register_limiter = EnrollmentRegisterLimiter(
         RateLimiter::<uuid::Uuid>::new(500, Duration::from_secs(86400)).durable(pool.clone(), "enrollment_register"),
     );
     let enrollment_policy_limiter =
-        EnrollmentPolicyLimiter(RateLimiter::<std::net::IpAddr>::new(300, Duration::from_secs(60)));
-    let invite_limiter = InviteRateLimiter(hourly(invite_per_hour, "invite"));
+        EnrollmentPolicyLimiter(RateLimiter::<std::net::IpAddr>::new(300, Duration::from_secs(60)).shared(
+            pool.clone(),
+            "enrollment_policy",
+            short_source,
+        ));
+    let invite_limiter = InviteRateLimiter(hourly(Setting::InviteRateLimit.into(), "invite"));
     let waitlist_limiter = WaitlistRateLimiter(
-        RateLimiter::new(waitlist_per_hour, Duration::from_secs(3600)).durable(pool.clone(), "waitlist"),
+        RateLimiter::new(Setting::WaitlistRateLimit, Duration::from_secs(3600)).durable(pool.clone(), "waitlist"),
     );
-    let sync_limiter = SyncRateLimiter(RateLimiter::<uuid::Uuid>::new(
-        sync_rate,
-        Duration::from_secs(3600),
-    ));
-    let audit_client_limiter =
-        AuditClientRateLimiter(RateLimiter::<String>::new(100, Duration::from_secs(60)));
-    let search_limiter =
-        SearchRateLimiter(RateLimiter::<uuid::Uuid>::new(search_rate, Duration::from_secs(60)));
-    let knock_limiter = KnockRateLimiter(hourly(knock_per_hour, "knock"));
-    let session_code_limiter = SessionCodeRateLimiter(hourly(30, "session_code"));
-    let redeem_limiter = RedeemRateLimiter(hourly(20, "redeem"));
-    let grant_mint_limiter = GrantMintRateLimiter(hourly(30, "grant_mint"));
-    let grant_redeem_limiter = GrantRedeemRateLimiter(hourly(20, "grant_redeem"));
-    let enrollment_redeem_limiter = EnrollmentRedeemRateLimiter(hourly(20, "enrollment_redeem"));
-    let resend_verification_limiter = ResendVerificationRateLimiter(hourly(5, "resend_verification"));
+    let sync_limiter = SyncRateLimiter(
+        RateLimiter::<uuid::Uuid>::new(Setting::SyncRateLimit, Duration::from_secs(3600)).shared(pool.clone(), "sync", short_source),
+    );
+    let audit_client_limiter = AuditClientRateLimiter(
+        RateLimiter::<String>::new(100, Duration::from_secs(60)).shared(pool.clone(), "audit_client", short_source),
+    );
+    let search_limiter = SearchRateLimiter(
+        RateLimiter::<uuid::Uuid>::new(Setting::UserSearchRateLimit, Duration::from_secs(60)).shared(pool.clone(), "search", short_source),
+    );
+    let knock_limiter = KnockRateLimiter(hourly(Setting::StrangerKnockRateLimit.into(), "knock"));
+    let session_code_limiter = SessionCodeRateLimiter(hourly(30.into(), "session_code"));
+    let redeem_limiter = RedeemRateLimiter(hourly(20.into(), "redeem"));
+    let grant_mint_limiter = GrantMintRateLimiter(hourly(30.into(), "grant_mint"));
+    let grant_redeem_limiter = GrantRedeemRateLimiter(hourly(20.into(), "grant_redeem"));
+    let enrollment_redeem_limiter = EnrollmentRedeemRateLimiter(hourly(20.into(), "enrollment_redeem"));
+    let resend_verification_limiter = ResendVerificationRateLimiter(hourly(5.into(), "resend_verification"));
 
-    // Billing live metrics cache (background refresh every 5 min).
-    let billing_cache = billing::metrics::BillingCache::default();
-    billing::metrics::spawn_refresher(billing_cache.clone(), pool.clone());
+    let peers = peers::Peers::new(
+        instance.clone(),
+        metrics_handle.clone(),
+        billing::metrics::BillingCache::default(),
+        observability::Build::current(),
+    );
+    {
+        let peers = peers.clone();
+        jobs::spawn_every(pool.clone(), jobs::Job::Billing, billing::metrics::SYNC_EVERY, move |pool| {
+            let peers = peers.clone();
+            async move { peers.sync_billing(&pool).await }
+        });
+    }
     tracing::info!(
         trusted_proxies = rate_limit::trusted_proxy_count(),
-        auth_per_minute,
-        register_per_day,
-        invite_per_hour,
-        waitlist_per_hour,
-        sync_per_hour = sync_rate,
-        search_per_minute = search_rate,
-        knock_per_hour,
+        auth_per_minute = rate_limit::configured(Setting::AuthRateLimit),
+        register_per_day = rate_limit::configured(Setting::RegisterRateLimit),
+        invite_per_hour = rate_limit::configured(Setting::InviteRateLimit),
+        waitlist_per_hour = rate_limit::configured(Setting::WaitlistRateLimit),
+        sync_per_hour = rate_limit::configured(Setting::SyncRateLimit),
+        search_per_minute = rate_limit::configured(Setting::UserSearchRateLimit),
+        knock_per_hour = rate_limit::configured(Setting::StrangerKnockRateLimit),
         "Configured rate limits"
     );
     let features = features::Features::from_env();
@@ -379,18 +455,19 @@ async fn main() {
 
     // A revoked session retries refresh every few seconds, and a passkey ceremony runs in the
     // browser beside the sign-in it completes; neither may spend the sign-in budget.
-    let beside_sign_in = || {
-        RateLimiter::<std::net::IpAddr>::new(auth_per_minute * 3, Duration::from_secs(60))
+    let beside_sign_in = |bucket: &'static str| {
+        RateLimiter::<std::net::IpAddr>::new(rate_limit::Limit::from(Setting::AuthRateLimit).times(3), Duration::from_secs(60))
+            .shared(pool.clone(), bucket, short_source)
     };
     let refresh_route = Router::new()
         .route("/v1/auth/refresh", post(routes::auth::refresh))
         .layer(middleware::from_fn(rate_limit::auth_rate_limit))
-        .layer(Extension(beside_sign_in()));
+        .layer(Extension(beside_sign_in("auth_refresh")));
     let passkey_ceremony = Router::new()
         .route("/v1/auth/passkey/begin", post(routes::passkeys::begin))
         .route("/v1/auth/passkey/finish", post(routes::passkeys::finish))
         .layer(middleware::from_fn(rate_limit::auth_rate_limit))
-        .layer(Extension(beside_sign_in()));
+        .layer(Extension(beside_sign_in("auth_passkey")));
 
     let waitlist = Router::new()
         .route(
@@ -421,23 +498,14 @@ async fn main() {
         .layer(Extension(notifier.clone()));
 
     // Pro-gated sync routes (auth → rate limit → tier check)
-    let pro_sync = Router::new()
-        .route("/v1/sync/blob", get(routes::sync::get_blob))
-        .route("/v1/sync/blob", put(routes::sync::put_blob))
-        .layer(middleware::from_fn(auth::require_pro))
-        .layer(middleware::from_fn(rate_limit::sync_rate_limit))
-        .layer(Extension(sync_limiter.clone()))
-        .layer(middleware::from_fn_with_state(pool.clone(), auth::auth_middleware))
-        .layer(Extension(notifier.clone()))
-        .layer(Extension(presence_map.clone()));
+    let pro_sync = routes::sync::pro_routes(&pool, sync_limiter.clone(), notifier.clone());
 
     // Teams-gated router — creating a team vault requires Teams or Business tier
     let teams_gated = Router::new()
         .route("/v1/teams", post(routes::teams::create_team))
         .layer(middleware::from_fn(auth::require_teams))
         .layer(middleware::from_fn_with_state(pool.clone(), auth::auth_middleware))
-        .layer(Extension(notifier.clone()))
-        .layer(Extension(presence_map.clone()));
+        .layer(Extension(notifier.clone()));
 
     // Audit log — client self-reporting (CONNECT permission + rate limit by team_id)
     let audit_client = Router::new()
@@ -500,6 +568,7 @@ async fn main() {
             "/v1/presence/connection-usage",
             post(routes::presence::post_connection_usage),
         )
+        .route("/v1/presence", get(routes::presence::get_online_teammates))
         .route(
             "/v1/sync/blob/:device_id",
             delete(routes::sync::delete_blob),
@@ -849,8 +918,6 @@ async fn main() {
         .layer(middleware::from_fn_with_state(pool.clone(), auth::auth_middleware))
         .layer(Extension(notifier.clone()))
         .layer(Extension(terminal_manager.clone()))
-        .layer(Extension(presence_map.clone()))
-        .layer(Extension(usage_map.clone()))
         .layer(Extension(drain.clone()))
         .layer(Extension(min_client_version));
 
@@ -903,14 +970,45 @@ async fn main() {
             get(routes::admin::list_user_churn),
         )
         .route("/v1/admin/audit-log", get(routes::admin::list_audit_log))
+        .route("/v1/admin/audit-log/facets", get(routes::admin::audit_log_facets))
+        .route("/v1/admin/teams", get(routes::admin_teams::list_teams))
+        .route("/v1/admin/teams/:id", get(routes::admin_teams::get_team))
+        .route("/v1/admin/users/:id/teams", get(routes::admin_teams::list_user_teams))
+        .route("/v1/admin/users/:id/sessions", get(routes::admin::list_user_sessions))
+        .route(
+            "/v1/admin/users/:id/sessions/end-all",
+            post(routes::admin::end_all_user_sessions),
+        )
+        .route(
+            "/v1/admin/users/:id/sessions/:session_id",
+            delete(routes::admin::end_user_session),
+        )
+        .route(
+            "/v1/admin/terminal-sessions",
+            get(routes::admin_terminal::list_terminal_sessions),
+        )
+        .route(
+            "/v1/admin/terminal-sessions/:id",
+            delete(routes::admin_terminal::end_terminal_session),
+        )
+        .route("/v1/admin/email/undeliverable", get(routes::admin::list_undeliverable))
+        .route(
+            "/v1/admin/users/:id/resend-verification",
+            post(routes::admin::resend_verification),
+        )
+        .route("/v1/admin/users/:id/security", get(routes::admin::get_user_security))
         .route("/v1/admin/churn", get(routes::admin::list_churn))
         .route("/v1/admin/presence", get(routes::admin::get_presence))
+        .route("/v1/admin/instances", get(routes::admin::list_instances))
+        .route(
+            "/v1/admin/settings",
+            get(routes::admin_settings::get_settings).put(routes::admin_settings::update_settings),
+        )
         .layer(middleware::from_fn(terminal_manager::recheck_sessions_after_access_write))
         .layer(middleware::from_fn(auth::require_admin_key))
-        .layer(Extension(terminal_manager.clone()))
+        .layer(Extension(settings_cipher))
         .layer(Extension(notifier.clone()))
-        .layer(Extension(presence_map.clone()))
-        .layer(Extension(billing_cache.clone()));
+        .layer(Extension(peers.clone()));
 
     let metrics_route = Router::new()
         .route("/metrics", get(routes::metrics::get_metrics))
@@ -918,14 +1016,18 @@ async fn main() {
         .layer(Extension(metrics_handle));
 
     // WebSocket terminal relay — auth via query param (not middleware)
-    let ws_routes = Router::new()
-        .route(
-            "/v1/terminal-sessions/:id/ws",
-            get(routes::terminal::ws_handler),
-        )
-        .layer(Extension(terminal_manager))
-        .layer(Extension(notifier))
-        .layer(Extension(drain.clone()));
+    let session_owner = routes::terminal::SessionOwner {
+        pool: pool.clone(),
+        manager: terminal_manager,
+        notifier,
+        drain: drain.clone(),
+        instance: instance.clone(),
+    };
+    let ws_routes = routes::terminal::ws_routes(session_owner.clone());
+    let internal_app = routes::terminal::internal_routes(session_owner)
+        .merge(peers::internal_routes(peers))
+        .fallback(not_found)
+        .with_state(pool.clone());
 
     let app = Router::new()
         .merge(public)
@@ -944,12 +1046,15 @@ async fn main() {
         .merge(metrics_route)
         .route("/health", get(routes::health::health))
         .route("/health/deep", get(routes::health::health_deep))
+        .route("/ready", get(routes::health::ready))
         .route("/v1/meta", get(routes::meta::get_meta))
         .fallback(not_found)
-        .layer(Extension(features))
+        .layer(Extension(instance.clone()))
+        .layer(Extension(ready_notifier))
+        .layer(middleware::from_fn_with_state(features, features::current))
         .layer({
-            let allow_origin = match std::env::var("CORS_ORIGINS") {
-                Ok(s) => {
+            let allow_origin = match settings::get(Setting::CorsOrigins) {
+                Some(s) => {
                     let origins: Vec<HeaderValue> =
                         s.split(',').filter_map(|o| o.trim().parse().ok()).collect();
                     if origins.is_empty() {
@@ -958,7 +1063,7 @@ async fn main() {
                         AllowOrigin::list(origins)
                     }
                 }
-                Err(_) => AllowOrigin::any(),
+                None => AllowOrigin::any(),
             };
             CorsLayer::new()
                 .allow_origin(allow_origin)
@@ -976,31 +1081,74 @@ async fn main() {
         .layer(Extension(passkeys))
         .with_state(pool);
 
-    let port = std::env::var("PORT").unwrap_or_else(|_| "8080".to_string());
+    let port = settings::get(Setting::Port).unwrap_or_else(|| "8080".to_string());
     let addr = format!("0.0.0.0:{port}");
     tracing::info!("Starting server on {addr}");
 
-    let listener = match tokio::net::TcpListener::bind(&addr).await {
-        Ok(listener) => listener,
-        Err(error) => {
-            tracing::error!(%error, %addr, "Failed to bind TCP listener");
-            return;
-        }
-    };
+    let Some(listener) = bind(&addr).await else { return };
+    let internal_addr = format!("0.0.0.0:{internal_port}");
+    let Some(internal_listener) = bind(&internal_addr).await else { return };
 
-    let grace = Duration::from_secs(
-        std::env::var("SHUTDOWN_GRACE_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(8),
-    );
-    let server = axum::serve(
+    let grace = Duration::from_secs(settings::parsed(Setting::ShutdownGraceSecs).unwrap_or(8));
+    let ready_drain_delay = Duration::from_secs(settings::parsed(Setting::ReadyDrainDelaySecs).unwrap_or(3));
+    tokio::spawn({
+        let (drain, instance, pool) = (drain.clone(), instance.clone(), pool_for_shutdown.clone());
+        async move {
+            drain
+                .stop_after(shutdown::stop_signal(), instance.mark_draining(&pool), ready_drain_delay)
+                .await
+        }
+    });
+    let public = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(drain.stopping())
     .into_future();
-    drain.serve(server, grace).await;
+    let internal = axum::serve(internal_listener, internal_app)
+        .with_graceful_shutdown(drain.stopping())
+        .into_future();
+    drain
+        .serve(async { tokio::try_join!(public, internal).map(|_| ()) }, grace)
+        .await;
+    instance.deregister(&pool_for_shutdown).await;
+}
+
+/// Email checked once at startup, with the settings saved in the dashboard: a broken environment
+/// stops the server as it always did, a saved setting that no longer fits the environment does not,
+/// since the dashboard is where it gets fixed.
+fn check_email_settings() {
+    match email::Transport::validated_from_env() {
+        Ok(transport) => tracing::info!(%transport, "Email delivery"),
+        Err(error) if settings::store::any_stored(settings::Group::Email) => tracing::error!(
+            %error,
+            "The email settings saved in the dashboard do not work with the environment; emails fail until they are fixed"
+        ),
+        Err(error) => panic!("Invalid email configuration: {error}"),
+    }
+}
+
+/// For a command that runs before this instance takes its lock: reads the saved settings, writes nothing.
+async fn load_saved_settings_read_only() {
+    let Some(url) = settings::get(Setting::DatabaseUrl) else { return };
+    let options = sqlx::postgres::PgPoolOptions::new().max_connections(1).acquire_timeout(Duration::from_secs(5));
+    let loaded = match options.connect(&url).await {
+        Ok(pool) => settings::store::reload(&pool, &settings::store::Cipher::from_env()).await,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = loaded {
+        tracing::warn!(%error, "Could not read the settings saved in the dashboard; using the environment only");
+    }
+}
+
+async fn bind(addr: &str) -> Option<tokio::net::TcpListener> {
+    match tokio::net::TcpListener::bind(addr).await {
+        Ok(listener) => Some(listener),
+        Err(error) => {
+            tracing::error!(%error, %addr, "Failed to bind TCP listener");
+            None
+        }
+    }
 }
 
 #[cfg(test)]

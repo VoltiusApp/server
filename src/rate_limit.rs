@@ -1,3 +1,4 @@
+use crate::settings::{self, Setting};
 use axum::{extract::Request, http::StatusCode, middleware::Next, response::Response};
 use sqlx::PgPool;
 use std::collections::HashMap;
@@ -7,24 +8,132 @@ use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
-use tracing::{error, warn, Instrument};
+use tracing::{error, info, warn, Instrument};
 use uuid::Uuid;
 
 /// The daily sweep deletes durable hits older than this, so no durable window may exceed it.
 pub const DURABLE_WINDOW_MAX: Duration = Duration::from_secs(86_400);
+/// Counter windows are swept once they are two of these old, so no shared window may exceed it.
+pub const SHARED_WINDOW_MAX: Duration = Duration::from_secs(3600);
+const SHARED_CHECK_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// The limits an operator can set, with what applies when nothing is set.
+const CONFIGURED: &[(Setting, usize)] = &[
+    (Setting::AuthRateLimit, 10),
+    (Setting::RegisterRateLimit, 20),
+    (Setting::SyncRateLimit, 10000),
+    (Setting::InviteRateLimit, 20),
+    (Setting::WaitlistRateLimit, 10),
+    (Setting::UserSearchRateLimit, 60),
+    (Setting::StrangerKnockRateLimit, 20),
+];
+
+/// Above this a limit stops limiting, and every admitted request is still kept in memory per key.
+const CONFIGURED_MAX: usize = 1_000_000;
+
+/// Whether `setting` is one of the limits in [`CONFIGURED`].
+pub fn is_configured(setting: Setting) -> bool {
+    CONFIGURED.iter().any(|(s, _)| *s == setting)
+}
+
+/// The current value of a configured limit: the environment, then the dashboard, then the default.
+pub fn configured(setting: Setting) -> usize {
+    let default = CONFIGURED.iter().find(|(s, _)| *s == setting).map(|(_, d)| *d);
+    let default = default.unwrap_or_else(|| panic!("{} is not a rate limit", setting.key()));
+    settings::parsed(setting).unwrap_or(default)
+}
+
+/// Checks a limit an admin is about to save. Zero would refuse every request.
+pub fn check_configured(setting: Setting, value: &str) -> Result<(), String> {
+    match value.parse::<usize>() {
+        Ok(n) if (1..=CONFIGURED_MAX).contains(&n) => Ok(()),
+        _ => Err(format!("{}={value:?} is not a whole number from 1 to {CONFIGURED_MAX}", setting.key())),
+    }
+}
+
+/// How many requests a window admits: fixed, or read from a setting on every check so a change
+/// saved in the dashboard applies to the next request, in memory and in Postgres alike.
+#[derive(Clone, Copy, Debug)]
+pub enum Limit {
+    Fixed(usize),
+    Configured { setting: Setting, factor: usize },
+}
+
+impl Limit {
+    /// A multiple of a configured limit, e.g. for routes that sit beside sign-in.
+    pub fn times(self, factor: usize) -> Self {
+        match self {
+            Limit::Fixed(n) => Limit::Fixed(n.saturating_mul(factor)),
+            Limit::Configured { setting, factor: f } => Limit::Configured { setting, factor: f.saturating_mul(factor) },
+        }
+    }
+
+    fn now(self) -> usize {
+        match self {
+            Limit::Fixed(n) => n,
+            Limit::Configured { setting, factor } => configured(setting).saturating_mul(factor),
+        }
+    }
+}
+
+impl From<usize> for Limit {
+    fn from(n: usize) -> Self {
+        Limit::Fixed(n)
+    }
+}
+
+impl From<Setting> for Limit {
+    fn from(setting: Setting) -> Self {
+        Limit::Configured { setting, factor: 1 }
+    }
+}
 
 /// Per-key sliding window rate limiter. Key is typically IpAddr or Uuid.
 pub struct RateLimiter<K = IpAddr> {
     state: Arc<Mutex<Buckets<K>>>,
-    max_requests: usize,
+    limit: Limit,
     window: Duration,
     durable: Option<Durable>,
+    shared: Option<Shared>,
 }
 
 #[derive(Clone)]
 struct Durable {
     pool: PgPool,
     bucket: &'static str,
+}
+
+/// Who decides a short-window limit while its Postgres counter is being proven.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShortSource {
+    Memory,
+    Shadow,
+    Postgres,
+}
+
+impl ShortSource {
+    pub fn from_env() -> Self {
+        Self::parse(settings::get(Setting::RateLimitShortSource).as_deref())
+    }
+
+    fn parse(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            None | Some("") | Some("shadow") => Self::Shadow,
+            Some("postgres") => Self::Postgres,
+            Some("memory") => Self::Memory,
+            Some(other) => {
+                warn!(value = other, "Unknown RATE_LIMIT_SHORT_SOURCE; using shadow");
+                Self::Shadow
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Shared {
+    pool: PgPool,
+    bucket: &'static str,
+    source: ShortSource,
 }
 
 struct Buckets<K> {
@@ -37,23 +146,28 @@ impl<K> Clone for RateLimiter<K> {
     fn clone(&self) -> Self {
         Self {
             state: Arc::clone(&self.state),
-            max_requests: self.max_requests,
+            limit: self.limit,
             window: self.window,
             durable: self.durable.clone(),
+            shared: self.shared.clone(),
         }
     }
 }
 
 impl<K: Eq + Hash + Display + Send + 'static> RateLimiter<K> {
-    pub fn new(max_requests: usize, window: Duration) -> Self {
+    pub fn new(limit: impl Into<Limit>, window: Duration) -> Self {
+        let limit = limit.into();
+        // A limiter on a setting outside CONFIGURED stops the server here, not on its first request.
+        limit.now();
         Self {
             state: Arc::new(Mutex::new(Buckets {
                 by_key: HashMap::new(),
                 last_sweep: Instant::now(),
             })),
-            max_requests,
+            limit,
             window,
             durable: None,
+            shared: None,
         }
     }
 
@@ -61,19 +175,31 @@ impl<K: Eq + Hash + Display + Send + 'static> RateLimiter<K> {
     /// shared by every instance. The in-memory check stays in front to absorb floods.
     pub fn durable(mut self, pool: PgPool, bucket: &'static str) -> Self {
         assert!(self.window <= DURABLE_WINDOW_MAX, "{bucket}: window outlives the hit sweep");
+        assert!(self.shared.is_none(), "{bucket}: a limiter is either durable or shared");
         self.durable = Some(Durable { pool, bucket });
         self
     }
 
+    pub fn shared(mut self, pool: PgPool, bucket: &'static str, source: ShortSource) -> Self {
+        assert!(self.window <= SHARED_WINDOW_MAX, "{bucket}: window outlives the counter sweep");
+        assert!(self.durable.is_none(), "{bucket}: a limiter is either durable or shared");
+        self.shared = Some(Shared { pool, bucket, source });
+        self
+    }
+
     pub async fn check(&self, key: K) -> bool {
-        let shown = self.durable.as_ref().map(|_| key.to_string());
-        if !self.check_memory(key).await {
+        let shown = (self.durable.is_some() || self.shared.is_some()).then(|| key.to_string());
+        let max_requests = self.limit.now();
+        let Some(memory_count) = self.check_memory(key, max_requests).await else {
             return false;
+        };
+        if let (Some(shared), Some(key)) = (&self.shared, &shown) {
+            return decide_shared(shared, key, memory_count, max_requests, self.window).await;
         }
         let (Some(durable), Some(key)) = (&self.durable, shown) else {
             return true;
         };
-        match admit_durable(durable, &key, self.max_requests, self.window).await {
+        match admit_durable(durable, &key, max_requests, self.window).await {
             Ok(admitted) => admitted,
             Err(e) => {
                 error!(error = %e, bucket = durable.bucket, "Durable rate limit check failed; using the in-memory count");
@@ -82,7 +208,8 @@ impl<K: Eq + Hash + Display + Send + 'static> RateLimiter<K> {
         }
     }
 
-    async fn check_memory(&self, key: K) -> bool {
+    /// The key's hits in the window including this one, or `None` when refused.
+    async fn check_memory(&self, key: K, max_requests: usize) -> Option<usize> {
         let mut state = self.state.lock().await;
         let now = Instant::now();
         let window = self.window;
@@ -95,11 +222,11 @@ impl<K: Eq + Hash + Display + Send + 'static> RateLimiter<K> {
         }
         let entries = state.by_key.entry(key).or_default();
         entries.retain(|t| now.duration_since(*t) < window);
-        if entries.len() >= self.max_requests {
-            return false;
+        if entries.len() >= max_requests {
+            return None;
         }
         entries.push(now);
-        true
+        Some(entries.len())
     }
 
     #[cfg(test)]
@@ -139,6 +266,89 @@ async fn admit_durable(durable: &Durable, key: &str, max_requests: usize, window
     }
     tx.commit().await?;
     Ok(admitted)
+}
+
+async fn decide_shared(shared: &Shared, key: &str, memory_count: usize, max_requests: usize, window: Duration) -> bool {
+    match shared.source {
+        ShortSource::Memory => true,
+        ShortSource::Postgres => admit_shared_within(shared, key, max_requests, window)
+            .await
+            .is_none_or(|(admitted, _)| admitted),
+        ShortSource::Shadow => {
+            let (shared, key) = (shared.clone(), key.to_owned());
+            tokio::spawn(async move {
+                if let Some((false, estimate)) = admit_shared_within(&shared, &key, max_requests, window).await {
+                    metrics::counter!("voltius_rate_limit_shadow_disagreements_total", "bucket" => shared.bucket)
+                        .increment(1);
+                    info!(
+                        bucket = shared.bucket,
+                        key_hash = %key_hash(&key),
+                        memory_count,
+                        estimate,
+                        limit = max_requests,
+                        "Rate limit shadow disagreement"
+                    );
+                }
+            });
+            true
+        }
+    }
+}
+
+async fn admit_shared_within(shared: &Shared, key: &str, max_requests: usize, window: Duration) -> Option<(bool, f64)> {
+    match tokio::time::timeout(SHARED_CHECK_TIMEOUT, admit_shared(shared, key, max_requests, window)).await {
+        Ok(Ok(verdict)) => Some(verdict),
+        Ok(Err(e)) => {
+            error!(error = %e, bucket = shared.bucket, "Shared rate limit check failed; using the in-memory count");
+            None
+        }
+        Err(_) => {
+            warn!(bucket = shared.bucket, "Shared rate limit check timed out; using the in-memory count");
+            None
+        }
+    }
+}
+
+fn key_hash(key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(&Sha256::digest(key.as_bytes())[..6])
+}
+
+// The limit is compared again under the row lock in ON CONFLICT, so concurrent requests cannot overshoot it.
+async fn admit_shared(shared: &Shared, key: &str, max_requests: usize, window: Duration) -> sqlx::Result<(bool, f64)> {
+    sqlx::query_as(
+        "WITH w AS (SELECT to_timestamp(floor(extract(epoch FROM now()) / $3) * $3) AS start), \
+         est AS ( \
+             SELECT w.start, \
+                    COALESCE((SELECT c.count FROM rate_limit_counters c \
+                              WHERE c.bucket = $1 AND c.key = $2 \
+                                AND c.window_start = w.start - make_interval(secs => $3)), 0) \
+                      * (1 - extract(epoch FROM now() - w.start)::float8 / $3) AS previous \
+             FROM w), \
+         ins AS ( \
+             INSERT INTO rate_limit_counters (bucket, key, window_start, count) \
+             SELECT $1, $2, est.start, 1 FROM est WHERE est.previous < $4 \
+             ON CONFLICT (bucket, key, window_start) DO UPDATE SET count = rate_limit_counters.count + 1 \
+                 WHERE (SELECT previous FROM est) + rate_limit_counters.count < $4 \
+             RETURNING count) \
+         SELECT EXISTS (SELECT 1 FROM ins), \
+                (SELECT previous FROM est) + COALESCE((SELECT c.count FROM rate_limit_counters c, est \
+                     WHERE c.bucket = $1 AND c.key = $2 AND c.window_start = est.start), 0)",
+    )
+    .bind(shared.bucket)
+    .bind(key)
+    .bind(window.as_secs_f64())
+    .bind(max_requests as f64)
+    .fetch_one(&shared.pool)
+    .await
+}
+
+pub async fn sweep_counters(pool: &PgPool) -> sqlx::Result<u64> {
+    sqlx::query("DELETE FROM rate_limit_counters WHERE window_start < now() - make_interval(secs => $1)")
+        .bind(2.0 * SHARED_WINDOW_MAX.as_secs_f64())
+        .execute(pool)
+        .await
+        .map(|r| r.rows_affected())
 }
 
 pub async fn sweep_durable_hits(pool: &PgPool) -> sqlx::Result<u64> {
@@ -198,8 +408,8 @@ fn prefix_matches(net: &[u8], ip: &[u8], prefix: u8) -> bool {
 fn trusted_proxies() -> &'static [TrustedNet] {
     static NETS: OnceLock<Vec<TrustedNet>> = OnceLock::new();
     NETS.get_or_init(|| {
-        let raw = std::env::var("TRUSTED_PROXIES")
-            .or_else(|_| std::env::var("TRUSTED_PROXY_IP"))
+        let raw = settings::get(Setting::TrustedProxies)
+            .or_else(|| settings::get(Setting::TrustedProxyIp))
             .unwrap_or_default();
         raw.split(',')
             .map(str::trim)
@@ -346,7 +556,9 @@ async fn user_keyed_limit(
     req: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    check_budget(limiter, user, label).await?;
+    if let Err(status) = check_budget(limiter, user, label).await {
+        return Err(crate::body_drain::refuse(req, status).await);
+    }
     Ok(next.run(req).await)
 }
 
@@ -509,6 +721,150 @@ mod tests {
         );
     }
 
+    #[test]
+    fn short_source_parses_known_values_and_defaults_to_shadow() {
+        assert_eq!(ShortSource::parse(None), ShortSource::Shadow);
+        assert_eq!(ShortSource::parse(Some("")), ShortSource::Shadow);
+        assert_eq!(ShortSource::parse(Some("shadow")), ShortSource::Shadow);
+        assert_eq!(ShortSource::parse(Some("postgres")), ShortSource::Postgres);
+        assert_eq!(ShortSource::parse(Some(" memory ")), ShortSource::Memory);
+        assert_eq!(ShortSource::parse(Some("redis")), ShortSource::Shadow);
+    }
+
+    fn fresh_bucket() -> &'static str {
+        Box::leak(format!("test-{}", Uuid::new_v4()).into_boxed_str())
+    }
+
+    fn shared(pool: &PgPool, bucket: &'static str, max: usize, source: ShortSource) -> RateLimiter<Uuid> {
+        RateLimiter::<Uuid>::new(max, Duration::from_secs(3600)).shared(pool.clone(), bucket, source)
+    }
+
+    async fn counted(pool: &PgPool, bucket: &str, key: Uuid) -> i64 {
+        sqlx::query_scalar("SELECT COALESCE(sum(count), 0)::int8 FROM rate_limit_counters WHERE bucket = $1 AND key = $2")
+            .bind(bucket)
+            .bind(key.to_string())
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn two_instances_share_one_budget_in_postgres_mode() {
+        let pool = crate::test_pool_or_skip!();
+        let (bucket, key) = (fresh_bucket(), Uuid::new_v4());
+        let (a, b) = (shared(&pool, bucket, 3, ShortSource::Postgres), shared(&pool, bucket, 3, ShortSource::Postgres));
+        assert!(a.check(key).await);
+        assert!(a.check(key).await);
+        assert!(b.check(key).await);
+        assert!(!b.check(key).await, "the third admission spent the shared budget");
+        assert_eq!(counted(&pool, bucket, key).await, 3);
+    }
+
+    #[tokio::test]
+    async fn shadow_mode_answers_with_memory() {
+        let pool = crate::test_pool_or_skip!();
+        let (bucket, key) = (fresh_bucket(), Uuid::new_v4());
+        let (a, b) = (shared(&pool, bucket, 3, ShortSource::Shadow), shared(&pool, bucket, 3, ShortSource::Shadow));
+        assert!(a.check(key).await);
+        assert!(a.check(key).await);
+        assert!(b.check(key).await);
+        assert!(settles_at(&pool, bucket, key, 3).await);
+        assert!(b.check(key).await, "memory still has room, so shadow admits");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(counted(&pool, bucket, key).await, 3, "Postgres refused the fourth and did not count it");
+    }
+
+    async fn settles_at(pool: &PgPool, bucket: &str, key: Uuid, want: i64) -> bool {
+        for _ in 0..100 {
+            if counted(pool, bucket, key).await == want {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    fn unreachable_pool() -> PgPool {
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(10))
+            .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
+            .expect("build lazy pool")
+    }
+
+    #[tokio::test]
+    async fn shadow_mode_never_waits_for_postgres() {
+        let limiter = RateLimiter::<Uuid>::new(5, Duration::from_secs(60)).shared(unreachable_pool(), "test-slow", ShortSource::Shadow);
+        let started = Instant::now();
+        assert!(limiter.check(Uuid::new_v4()).await);
+        assert!(started.elapsed() < Duration::from_millis(200), "took {:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn postgres_mode_waits_at_most_the_check_timeout() {
+        let limiter = RateLimiter::<Uuid>::new(5, Duration::from_secs(60)).shared(unreachable_pool(), "test-slow", ShortSource::Postgres);
+        let started = Instant::now();
+        assert!(limiter.check(Uuid::new_v4()).await, "falls back to memory");
+        assert!(started.elapsed() < SHARED_CHECK_TIMEOUT + Duration::from_millis(500), "took {:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn the_previous_window_weighs_in() {
+        let pool = crate::test_pool_or_skip!();
+        let (bucket, key) = (fresh_bucket(), Uuid::new_v4());
+        sqlx::query(
+            "INSERT INTO rate_limit_counters (bucket, key, window_start, count) \
+             VALUES ($1, $2, to_timestamp(floor(extract(epoch FROM now()) / 3600) * 3600) - interval '1 hour', 1000000)",
+        )
+        .bind(bucket)
+        .bind(key.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(!shared(&pool, bucket, 5, ShortSource::Postgres).check(key).await);
+    }
+
+    #[tokio::test]
+    async fn a_postgres_error_falls_back_to_memory() {
+        let limiter = RateLimiter::<Uuid>::new(2, Duration::from_secs(60)).shared(
+            crate::test_support::dead_pool().await,
+            "test-dead",
+            ShortSource::Postgres,
+        );
+        let key = Uuid::new_v4();
+        assert!(limiter.check(key).await);
+        assert!(limiter.check(key).await);
+        assert!(!limiter.check(key).await);
+    }
+
+    #[tokio::test]
+    async fn a_memory_refusal_never_reaches_postgres() {
+        let pool = crate::test_pool_or_skip!();
+        let (bucket, key) = (fresh_bucket(), Uuid::new_v4());
+        let limiter = shared(&pool, bucket, 1, ShortSource::Postgres);
+        assert!(limiter.check(key).await);
+        sqlx::query("DELETE FROM rate_limit_counters WHERE bucket = $1").bind(bucket).execute(&pool).await.unwrap();
+        assert!(!limiter.check(key).await);
+        assert_eq!(counted(&pool, bucket, key).await, 0, "a refused request would have re-created the row");
+    }
+
+    #[tokio::test]
+    async fn the_sweep_deletes_windows_older_than_two_hours() {
+        let pool = crate::test_pool_or_skip!();
+        let (bucket, key) = (fresh_bucket(), Uuid::new_v4());
+        sqlx::query(
+            "INSERT INTO rate_limit_counters (bucket, key, window_start, count) VALUES \
+             ($1, $2, now() - interval '3 hours', 1), ($1, $2, now() - interval '1 hour', 1)",
+        )
+        .bind(bucket)
+        .bind(key.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+        sweep_counters(&pool).await.unwrap();
+        assert_eq!(counted(&pool, bucket, key).await, 1);
+    }
+
     fn durable(pool: &PgPool, max: usize) -> RateLimiter<Uuid> {
         RateLimiter::<Uuid>::new(max, Duration::from_secs(3600)).durable(pool.clone(), "test")
     }
@@ -558,6 +914,80 @@ mod tests {
             .count();
         assert_eq!(admitted, 5);
         assert_eq!(hits_for(&pool, key).await, 5);
+    }
+
+    #[test]
+    fn every_configured_limit_is_editable_and_the_other_way_round() {
+        let editable: Vec<_> = settings::EDITABLE
+            .iter()
+            .filter(|e| e.group == settings::Group::RateLimits)
+            .map(|e| e.setting)
+            .collect();
+        let configured: Vec<_> = CONFIGURED.iter().map(|(s, _)| *s).collect();
+        assert_eq!(editable, configured);
+    }
+
+    #[tokio::test]
+    async fn postgres_decides_with_the_limit_saved_now() {
+        let pool = crate::test_pool_or_skip!();
+        let _env = crate::test_support::EnvLockGuard(crate::test_support::env_lock());
+        let saved_env = crate::test_support::swap_env(Setting::AuthRateLimit.key(), None);
+        sqlx::query("DELETE FROM rate_limit_counters WHERE bucket = 'test_saved_limit_shared'").execute(&pool).await.unwrap();
+        sqlx::query("DELETE FROM rate_limit_hits WHERE bucket = 'test_saved_limit_durable'").execute(&pool).await.unwrap();
+        let window = Duration::from_secs(60);
+        // Each limiter has its own memory, so a refusal of the second one can only come from Postgres.
+        let shared = || {
+            RateLimiter::<IpAddr>::new(Setting::AuthRateLimit, window).shared(pool.clone(), "test_saved_limit_shared", ShortSource::Postgres)
+        };
+        let durable = || RateLimiter::<IpAddr>::new(Setting::AuthRateLimit, window).durable(pool.clone(), "test_saved_limit_durable");
+        let ip: IpAddr = "192.0.2.8".parse().unwrap();
+
+        let stored = crate::settings::store::StoredForTest::set(&[(Setting::AuthRateLimit, "1")]);
+        for (label, make) in [("shared", &shared as &dyn Fn() -> RateLimiter<IpAddr>), ("durable", &durable)] {
+            assert!(make().check(ip).await, "{label}: first request");
+            assert!(!make().check(ip).await, "{label}: Postgres refuses the second at a limit of 1");
+        }
+        drop(stored);
+        let _stored = crate::settings::store::StoredForTest::set(&[(Setting::AuthRateLimit, "3")]);
+        for (label, make) in [("shared", &shared as &dyn Fn() -> RateLimiter<IpAddr>), ("durable", &durable)] {
+            assert!(make().check(ip).await, "{label}: a raised limit admits again in the same window");
+        }
+        crate::test_support::swap_env(Setting::AuthRateLimit.key(), saved_env.as_deref());
+    }
+
+    #[tokio::test]
+    async fn a_saved_limit_applies_to_the_next_check() {
+        let _env = crate::test_support::EnvLockGuard(crate::test_support::env_lock());
+        let saved_env = crate::test_support::swap_env(Setting::AuthRateLimit.key(), None);
+        let limiter = RateLimiter::<IpAddr>::new(Setting::AuthRateLimit, Duration::from_secs(60));
+        let beside = RateLimiter::<IpAddr>::new(Limit::from(Setting::AuthRateLimit).times(3), Duration::from_secs(60));
+        let ip: IpAddr = "192.0.2.7".parse().unwrap();
+
+        let stored = crate::settings::store::StoredForTest::set(&[(Setting::AuthRateLimit, "1")]);
+        assert!(limiter.check(ip).await);
+        assert!(!limiter.check(ip).await, "a limit of 1 refuses the second request");
+        for _ in 0..3 {
+            assert!(beside.check(ip).await);
+        }
+        assert!(!beside.check(ip).await, "three times the limit");
+
+        drop(stored);
+        let _stored = crate::settings::store::StoredForTest::set(&[(Setting::AuthRateLimit, "5")]);
+        assert!(limiter.check(ip).await, "raising it admits again within the same window");
+        crate::test_support::swap_env(Setting::AuthRateLimit.key(), saved_env.as_deref());
+    }
+
+    #[test]
+    fn a_configured_limit_falls_back_to_its_default_and_refuses_zero() {
+        let _env = crate::test_support::EnvLockGuard(crate::test_support::env_lock());
+        let saved_env = crate::test_support::swap_env(Setting::SyncRateLimit.key(), None);
+        assert_eq!(configured(Setting::SyncRateLimit), 10000);
+        crate::test_support::swap_env(Setting::SyncRateLimit.key(), saved_env.as_deref());
+        assert!(check_configured(Setting::SyncRateLimit, "500").is_ok());
+        assert!(check_configured(Setting::SyncRateLimit, "1000000").is_ok());
+        for bad in ["0", "-1", "ten", " 5", "", "1000001"] {
+            assert!(check_configured(Setting::SyncRateLimit, bad).is_err(), "{bad:?}");
+        }
     }
 
     #[tokio::test]

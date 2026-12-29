@@ -1,8 +1,14 @@
 # Deploying voltius-server
 
 Production runs on the same host as the database, as the `voltius-server` container in the
-`voltius` compose project, behind a Cloudflare tunnel. The image comes from GHCR; the host does
-not compile Rust.
+`voltius` compose project, behind a Cloudflare tunnel and the `voltius-lb` load balancer (Caddy,
+`Caddyfile` at the root of the tree). The image comes from GHCR; the host does not compile Rust.
+
+| Port (loopback) | Reaches |
+|---|---|
+| `127.0.0.1:14372` | `voltius-lb`, which routes to every ready instance; the tunnel enters here |
+| `127.0.0.1:14373` | `voltius-server` itself, for per-instance checks |
+| `127.0.0.1:14374` | `voltius-server-b`, the second instance, when it runs (see "Two instances") |
 
 Merging or pushing a commit does not change production. Only a pull + recreate does.
 
@@ -27,6 +33,10 @@ docker inspect voltius-server --format '{{index .Config.Labels "com.docker.compo
 `.github/workflows/docker.yml` publishes on every push to `main`: `latest`, `sha-<short>`, and the
 branch name, as one multi-arch manifest covering `linux/amd64` and `linux/arm64`.
 
+A run of that workflow started by hand (`gh workflow run docker -R VoltiusApp/server -f branch=<branch>`)
+builds the branch and publishes only `branch-<branch>`, for testing; it never moves `latest` or adds a
+`sha-` tag.
+
 Deploy `sha-<short>`, never `latest`. `latest` is mutable and overlapping pushes race on it, so
 `latest` cannot be rolled back to and cannot be reasoned about after the fact.
 
@@ -49,8 +59,18 @@ Deploy `sha-<short>`, never `latest`. `latest` is mutable and overlapping pushes
 
    `main` is the integration branch for this repo — `dev` is abandoned. Migrations run
    automatically at startup via `sqlx::migrate!`, so a migration in the diff means the recreate
-   also changes the schema. Confirm it is forward-compatible with the currently deployed binary,
-   because a rollback will not undo it.
+   also changes the schema, and a rollback will not undo it. Migrations from 079 on passed the
+   `migrations` workflow on their PR, but against `main` as it stood then, not against the deployed
+   sha. When the range contains a migration, test the exact pairing before deploying, and wait for it
+   to pass:
+
+   ```sh
+   gh workflow run migrations -R VoltiusApp/server -f deployed=<deployed-sha> -f target=$SHA
+   gh run watch -R VoltiusApp/server "$(gh run list -R VoltiusApp/server -w migrations -e workflow_dispatch -L 1 --json databaseId --jq '.[0].databaseId')"
+   ```
+
+   A PR labelled `contract-migration` deliberately breaks compatibility: deploy it only once the
+   release that expanded the object is running.
 
 3. Pull first, so the download is not part of the outage window:
 
@@ -83,14 +103,119 @@ Deploy `sha-<short>`, never `latest`. `latest` is mutable and overlapping pushes
    bundle"). It carries `.env.prod`, so until then it names the tag you just left, and
    `ansible/migrate.yml` refuses to move a host whose bundle disagrees with the image it runs.
 
+## Rolling deploy
+
+`scripts/rolling-deploy.sh sha-<short>`, run from the deployment tree, does steps 3 to 5 for every
+instance, one at a time. Steps 1, 2 and 6 stay manual.
+
+```sh
+cd /home/ubuntu/fourretout/voltius-server
+scripts/rolling-deploy.sh --dry-run sha-$SHA   # prints what it would do
+scripts/rolling-deploy.sh sha-$SHA
+```
+
+1. It checks that the image is published for `linux/amd64` and `linux/arm64`, and pulls it.
+2. It notes the tag it is leaving, then rewrites the `SERVER_TAG` line of `.env.prod` in place. It
+   reads only `SERVER_TAG` and `ALLOW_MULTIPLE_INSTANCES` from that file and never prints it.
+3. It recreates `server`, waits for `/ready` on 14373, and checks `/health` (200) and
+   `/v1/billing/subscription` (401) there. Then it does the same for `server-b` on 14374, but only
+   when `ALLOW_MULTIPLE_INSTANCES=true`, `voltius-server-b` is running and its `/ready` answers 200.
+   A `server-b` someone stopped is left stopped. With both, it touches neither unless the other is
+   ready, and it never recreates both in one command, because compose would stop them together.
+4. If an instance fails its checks, a command fails or the script is interrupted, it puts that
+   instance and `.env.prod` back on the previous tag and stops. An instance it had not reached yet
+   was never touched and keeps serving. If `server-b` is the one that failed, `server` stays on the
+   new tag on purpose, and the script says so: run it with the previous tag to bring `server` back too.
+5. It finishes with `/health` through `voltius-lb` (14372) and `https://api.voltius.app/health`. If
+   either fails nothing is rolled back; the script says what runs where and what to run next.
+
+To rehearse it against a throwaway copy of the layout, override `TREE`, `COMPOSE_FILE`, `PROJECT`,
+`PORT_A`, `PORT_B`, `LB_PORT`, `B_CONTAINER` and `PUBLIC_HEALTH`; each defaults to production's value.
+
+With one instance this is the deploy above, with its few seconds of held requests.
+
+**Rollback** is the same script with the previous tag. The schema is N/N-1 by construction, so the
+older binary runs on it.
+
+## Two instances
+
+The second instance is `server-b` (`voltius-server-b`, port 14374) under the compose profile `multi`.
+It is off unless started with that profile: `up -d server` and `up -d server lb` never create or touch
+it. `voltius-lb` already lists it as an upstream.
+
+Production has counted the short-window rate limits in Postgres since 2026-12-08
+(`RATE_LIMIT_SHORT_SOURCE=postgres`, see `monitoring.md`), which is what a second instance needs.
+It still runs only `server`. Turning `server-b` on is a deliberate change:
+
+1. Add `ALLOW_MULTIPLE_INSTANCES=true` to `.env.prod`.
+2. Recreate `server` with it (`scripts/rolling-deploy.sh` with the running tag does this safely).
+3. `docker compose -p voltius --env-file .env.prod -f compose.prod.yml --profile multi up -d server-b`,
+   then wait for `curl -fsS 127.0.0.1:14374/ready`.
+4. Re-pack the secrets bundle.
+
+Each instance reaches the other's internal listener (port 8081, never published) by container name:
+`INTERNAL_URL` is set per service in `compose.prod.yml`. A shared terminal session lives on one
+instance, and a socket that lands on the other is relayed to it.
+
+To turn it off: `docker stop voltius-server-b && docker rm voltius-server-b`, then remove the line
+from `.env.prod` and recreate `server`.
+
+Before changing compose, Caddy or the tunnel, rehearse with `compose.multi.yml`, which runs two
+instances behind the production `Caddyfile` on a throwaway database:
+
+```sh
+SERVER_IMAGE=ghcr.io/voltiusapp/voltius-server:sha-$SHA scripts/multi-instance-smoke.sh
+```
+
+It prints PASS or FAIL per check, exits non-zero on any failure, and removes its containers and
+volume. It needs nothing installed beyond Docker.
+
+## The load balancer
+
+`voltius-lb` stays up across server deploys: `up -d server` does not touch it. While the only
+instance drains and restarts it holds incoming requests (up to 10 s, `lb_try_duration`) until
+`/ready` answers again, so a deploy shows up as a few seconds of latency rather than errors. Open
+SSE streams are closed by the drain and reconnect on their own. A shared terminal survives the
+restart only when its host runs an app from the first release after 0.92.0, which sends `resume=1`;
+on older apps it ends, as before.
+
+Recreating `voltius-lb` itself (a `Caddyfile` change, a new Caddy image) cuts every open SSE
+stream and terminal socket at once. The apps reconnect their streams; shared terminals resume only
+on apps from the first release after 0.92.0 and end on older ones. Compose does not notice a changed
+`Caddyfile` (it is a bind mount), so a plain `up -d lb` keeps the old config, and the next restart
+of the container would load the new one unvalidated. Validate, then force the recreate right away:
+
+```sh
+docker run --rm -v "$PWD/Caddyfile:/etc/caddy/Caddyfile:ro" "$(docker inspect -f '{{.Config.Image}}' voltius-lb)" \
+  caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+docker compose -p voltius --env-file .env.prod -f compose.prod.yml up -d --force-recreate lb
+```
+
+To take the load balancer out of the path, point the tunnel back at the server first:
+`service = "http://voltius-server:8080"` in `infra/cloudflare/tunnel_api.tf`, then `tofu apply` in
+`voltius-tofu/infra/cloudflare`. The server answers on its container port whatever its host port,
+so that alone bypasses Caddy. Only if an older `compose.prod.yml` that publishes the server on
+14372 must come back: `docker stop voltius-lb && docker rm voltius-lb` first, then `up -d server`
+with that file; otherwise the server cannot bind 14372 and stays down.
+
+The upstream list already names `voltius-server-b`. While it does not exist, Caddy counts it as
+unhealthy and routes everything to `voltius-server`; turning on a second instance needs no
+`Caddyfile` change.
+
+Caddy trusts `X-Forwarded-For` from private ranges only (cloudflared on the `cloudflare` network,
+loopback) and appends cloudflared's address; the server's `TRUSTED_PROXIES` must cover that
+network so it keeps taking the caller's address.
+
 ## Verify
 
 ```sh
+curl -fsS http://127.0.0.1:14373/ready
 curl -fsS http://127.0.0.1:14372/health
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:14372/v1/billing/subscription
 ```
 
-`/health` must return 200. The unauthenticated billing call must return **401**: 401 proves the
+`/ready` on the instance must answer `"ready": true`. `/health` through the load balancer must
+return 200. The unauthenticated billing call must return **401**: 401 proves the
 route is registered and the secrets loaded, 404 means the route is missing from this image, and 500
 means a secret is blank.
 
@@ -111,8 +236,8 @@ docker exec voltius-db psql -U voltius -d voltius -t \
 
 ## Rollback
 
-Set `SERVER_TAG` back to the previous `sha-<short>` and repeat steps 3 and 5. The old image is
-already in the local cache, so this is seconds.
+Run `scripts/rolling-deploy.sh` with the previous `sha-<short>`, or set `SERVER_TAG` back by hand and
+repeat steps 3 and 5. The old image is already in the local cache, so this is seconds.
 
 A rollback reverts the binary, never the schema. If the deploy applied a migration, the older
 binary must still work against the new schema — which is the reason to check that before deploying,

@@ -1,3 +1,4 @@
+use crate::settings::{self, Setting};
 use sqlx::migrate::Migrator;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
@@ -10,13 +11,22 @@ pub(crate) fn migrator() -> Migrator {
     migrator
 }
 
+pub(crate) fn max_connections(value: Option<&str>) -> u32 {
+    value
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(10)
+}
+
 pub async fn create_pool() -> PgPool {
-    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+    let database_url = settings::get(Setting::DatabaseUrl).expect("DATABASE_URL must be set");
 
     info!("Initializing PostgreSQL connection pool");
 
     let pool = PgPoolOptions::new()
-        .max_connections(20)
+        .max_connections(max_connections(
+            settings::get(Setting::DatabaseMaxConnections).as_deref(),
+        ))
         .connect(&database_url)
         .await
         .unwrap_or_else(|err| {
@@ -88,6 +98,14 @@ mod tests {
     use super::*;
     use crate::test_pool_or_skip;
     use crate::test_support::{seed_session, seed_user};
+
+    #[test]
+    fn pool_size_defaults_to_ten_and_reads_the_variable() {
+        assert_eq!(max_connections(None), 10);
+        assert_eq!(max_connections(Some("4")), 4);
+        assert_eq!(max_connections(Some("0")), 10);
+        assert_eq!(max_connections(Some("lots")), 10);
+    }
     use uuid::Uuid;
 
     #[tokio::test]
@@ -138,6 +156,12 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(count, 1, "second run must insert nothing new");
+    }
+
+    #[tokio::test]
+    #[ignore = "schema-compat CI job only"]
+    async fn apply_migrations_to_test_database() {
+        let _pool = test_pool_or_skip!();
     }
 
     #[tokio::test]

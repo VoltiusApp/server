@@ -21,10 +21,18 @@ services:
     image: ghcr.io/voltiusapp/voltius-server:latest
     container_name: voltius-server
     restart: unless-stopped
+    # READY_DRAIN_DELAY_SECS + SHUTDOWN_GRACE_SECS + 5; Docker's 10 s default kills the drain.
+    stop_grace_period: 16s
     ports:
       - "${HOST_PORT:-14372}:8080"
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-voltius}:${POSTGRES_PASSWORD:-voltius}@db/${POSTGRES_DB:-voltius}}
+      DATABASE_MAX_CONNECTIONS: ${DATABASE_MAX_CONNECTIONS:-}
+      READY_DRAIN_DELAY_SECS: ${READY_DRAIN_DELAY_SECS:-}
+      SHUTDOWN_GRACE_SECS: ${SHUTDOWN_GRACE_SECS:-}
+      ALLOW_MULTIPLE_INSTANCES: ${ALLOW_MULTIPLE_INSTANCES:-}
+      INTERNAL_URL: ${INTERNAL_URL:-}
+      INTERNAL_PORT: ${INTERNAL_PORT:-}
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required — generate one with `openssl rand -hex 32`}
       PORT: "8080"
       RUST_LOG: ${RUST_LOG:-info}
@@ -39,8 +47,9 @@ services:
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}
       SMTP_FROM: ${SMTP_FROM:-}
       SMTP_TIMEOUT_SECS: ${SMTP_TIMEOUT_SECS:-}
+      # Empty means unset, so the server's default applies and the dashboard can change it.
+      RESEND_FROM: ${RESEND_FROM:-}
       # The server treats an empty string as a value, so these carry its defaults.
-      RESEND_FROM: ${RESEND_FROM:-Voltius <noreply@voltius.app>}
       RESEND_LOGO_URL: ${RESEND_LOGO_URL:-https://voltius.app/logo.png}
       VOLTIUS_APP_URL: ${VOLTIUS_APP_URL:-https://app.voltius.app}
       VOLTIUS_MARKETING_URL: ${VOLTIUS_MARKETING_URL:-https://voltius.app}
@@ -53,12 +62,15 @@ services:
       SYNC_RATE_LIMIT: ${SYNC_RATE_LIMIT:-}
       REGISTRATION_ENABLED: ${REGISTRATION_ENABLED:-}
       TEAM_INVITES_ENABLED: ${TEAM_INVITES_ENABLED:-}
+      HANDLES_FROM_EMAIL: ${HANDLES_FROM_EMAIL:-}
       REGISTER_RATE_LIMIT: ${REGISTER_RATE_LIMIT:-}
       INVITE_RATE_LIMIT: ${INVITE_RATE_LIMIT:-}
       WAITLIST_RATE_LIMIT: ${WAITLIST_RATE_LIMIT:-}
       USER_SEARCH_RATE_LIMIT: ${USER_SEARCH_RATE_LIMIT:-}
       STRANGER_KNOCK_RATE_LIMIT: ${STRANGER_KNOCK_RATE_LIMIT:-}
+      RATE_LIMIT_SHORT_SOURCE: ${RATE_LIMIT_SHORT_SOURCE:-}
       SYNC_BLOB_RETENTION_DAYS: ${SYNC_BLOB_RETENTION_DAYS:-}
+      VAULT_HISTORY_DAYS: ${VAULT_HISTORY_DAYS:-}
       USER_PURGE_GRACE_DAYS: ${USER_PURGE_GRACE_DAYS:-}
       TEAM_OBJECTS_MIN_CLIENT_VERSION: ${TEAM_OBJECTS_MIN_CLIENT_VERSION:-}
       # Only needed if you also run the admin dashboard.

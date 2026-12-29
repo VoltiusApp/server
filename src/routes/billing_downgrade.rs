@@ -427,6 +427,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::result_large_err)]
     async fn post(
         pool: &PgPool,
         user: Uuid,
@@ -444,6 +445,7 @@ mod tests {
         .await
     }
 
+    #[allow(clippy::result_large_err)]
     async fn delete(pool: &PgPool, user: Uuid) -> Result<Json<SubscriptionInfoResponse>, Response> {
         cancel_downgrade(State(pool.clone()), Extension(AuthUser(user))).await
     }

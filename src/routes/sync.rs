@@ -1,4 +1,11 @@
-use axum::{extract::State, http::StatusCode, response::sse::{Event, KeepAlive, Sse}, Json};
+use axum::{
+    extract::{DefaultBodyLimit, State},
+    http::StatusCode,
+    middleware,
+    response::sse::{Event, KeepAlive, Sse},
+    routing::{get, put},
+    Extension, Json, Router,
+};
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -11,9 +18,24 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 use crate::auth::AuthUser;
 use crate::sync_notifier::{SyncEvent, SyncNotifier};
-use crate::{PresenceMap, UsageMap};
 
 const MAX_BLOB_SIZE: usize = 5 * 1024 * 1024; // 5 MB
+/// A full blob in base64, plus room for the JSON around it.
+const MAX_PUT_BODY: usize = MAX_BLOB_SIZE.div_ceil(3) * 4 + 64 * 1024;
+
+/// Blob routes, Pro only: auth, then the sync rate limit, then the tier check.
+pub fn pro_routes(pool: &PgPool, limiter: crate::rate_limit::SyncRateLimiter, notifier: SyncNotifier) -> Router<PgPool> {
+    Router::new()
+        .route("/v1/sync/blob", get(get_blob))
+        .route("/v1/sync/blob", put(put_blob).layer(DefaultBodyLimit::max(MAX_PUT_BODY)))
+        .route("/v1/sync/versions", get(list_versions))
+        .route("/v1/sync/versions/:id", get(get_version))
+        .layer(middleware::from_fn(crate::auth::require_pro))
+        .layer(middleware::from_fn(crate::rate_limit::sync_rate_limit))
+        .layer(Extension(limiter))
+        .layer(middleware::from_fn_with_state(pool.clone(), crate::auth::auth_middleware))
+        .layer(Extension(notifier))
+}
 
 // ─── Get blob ────────────────────────────────────────────────────────────────
 
@@ -68,6 +90,74 @@ pub async fn get_blob(
     }))
 }
 
+// ─── Versions ────────────────────────────────────────────────────────────────
+
+#[derive(Serialize, sqlx::FromRow)]
+pub struct VersionSummary {
+    pub id: Uuid,
+    pub captured_at: DateTime<Utc>,
+    pub device_id: String,
+    pub metadata: serde_json::Value,
+    pub size_bytes: i32,
+    pub reason: String,
+}
+
+#[derive(Serialize)]
+pub struct VersionList {
+    pub versions: Vec<VersionSummary>,
+}
+
+pub async fn list_versions(
+    State(pool): State<PgPool>,
+    Extension(auth): Extension<AuthUser>,
+) -> Result<Json<VersionList>, StatusCode> {
+    let versions = sqlx::query_as::<_, VersionSummary>(
+        "SELECT id, captured_at, device_id, metadata, size_bytes, reason \
+         FROM sync_blob_versions WHERE user_id = $1 ORDER BY captured_at DESC",
+    )
+    .bind(auth.0)
+    .fetch_all(&pool)
+    .await
+    .map_err(|err| {
+        error!(error = %err, user_id = %auth.0, "Failed to list vault versions");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    Ok(Json(VersionList { versions }))
+}
+
+#[derive(Serialize)]
+pub struct VersionBlob {
+    pub blob: String, // base64
+    pub metadata: serde_json::Value,
+    pub captured_at: DateTime<Utc>,
+    pub reason: String,
+}
+
+pub async fn get_version(
+    State(pool): State<PgPool>,
+    Extension(auth): Extension<AuthUser>,
+    axum::extract::Path(id): axum::extract::Path<Uuid>,
+) -> Result<Json<VersionBlob>, StatusCode> {
+    let row = sqlx::query_as::<_, (Vec<u8>, serde_json::Value, DateTime<Utc>, String)>(
+        "SELECT blob, metadata, captured_at, reason FROM sync_blob_versions WHERE id = $1 AND user_id = $2",
+    )
+    .bind(id)
+    .bind(auth.0)
+    .fetch_optional(&pool)
+    .await
+    .map_err(|err| {
+        error!(error = %err, user_id = %auth.0, "Failed to fetch vault version");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?
+    .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(VersionBlob {
+        blob: base64::engine::general_purpose::STANDARD.encode(&row.0),
+        metadata: row.1,
+        captured_at: row.2,
+        reason: row.3,
+    }))
+}
+
 // ─── Put blob ────────────────────────────────────────────────────────────────
 
 #[derive(Deserialize)]
@@ -75,6 +165,8 @@ pub struct PutBlobRequest {
     pub device_id: String,
     pub blob: String, // base64
     pub metadata: serde_json::Value,
+    #[serde(default)]
+    pub snapshot_before: bool,
 }
 
 #[derive(Serialize)]
@@ -108,6 +200,24 @@ pub async fn put_blob(
 
     let size_bytes = blob_bytes.len() as i32;
 
+    let mut tx = pool.begin().await.map_err(|err| {
+        error!(error = %err, user_id = %auth.0, "Failed to begin sync blob transaction");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+
+    crate::vault_history::capture_before_put(
+        &mut tx,
+        auth.0,
+        &body.device_id,
+        body.snapshot_before,
+        crate::vault_history::history_days(),
+    )
+        .await
+        .map_err(|err| {
+            error!(error = %err, user_id = %auth.0, device_id = %body.device_id, "Failed to capture vault version");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+
     let row = sqlx::query_as::<_, (DateTime<Utc>,)>(
         r#"
         INSERT INTO sync_blobs (user_id, device_id, blob, metadata, size_bytes)
@@ -123,10 +233,15 @@ pub async fn put_blob(
     .bind(&blob_bytes)
     .bind(&body.metadata)
     .bind(size_bytes)
-    .fetch_one(&pool)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|err| {
         error!(error = %err, user_id = %auth.0, device_id = %body.device_id, "Failed to upsert sync blob");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+
+    tx.commit().await.map_err(|err| {
+        error!(error = %err, user_id = %auth.0, device_id = %body.device_id, "Failed to commit sync blob");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
@@ -211,73 +326,14 @@ pub async fn delete_blob(
 
 // ─── SSE stream ──────────────────────────────────────────────────────────────
 
-const TEAMMATES_SQL: &str =
-    "SELECT DISTINCT tm2.user_id \
-     FROM team_members tm1 \
-     JOIN team_members tm2 ON tm1.team_id = tm2.team_id \
-     WHERE tm1.user_id = $1 AND tm2.user_id != $1";
-
 struct PresenceGuard {
-    user_id: Uuid,
-    presence: PresenceMap,
-    usage: UsageMap,
-    notifier: SyncNotifier,
+    stream: crate::presence::Stream,
     pool: PgPool,
-}
-
-fn presence_join(presence: &PresenceMap, user_id: Uuid) {
-    *presence.entry(user_id).or_insert(0) += 1;
-}
-
-/// `Some(stale connection ids)` only when this was the user's last open stream.
-/// Usage is cleared under the presence entry lock so a concurrent join can't lose its announcements.
-fn presence_leave(presence: &PresenceMap, usage: &UsageMap, user_id: Uuid) -> Option<Vec<String>> {
-    let dashmap::mapref::entry::Entry::Occupied(mut entry) = presence.entry(user_id) else {
-        return None;
-    };
-    if *entry.get() > 1 {
-        *entry.get_mut() -= 1;
-        return None;
-    }
-    let stale = usage
-        .remove(&user_id)
-        .map(|(_, set)| set.iter().map(|s| s.clone()).collect())
-        .unwrap_or_default();
-    entry.remove();
-    Some(stale)
 }
 
 impl Drop for PresenceGuard {
     fn drop(&mut self) {
-        let Some(stale_connections) = presence_leave(&self.presence, &self.usage, self.user_id) else {
-            return;
-        };
-        let (notifier, pool, user_id) = (self.notifier.clone(), self.pool.clone(), self.user_id);
-        tokio::spawn(async move {
-            let teammates: Vec<Uuid> = sqlx::query_scalar(TEAMMATES_SQL)
-                .bind(user_id)
-                .fetch_all(&pool)
-                .await
-                .unwrap_or_default();
-            for recipient in &teammates {
-                notifier.notify_presence_changed(*recipient, user_id, false);
-            }
-            // For each connection the user was broadcasting, fan out stop events to
-            // teammates who can currently View that connection.
-            for connection_id in stale_connections {
-                let recipients = crate::object_authz::connection_viewers(&pool, &connection_id, user_id)
-                    .await
-                    .unwrap_or_default();
-                for recipient in recipients {
-                    notifier.notify_connection_usage_changed(
-                        recipient,
-                        user_id,
-                        connection_id.clone(),
-                        false,
-                    );
-                }
-            }
-        });
+        crate::presence::close_stream(self.pool.clone(), self.stream);
     }
 }
 
@@ -289,32 +345,26 @@ pub async fn sync_stream(
     axum::Extension(auth): axum::Extension<AuthUser>,
     axum::Extension(current): axum::Extension<crate::auth::CurrentSession>,
     axum::Extension(notifier): axum::Extension<SyncNotifier>,
-    axum::Extension(presence): axum::Extension<PresenceMap>,
-    axum::Extension(usage): axum::Extension<UsageMap>,
+    axum::Extension(instance): axum::Extension<std::sync::Arc<crate::instances::Instance>>,
     axum::Extension(drain): axum::Extension<crate::shutdown::Drain>,
-) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+) -> Result<Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>>, StatusCode> {
     let user_id = auth.0;
 
     // Opening the stream is the app starting up or reconnecting — the coarsest
     // honest "this account is still in use" signal we have. Fire-and-forget.
     crate::last_seen::touch(&pool, user_id);
 
-    // Register as online and fan-out to teammates.
-    presence_join(&presence, user_id);
-    let guard = PresenceGuard { user_id, presence, usage, notifier: notifier.clone(), pool: pool.clone() };
-    let teammates: Vec<Uuid> = sqlx::query_scalar(TEAMMATES_SQL)
-        .bind(user_id)
-        .fetch_all(&pool)
-        .await
-        .unwrap_or_default();
-    for recipient in &teammates {
-        notifier.notify_presence_changed(*recipient, user_id, true);
+    let guard = PresenceGuard { stream: crate::presence::Stream::new(user_id, instance.id()), pool: pool.clone() };
+    if let Err(e) = crate::presence::open_stream(&pool, &notifier, &guard.stream).await {
+        error!(error = %e, %user_id, "Presence stream not recorded; refusing the stream so the app retries");
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
 
     let rx = notifier.subscribe();
 
-    let events = BroadcastStream::new(rx).take_while(move |msg| {
-        !matches!(msg, Ok(SyncEvent::LoginSessionsEnded { user_id: uid, ended }) if *uid == user_id && ended.covers(current.0))
+    let events = BroadcastStream::new(rx).take_while(move |msg| match msg {
+        Ok(event) => stream_continues(event, user_id, current.0),
+        Err(_) => true,
     });
 
     let stream = events.filter_map(move |msg| {
@@ -360,75 +410,50 @@ pub async fn sync_stream(
 
     // Ending the stream is what lets a draining server finish this response.
     let stream = futures_util::StreamExt::take_until(stream, drain.stopping());
-    Sse::new(stream).keep_alive(
+    Ok(Sse::new(stream).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(30))
             .text("heartbeat"),
-    )
+    ))
+}
+
+fn stream_continues(event: &SyncEvent, user_id: Uuid, session: Option<Uuid>) -> bool {
+    match event {
+        SyncEvent::LoginSessionsEnded { user_id: uid, ended } => *uid != user_id || !ended.covers(session),
+        SyncEvent::ListenerLost => false,
+        _ => true,
+    }
 }
 
 #[cfg(test)]
-mod presence_tests {
+mod stream_tests {
     use super::*;
-    use dashmap::DashMap;
-    use std::sync::Arc;
 
-    fn maps() -> (PresenceMap, UsageMap) {
-        (Arc::new(DashMap::new()), Arc::new(DashMap::new()))
+    #[tokio::test]
+    async fn a_stream_whose_presence_cannot_be_recorded_is_refused() {
+        let refused = sync_stream(
+            State(crate::test_support::dead_pool().await),
+            axum::Extension(AuthUser(Uuid::new_v4())),
+            axum::Extension(crate::auth::CurrentSession(None)),
+            axum::Extension(SyncNotifier::new()),
+            axum::Extension(crate::instances::Instance::renewed(None)),
+            axum::Extension(crate::shutdown::Drain::new()),
+        )
+        .await;
+        assert_eq!(refused.err(), Some(StatusCode::SERVICE_UNAVAILABLE));
     }
-
-    fn announce(usage: &UsageMap, user: Uuid, connection_id: &str) {
-        usage.entry(user).or_default().insert(connection_id.to_string());
-    }
+    use crate::sync_notifier::EndedSessions;
 
     #[test]
-    fn closing_one_of_two_streams_keeps_user_online_and_usage() {
-        let (presence, usage) = maps();
-        let user = Uuid::new_v4();
-        presence_join(&presence, user);
-        presence_join(&presence, user);
-        announce(&usage, user, "conn-1");
-
-        assert_eq!(presence_leave(&presence, &usage, user), None);
-        assert!(presence.contains_key(&user));
-        assert!(usage.get(&user).is_some_and(|s| s.contains("conn-1")));
-    }
-
-    #[test]
-    fn closing_last_stream_goes_offline_and_returns_stale_usage() {
-        let (presence, usage) = maps();
-        let user = Uuid::new_v4();
-        presence_join(&presence, user);
-        presence_join(&presence, user);
-        announce(&usage, user, "conn-1");
-
-        assert_eq!(presence_leave(&presence, &usage, user), None);
-        assert_eq!(presence_leave(&presence, &usage, user), Some(vec!["conn-1".to_string()]));
-        assert!(!presence.contains_key(&user));
-        assert!(usage.get(&user).is_none());
-    }
-
-    #[test]
-    fn leave_without_join_is_a_no_op() {
-        let (presence, usage) = maps();
-        let user = Uuid::new_v4();
-        announce(&usage, user, "conn-1");
-
-        assert_eq!(presence_leave(&presence, &usage, user), None);
-        assert!(usage.get(&user).is_some());
-    }
-
-    #[test]
-    fn other_users_are_untouched() {
-        let (presence, usage) = maps();
-        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
-        presence_join(&presence, a);
-        presence_join(&presence, b);
-        announce(&usage, b, "conn-b");
-
-        assert_eq!(presence_leave(&presence, &usage, a), Some(vec![]));
-        assert!(presence.contains_key(&b));
-        assert!(usage.get(&b).is_some());
+    fn the_stream_ends_on_listener_loss_and_on_its_own_sign_out_only() {
+        let (user, other, session) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        assert!(!stream_continues(&SyncEvent::ListenerLost, user, Some(session)));
+        assert!(!stream_continues(&SyncEvent::ListenerLost, user, None));
+        let ended = |user_id| SyncEvent::LoginSessionsEnded { user_id, ended: EndedSessions::One(session) };
+        assert!(!stream_continues(&ended(user), user, Some(session)));
+        assert!(stream_continues(&ended(other), user, Some(session)));
+        assert!(stream_continues(&SyncEvent::AccessChanged { team: None }, user, Some(session)));
+        assert!(stream_continues(&SyncEvent::PlanChanged { user_id: user }, user, Some(session)));
     }
 }
 
@@ -445,6 +470,75 @@ mod authz_tests {
 
     fn b64(bytes: &[u8]) -> String {
         base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    async fn insert_version(pool: &PgPool, user: Uuid, bytes: &[u8], at: &str, reason: &str) -> Uuid {
+        sqlx::query_scalar(
+            "INSERT INTO sync_blob_versions (user_id, device_id, blob, metadata, size_bytes, captured_at, reason) \
+             VALUES ($1, 'd', $2, '{\"k\":1}', $3, $4::timestamptz, $5) RETURNING id",
+        )
+        .bind(user)
+        .bind(bytes)
+        .bind(bytes.len() as i32)
+        .bind(at)
+        .bind(reason)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn list_versions_newest_first_without_blobs() {
+        let pool = test_pool_or_skip!();
+        let user = seed_user(&pool).await;
+        let old = insert_version(&pool, user, b"old", "2026-01-01T10:00:00Z", "auto").await;
+        let new = insert_version(&pool, user, b"newer", "2026-01-02T10:00:00Z", "pre_restore").await;
+
+        let Json(res) = list_versions(State(pool.clone()), Extension(AuthUser(user))).await.unwrap();
+        let json = serde_json::to_value(&res).unwrap();
+        assert!(!json.to_string().contains("\"blob\""));
+        let v = json["versions"].as_array().unwrap();
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0]["id"], new.to_string());
+        assert_eq!(v[0]["reason"], "pre_restore");
+        assert_eq!(v[0]["size_bytes"], 5);
+        assert_eq!(v[0]["device_id"], "d");
+        assert_eq!(v[0]["metadata"]["k"], 1);
+        assert_eq!(v[1]["id"], old.to_string());
+        assert!(v[0]["captured_at"].as_str().unwrap().starts_with("2026-01-02T10:00:00"));
+    }
+
+    #[tokio::test]
+    async fn get_version_returns_the_bytes() {
+        let pool = test_pool_or_skip!();
+        let user = seed_user(&pool).await;
+        let id = insert_version(&pool, user, b"vault-bytes", "2026-01-01T10:00:00Z", "auto").await;
+
+        let Json(res) = get_version(State(pool.clone()), Extension(AuthUser(user)), axum::extract::Path(id)).await.unwrap();
+        assert_eq!(res.blob, b64(b"vault-bytes"));
+        assert_eq!(res.reason, "auto");
+        assert_eq!(res.metadata["k"], 1);
+    }
+
+    #[tokio::test]
+    async fn get_version_of_another_user_is_404() {
+        let pool = test_pool_or_skip!();
+        let alice = seed_user(&pool).await;
+        let bob = seed_user(&pool).await;
+        let id = insert_version(&pool, bob, b"bob-secret", "2026-01-01T10:00:00Z", "auto").await;
+
+        let res = get_version(State(pool.clone()), Extension(AuthUser(alice)), axum::extract::Path(id)).await;
+        assert!(matches!(res, Err(StatusCode::NOT_FOUND)));
+        let Json(list) = list_versions(State(pool.clone()), Extension(AuthUser(alice))).await.unwrap();
+        assert!(list.versions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_version_unknown_id_is_404() {
+        let pool = test_pool_or_skip!();
+        let user = seed_user(&pool).await;
+        let res = get_version(State(pool.clone()), Extension(AuthUser(user)), axum::extract::Path(Uuid::new_v4())).await;
+        assert!(matches!(res, Err(StatusCode::NOT_FOUND)));
     }
 
     #[tokio::test]
@@ -476,6 +570,7 @@ mod authz_tests {
                 device_id: "shared-name".into(),
                 blob: b64(b"bob-secret"),
                 metadata: serde_json::json!({}),
+                snapshot_before: false,
             }),
         ).await.unwrap();
 
@@ -502,30 +597,88 @@ mod authz_tests {
                 device_id: "d1".into(),
                 blob: "!!!not-base64!!!".into(),
                 metadata: serde_json::json!({}),
+                snapshot_before: false,
             }),
         ).await;
 
         assert!(matches!(res, Err(StatusCode::BAD_REQUEST)));
     }
 
+    /// A Pro user's upload of `decoded` blob bytes through the whole pro route stack.
+    async fn upload(pool: &PgPool, user: Uuid, decoded: usize) -> StatusCode {
+        use tower::ServiceExt;
+        let token = crate::auth::jwt::create_access_token(
+            user,
+            crate::auth::jwt::PlanClaims::own("pro"),
+            None,
+            false,
+            false,
+            false,
+            true,
+            None,
+        )
+        .unwrap();
+        let limiter = crate::rate_limit::SyncRateLimiter(crate::rate_limit::RateLimiter::new(100, Duration::from_secs(3600)));
+        let app = pro_routes(pool, limiter, SyncNotifier::new()).with_state(pool.clone());
+        let body = serde_json::json!({"device_id": "big", "blob": b64(&vec![7u8; decoded]), "metadata": {}}).to_string();
+        let req = axum::http::Request::builder()
+            .method("PUT")
+            .uri("/v1/sync/blob")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        app.oneshot(req).await.unwrap().status()
+    }
+
     #[tokio::test]
-    async fn put_blob_rejects_oversize_payload() {
+    async fn a_free_user_gets_402_on_the_versions_list() {
+        use tower::ServiceExt;
         let pool = test_pool_or_skip!();
         let user = seed_user(&pool).await;
-        let too_big = vec![0u8; 5 * 1024 * 1024 + 1]; // MAX_BLOB_SIZE + 1
+        let token = crate::auth::jwt::create_access_token(
+            user,
+            crate::auth::jwt::PlanClaims::own("free"),
+            None,
+            false,
+            false,
+            false,
+            true,
+            None,
+        )
+        .unwrap();
+        let limiter = crate::rate_limit::SyncRateLimiter(crate::rate_limit::RateLimiter::new(100, Duration::from_secs(3600)));
+        let app = pro_routes(&pool, limiter, SyncNotifier::new()).with_state(pool.clone());
+        let req = axum::http::Request::builder()
+            .uri("/v1/sync/versions")
+            .header("authorization", format!("Bearer {token}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::PAYMENT_REQUIRED);
+    }
 
-        let res = put_blob(
-            State(pool.clone()),
-            Extension(AuthUser(user)),
-            Extension(SyncNotifier::new()),
-            Json(PutBlobRequest {
-                device_id: "d1".into(),
-                blob: b64(&too_big),
-                metadata: serde_json::json!({}),
-            }),
-        ).await;
+    #[tokio::test]
+    async fn a_pro_upload_of_three_mib_is_stored() {
+        let pool = test_pool_or_skip!();
+        let user = seed_user(&pool).await;
 
-        assert!(matches!(res, Err(StatusCode::PAYLOAD_TOO_LARGE)));
+        assert_eq!(upload(&pool, user, 3 * 1024 * 1024).await, StatusCode::OK);
+
+        let stored: i32 = sqlx::query_scalar("SELECT size_bytes FROM sync_blobs WHERE user_id = $1 AND device_id = 'big'")
+            .bind(user)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, 3 * 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn an_upload_just_over_the_blob_cap_is_too_large() {
+        let pool = test_pool_or_skip!();
+        let user = seed_user(&pool).await;
+
+        assert_eq!(upload(&pool, user, MAX_BLOB_SIZE + 1).await, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(upload(&pool, user, MAX_BLOB_SIZE + 512 * 1024).await, StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[tokio::test]
@@ -541,6 +694,7 @@ mod authz_tests {
                 device_id: "dev-x".into(),
                 blob: b64(b"payload"),
                 metadata: serde_json::json!({"os": "linux"}),
+                snapshot_before: false,
             }),
         ).await.unwrap();
 
