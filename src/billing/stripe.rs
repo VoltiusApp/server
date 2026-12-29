@@ -111,7 +111,14 @@ fn url_field(v: &Value) -> Result<String, StripeError> {
         .ok_or(StripeError::Parse)
 }
 
-pub async fn create_checkout_session(p: CheckoutParams<'_>) -> Result<String, StripeError> {
+pub struct CheckoutSession {
+    pub id: String,
+    pub url: String,
+}
+
+pub async fn create_checkout_session(
+    p: CheckoutParams<'_>,
+) -> Result<CheckoutSession, StripeError> {
     let uid = p.user_id.to_string();
     let mut f: Vec<(&str, String)> = vec![
         ("mode", "subscription".into()),
@@ -128,7 +135,30 @@ pub async fn create_checkout_session(p: CheckoutParams<'_>) -> Result<String, St
         None => f.push(("customer_email", p.email.into())),
     }
     let v = request(reqwest::Method::POST, "/v1/checkout/sessions", Some(&f)).await?;
-    url_field(&v)
+    Ok(CheckoutSession {
+        id: v["id"].as_str().ok_or(StripeError::Parse)?.to_string(),
+        url: url_field(&v)?,
+    })
+}
+
+pub async fn get_checkout_session(id: &str) -> Result<Value, StripeError> {
+    request(
+        reqwest::Method::GET,
+        &format!("/v1/checkout/sessions/{id}"),
+        None,
+    )
+    .await
+}
+
+/// Stripe answers 400 when the session is no longer open.
+pub async fn expire_checkout_session(id: &str) -> Result<(), StripeError> {
+    request(
+        reqwest::Method::POST,
+        &format!("/v1/checkout/sessions/{id}/expire"),
+        Some(&[]),
+    )
+    .await
+    .map(|_| ())
 }
 
 pub async fn get_subscription(id: &str) -> Result<Value, StripeError> {
@@ -669,12 +699,17 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn checkout_posts_managed_payments_form() {
         let _g = EnvLockGuard(env_lock());
-        let (base, cap) = mock(200, r#"{"url":"https://checkout.stripe.com/c/1"}"#).await;
+        let (base, cap) = mock(
+            200,
+            r#"{"id":"cs_1","url":"https://checkout.stripe.com/c/1"}"#,
+        )
+        .await;
         setup(&base);
         let uid = Uuid::new_v4();
-        let url = create_checkout_session(params(None, uid)).await.unwrap();
+        let session = create_checkout_session(params(None, uid)).await.unwrap();
         teardown();
-        assert_eq!(url, "https://checkout.stripe.com/c/1");
+        assert_eq!(session.id, "cs_1");
+        assert_eq!(session.url, "https://checkout.stripe.com/c/1");
         let c = cap.lock().unwrap();
         let (path, h, body) = &c[0];
         assert_eq!(path, "/v1/checkout/sessions");
@@ -701,7 +736,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn checkout_uses_customer_when_known() {
         let _g = EnvLockGuard(env_lock());
-        let (base, cap) = mock(200, r#"{"url":"u"}"#).await;
+        let (base, cap) = mock(200, r#"{"id":"cs_1","url":"u"}"#).await;
         setup(&base);
         create_checkout_session(params(Some("cus_9"), Uuid::new_v4()))
             .await
