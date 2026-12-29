@@ -30,9 +30,10 @@ pub struct SubscriptionInfoResponse {
     /// `None` on a team tier means no seat count is set, so seats are unlimited.
     pub seats: Option<i32>,
     /// The cap invites actually enforce (`teams::owner_seat_cap`): an active
-    /// trial clamps it to 10 however many seats were purchased. `None` means
-    /// uncapped, so a client pre-check must not block. Kept alongside raw
-    /// `seats` so the UI can explain the gap during a trial.
+    /// trial clamps it to 10 however many seats were purchased, and a scheduled
+    /// downgrade to fewer seats lowers it right away. `None` means uncapped, so
+    /// a client pre-check must not block. Kept alongside raw `seats` so the UI
+    /// can explain the gap.
     pub effective_seats: Option<i64>,
     pub used_seats: Option<i64>,
     pub trial_ends_at: Option<i64>,
