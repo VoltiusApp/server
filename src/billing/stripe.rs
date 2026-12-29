@@ -282,19 +282,20 @@ pub async fn update_quantity(
             "Schedule released before a seat change"
         );
     }
-    let f = [
+    let mut f = vec![
         ("items[0][id]", item_id.to_string()),
         ("items[0][quantity]", quantity.to_string()),
-        (
-            "proration_behavior",
-            if invoice_now {
-                "always_invoice"
-            } else {
-                "create_prorations"
-            }
-            .into(),
-        ),
     ];
+    if invoice_now {
+        // Without `payment_behavior`, Stripe applies the seats even when the card is declined.
+        f.extend([
+            ("proration_behavior", "always_invoice".into()),
+            ("payment_behavior", "pending_if_incomplete".into()),
+            ("expand[]", "latest_invoice".into()),
+        ]);
+    } else {
+        f.push(("proration_behavior", "create_prorations".into()));
+    }
     request(
         reqwest::Method::POST,
         &format!("/v1/subscriptions/{sub_id}"),
@@ -727,9 +728,11 @@ pub(crate) mod tests {
         assert!(has(&a, "items[0][id]", "si_7"));
         assert!(has(&a, "items[0][quantity]", "5"));
         assert!(has(&a, "proration_behavior", "always_invoice"));
+        assert!(has(&a, "payment_behavior", "pending_if_incomplete"));
         let b = form(&c[3].2);
         assert!(has(&b, "items[0][quantity]", "2"));
         assert!(has(&b, "proration_behavior", "create_prorations"));
+        assert!(!b.iter().any(|(k, _)| k == "payment_behavior"));
     }
 
     fn upgrade<'a>() -> UpgradeParams<'a> {

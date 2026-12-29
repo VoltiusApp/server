@@ -7,7 +7,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::auth::AuthUser;
@@ -16,6 +16,7 @@ use crate::billing::{
     stripe::{self, CheckoutParams},
     LinkMode, Plan,
 };
+use crate::routes::billing_upgrade::{check_seats, plan_managed, require_applied};
 use crate::routes::{coded_error, email_not_verified_response};
 use crate::self_host;
 
@@ -125,6 +126,7 @@ pub(crate) struct BillingRow {
     pub(crate) subscription_id: Option<String>,
     pub(crate) status: Option<String>,
     pub(crate) scheduled: bool,
+    admin_override: bool,
 }
 
 impl BillingRow {
@@ -153,10 +155,12 @@ pub(crate) async fn fetch_billing_row(
             Option<String>,
             Option<String>,
             bool,
+            bool,
         ),
     >(
         "SELECT billing_provider, billing_customer_id, billing_subscription_id,
-                billing_subscription_status, billing_scheduled_tier IS NOT NULL
+                billing_subscription_status, billing_scheduled_tier IS NOT NULL,
+                admin_override
          FROM users WHERE id = $1",
     )
     .bind(user_id)
@@ -172,6 +176,7 @@ pub(crate) async fn fetch_billing_row(
         subscription_id: row.2,
         status: row.3,
         scheduled: row.4,
+        admin_override: row.5,
     })
 }
 
@@ -438,22 +443,16 @@ pub async fn update_seats(
     if row.is_lemonsqueezy() {
         return Err(migration_pending_response());
     }
+    if row.admin_override {
+        return Err(plan_managed());
+    }
     if row.scheduled {
         return Err(coded_error(StatusCode::CONFLICT, "DOWNGRADE_SCHEDULED"));
-    }
-    if body.seats < MIN_SEATS {
-        return Err(status_response(StatusCode::UNPROCESSABLE_ENTITY));
     }
     let used = crate::routes::teams::owner_seats_used(&pool, auth.0)
         .await
         .map_err(status_response)?;
-    if i64::from(body.seats) < used {
-        return Err(crate::routes::coded_error_with(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "SEATS_BELOW_MEMBERS",
-            serde_json::json!({ "used": used }),
-        ));
-    }
+    check_seats(body.seats, used)?;
 
     require_per_seat_plan(&pool, auth.0)
         .await
@@ -462,13 +461,18 @@ pub async fn update_seats(
         .subscription_id
         .ok_or_else(|| status_response(StatusCode::NOT_FOUND))?;
 
-    stripe::update_quantity(
+    let updated = stripe::update_quantity(
         &subscription_id,
         body.seats,
         body.invoice_immediately == Some(true),
     )
     .await
     .map_err(|e| status_response(e.into()))?;
+
+    if let Err(refused) = require_applied(&updated) {
+        warn!(user_id = %auth.0, subscription_id = %subscription_id, "Seat payment not completed: seats unchanged");
+        return Err(refused);
+    }
 
     // Optimistically update seat_count so the subsequent add_member call doesn't
     // race the Stripe webhook, which updates it asynchronously.
@@ -785,13 +789,18 @@ mod tests {
     }
 
     #[allow(clippy::result_large_err)]
-    async fn set_seats(pool: &PgPool, user: Uuid, seats: u32) -> Result<StatusCode, Response> {
+    async fn set_seats(
+        pool: &PgPool,
+        user: Uuid,
+        seats: u32,
+        invoice_immediately: Option<bool>,
+    ) -> Result<StatusCode, Response> {
         let res = update_seats(
             State(pool.clone()),
             Extension(AuthUser(user)),
             Json(UpdateSeatsRequest {
                 seats,
-                invoice_immediately: None,
+                invoice_immediately,
             }),
         )
         .await;
@@ -807,7 +816,7 @@ mod tests {
         std::env::set_var("STRIPE_API_BASE", &base);
         let user = team_of_five(&pool).await;
 
-        let res = set_seats(&pool, user, 5).await;
+        let res = set_seats(&pool, user, 5, None).await;
 
         assert_eq!(res.ok(), Some(StatusCode::NO_CONTENT));
         assert!(!cap.lock().unwrap().is_empty());
@@ -821,7 +830,7 @@ mod tests {
         std::env::set_var("STRIPE_API_BASE", &base);
         let user = team_of_five(&pool).await;
 
-        let res = set_seats(&pool, user, 4).await;
+        let res = set_seats(&pool, user, 4, None).await;
 
         let (status, json) = error_parts(res.expect_err("refused")).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -1146,29 +1155,78 @@ mod tests {
         let user = verified_user(&pool).await;
         set_billing(&pool, user, "stripe", "active", "teams").await;
 
-        let res = update_seats(
-            State(pool.clone()),
-            Extension(AuthUser(user)),
-            Json(UpdateSeatsRequest {
-                seats: 7,
-                invoice_immediately: Some(true),
-            }),
-        )
-        .await;
-        clear_env();
+        let res = set_seats(&pool, user, 7, Some(true)).await;
 
         assert_eq!(res.ok(), Some(StatusCode::NO_CONTENT));
-        let seats: Option<i32> = sqlx::query_scalar("SELECT seat_count FROM users WHERE id = $1")
-            .bind(user)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(seats, Some(7));
+        assert_eq!(seat_count(&pool, user).await, Some(7));
         let c = cap.lock().unwrap();
         assert_eq!(c[0].0, "/v1/subscriptions/sub_1");
         let f = form(&c[1].2);
         assert!(has(&f, "items[0][quantity]", "7"));
         assert!(has(&f, "proration_behavior", "always_invoice"));
+    }
+
+    async fn seat_count(pool: &PgPool, user: Uuid) -> Option<i32> {
+        sqlx::query_scalar("SELECT seat_count FROM users WHERE id = $1")
+            .bind(user)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn seats_with_a_declined_card_are_402_and_not_granted() {
+        let pool = test_pool_or_skip!();
+        let _billing = BillingMode::hosted();
+        let (base, _cap) = mock(
+            200,
+            r#"{"id":"sub_1","status":"active","items":{"data":[{"id":"si_1","quantity":3}]},
+                "pending_update":{"expires_at":1800000000},
+                "latest_invoice":{"id":"in_1","hosted_invoice_url":"https://invoice.stripe.com/i/1"}}"#,
+        )
+        .await;
+        std::env::set_var("STRIPE_API_BASE", &base);
+        let user = verified_user(&pool).await;
+        set_billing(&pool, user, "stripe", "active", "teams").await;
+        let before = seat_count(&pool, user).await;
+
+        let res = set_seats(&pool, user, 7, Some(true)).await;
+
+        let (status, json) = error_parts(res.expect_err("refused")).await;
+        assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(
+            json,
+            serde_json::json!({"error": "PAYMENT_REQUIRED", "invoice_url": "https://invoice.stripe.com/i/1"})
+        );
+        assert_eq!(seat_count(&pool, user).await, before);
+    }
+
+    #[tokio::test]
+    async fn seats_above_the_limit_or_on_a_managed_plan_are_refused_before_stripe() {
+        let pool = test_pool_or_skip!();
+        let _billing = BillingMode::hosted();
+        let (base, cap) = mock(200, sub_json(false)).await;
+        std::env::set_var("STRIPE_API_BASE", &base);
+        let user = verified_user(&pool).await;
+        set_billing(&pool, user, "stripe", "active", "teams").await;
+
+        let res = set_seats(&pool, user, 1001, None).await;
+        assert_eq!(
+            res.expect_err("refused").status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+
+        sqlx::query("UPDATE users SET admin_override = TRUE WHERE id = $1")
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
+        std::env::set_var("STRIPE_API_BASE", &base);
+        let (status, json) =
+            error_parts(set_seats(&pool, user, 7, None).await.expect_err("refused")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(json, serde_json::json!({"error": "PLAN_MANAGED"}));
+        assert!(cap.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1256,7 +1314,7 @@ mod tests {
         set_billing(&pool, user, "stripe", "active", "teams").await;
         schedule_teams_to_pro(&pool, user).await;
 
-        let res = set_seats(&pool, user, 7).await;
+        let res = set_seats(&pool, user, 7, None).await;
 
         let (status, json) = error_parts(res.expect_err("refused")).await;
         assert_eq!(status, StatusCode::CONFLICT);
@@ -1273,7 +1331,7 @@ mod tests {
         let user = verified_user(&pool).await;
         set_billing(&pool, user, "stripe", "active", "teams").await;
 
-        let res = set_seats(&pool, user, 7).await;
+        let res = set_seats(&pool, user, 7, None).await;
 
         assert_eq!(res.ok(), Some(StatusCode::NO_CONTENT));
         assert_eq!(
