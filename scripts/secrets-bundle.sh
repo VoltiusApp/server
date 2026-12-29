@@ -58,6 +58,7 @@ pack() {
       staged=$((staged + 1))
     elif sudo -n test -r "$src" 2>/dev/null; then
       install -D -m 600 /dev/null "$WORK/bundle/$f"
+      # shellcheck disable=SC2024 # only reading needs root, the bundle is ours
       sudo -n cat "$src" > "$WORK/bundle/$f"
       staged=$((staged + 1))
     else

@@ -9,7 +9,7 @@ ARG GIT_SHA=unknown
 ENV GIT_SHA=${GIT_SHA}
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/app/target \
-    cargo build --release && \
+    cargo build --release --locked && \
     cp /app/target/release/voltius-server /usr/local/bin/voltius-server
 
 

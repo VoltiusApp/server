@@ -1,0 +1,27 @@
+version: 2
+updates:
+  # Only Cargo.lock moves, within the ranges in Cargo.toml. A crate that needs a
+  # new range (axum 0.7 to 0.8, for example) is a change for its own pull request.
+  - package-ecosystem: cargo
+    directory: /
+    versioning-strategy: lockfile-only
+    schedule:
+      interval: monthly
+    groups:
+      cargo:
+        patterns: ["*"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # The server image only. The database image in pg-walg/ is updated by hand,
+  # see docs/runbooks/monitoring.md.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: monthly
