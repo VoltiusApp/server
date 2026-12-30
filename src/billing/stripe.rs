@@ -265,16 +265,17 @@ pub async fn list_all(
     Ok(all)
 }
 
+/// `sub` is the subscription as Stripe returned it just now.
 pub async fn update_quantity(
     sub_id: &str,
+    sub: &Value,
     quantity: u32,
     invoice_now: bool,
 ) -> Result<Value, StripeError> {
-    let sub = get_subscription(sub_id).await?;
     let item_id = sub["items"]["data"][0]["id"]
         .as_str()
         .ok_or(StripeError::Parse)?;
-    if let Some(schedule) = schedule_id(&sub) {
+    if let Some(schedule) = schedule_id(sub) {
         release_schedule(schedule).await?;
         tracing::info!(
             subscription_id = sub_id,
@@ -716,20 +717,21 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn update_quantity_sends_item_id_and_proration() {
         let _g = EnvLockGuard(env_lock());
-        let (base, cap) = mock(200, r#"{"id":"sub_1","items":{"data":[{"id":"si_7"}]}}"#).await;
+        let (base, cap) = mock(200, r#"{"id":"sub_1"}"#).await;
         setup(&base);
-        update_quantity("sub_1", 5, true).await.unwrap();
-        update_quantity("sub_1", 2, false).await.unwrap();
+        let sub = serde_json::json!({"id": "sub_1", "items": {"data": [{"id": "si_7"}]}});
+        update_quantity("sub_1", &sub, 5, true).await.unwrap();
+        update_quantity("sub_1", &sub, 2, false).await.unwrap();
         teardown();
         let c = cap.lock().unwrap();
-        assert_eq!(c.len(), 4);
+        assert_eq!(c.len(), 2);
         assert_eq!(c[0].0, "/v1/subscriptions/sub_1");
-        let a = form(&c[1].2);
+        let a = form(&c[0].2);
         assert!(has(&a, "items[0][id]", "si_7"));
         assert!(has(&a, "items[0][quantity]", "5"));
         assert!(has(&a, "proration_behavior", "always_invoice"));
         assert!(has(&a, "payment_behavior", "pending_if_incomplete"));
-        let b = form(&c[3].2);
+        let b = form(&c[1].2);
         assert!(has(&b, "items[0][quantity]", "2"));
         assert!(has(&b, "proration_behavior", "create_prorations"));
         assert!(!b.iter().any(|(k, _)| k == "payment_behavior"));

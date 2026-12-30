@@ -209,6 +209,17 @@ pub(crate) async fn eligible(pool: &PgPool, user_id: Uuid) -> Result<Eligible, R
     })
 }
 
+/// Refuses a trial, where Stripe charges nothing yet, and a subscription with an open payment.
+#[allow(clippy::result_large_err)]
+pub(crate) fn require_active(sub: &Value) -> Result<(), Response> {
+    match sub["status"].as_str() {
+        Some("active") => Ok(()),
+        Some("trialing") => Err(coded_error(StatusCode::CONFLICT, "TRIAL_ACTIVE")),
+        Some("incomplete" | "past_due" | "unpaid") => Err(payment_pending(sub)),
+        _ => Err(no_subscription()),
+    }
+}
+
 #[allow(clippy::result_large_err)]
 pub(crate) async fn active_subscription(sub_id: &str) -> Result<Value, Response> {
     let sub = stripe::get_subscription_with_invoice(sub_id)
@@ -217,12 +228,7 @@ pub(crate) async fn active_subscription(sub_id: &str) -> Result<Value, Response>
     if !sub["pending_update"].is_null() {
         return Err(payment_pending(&sub));
     }
-    match sub["status"].as_str() {
-        Some("active") => {}
-        Some("trialing") => return Err(coded_error(StatusCode::CONFLICT, "TRIAL_ACTIVE")),
-        Some("incomplete" | "past_due" | "unpaid") => return Err(payment_pending(&sub)),
-        _ => return Err(no_subscription()),
-    }
+    require_active(&sub)?;
     if sub["cancel_at_period_end"].as_bool() == Some(true) {
         return Err(coded_error(StatusCode::CONFLICT, "RESUME_FIRST"));
     }

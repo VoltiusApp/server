@@ -141,7 +141,7 @@
   impl From<StripeError> for axum::http::StatusCode // NotConfigured→503, others→502
   ```
 - Checkout form fields: `mode=subscription`, `managed_payments[enabled]=true`, `line_items[0][price]`, `line_items[0][quantity]`, `client_reference_id=<user_id>`, `subscription_data[metadata][user_id]=<user_id>`, `customer=<id>` if known else `customer_email`, `success_url`, `cancel_url`.
-- `update_quantity`: fetches the sub, then posts `items[0][id]=<first item id>`, `items[0][quantity]`, `proration_behavior=always_invoice|create_prorations`.
+- `update_quantity`: gets the fetched sub, posts `items[0][id]=<first item id>`, `items[0][quantity]`, `proration_behavior=always_invoice|create_prorations`.
 - `parse_subscription`: `price_id`/`product_id`/`quantity`/period end from `items.data[0]` (`current_period_end` lives on the item in basil; fall back to top level); `renews_at = None` when `cancel_at_period_end`; `ends_at = ended_at.or(cancel_at)`.
 - Signature: header `t=<ts>,v1=<hex>[,v1=…]`; HMAC-SHA256 over `"{t}.{body}"`; any `v1` matching (constant-time) and `|now - t| <= 300`.
 
@@ -259,7 +259,7 @@ Prerequisite: owner's Stripe account with MP in test mode + test products/prices
 - [ ] **Step 2: Seed** the synthetic customer; call `GET /v1/billing/subscription` as him → Pro, `has_ls_subscription=true`; portal/seats/cancel/resume/delete → 409 `BILLING_MIGRATION_PENDING`.
 - [ ] **Step 3: Seats gate** (Stripe test cards), each with DB check of `seat_count`, `used_seats`, `effective_seats`:
   - Teams checkout 3 seats; Business checkout 5 seats; checkout 2 seats → 422.
-  - +2 seats with `invoice_immediately=true` (invoice created now) and +1 without (proration on next invoice); −1 seat; setting 2 → 422.
+  - +2 seats with `invoice_immediately=true` and +1 without (both invoiced now, seats only once paid); −1 seat; setting 2 → 422.
   - invite members up to cap, next invite refused; during an app-side trial the cap clamps to 10.
   - Pro owner seat change → refused.
 - [ ] **Step 4: Lifecycle:** cancel → `subscription_cancelled` true, access kept; resume; plan switch through portal (record whether MP allows it — if not, confirm checkout answers `ALREADY_SUBSCRIBED`); full refund → access ends, churn `refunded`; partial refund → no change; test dispute lost → access ends.

@@ -16,7 +16,9 @@ use crate::billing::{
     stripe::{self, CheckoutParams},
     LinkMode, Plan,
 };
-use crate::routes::billing_upgrade::{check_seats, plan_managed, require_applied};
+use crate::routes::billing_upgrade::{
+    bad_gateway, check_seats, plan_managed, require_active, require_applied,
+};
 use crate::routes::{coded_error, email_not_verified_response};
 use crate::self_host;
 
@@ -62,6 +64,7 @@ pub struct PortalResponse {
 #[derive(Deserialize)]
 pub struct UpdateSeatsRequest {
     pub seats: u32,
+    /// Only matters for a decrease: added seats are always invoiced and paid first.
     #[serde(default)]
     pub invoice_immediately: Option<bool>,
 }
@@ -462,13 +465,23 @@ pub async fn update_seats(
         .subscription_id
         .ok_or_else(|| status_response(StatusCode::NOT_FOUND))?;
 
-    let updated = stripe::update_quantity(
-        &subscription_id,
-        body.seats,
-        body.invoice_immediately == Some(true),
-    )
-    .await
-    .map_err(|e| status_response(e.into()))?;
+    let sub = stripe::get_subscription_with_invoice(&subscription_id)
+        .await
+        .map_err(|e| status_response(e.into()))?;
+    // Stripe's own quantity: `users.seat_count` can lag behind it until the webhook lands.
+    let current = sub["items"]["data"][0]["quantity"]
+        .as_u64()
+        .ok_or_else(|| bad_gateway("items.data[0].quantity"))?;
+    let adding = u64::from(body.seats) > current;
+    if adding {
+        require_active(&sub)?;
+    }
+
+    // Added seats are paid first, whatever the caller asked for.
+    let invoice_now = adding || body.invoice_immediately == Some(true);
+    let updated = stripe::update_quantity(&subscription_id, &sub, body.seats, invoice_now)
+        .await
+        .map_err(|e| status_response(e.into()))?;
 
     if let Err(refused) = require_applied(&updated) {
         warn!(user_id = %auth.0, subscription_id = %subscription_id, "Seat payment not completed: seats unchanged");
@@ -813,7 +826,11 @@ mod tests {
     async fn seats_equal_to_members_is_allowed() {
         let pool = test_pool_or_skip!();
         let _billing = BillingMode::hosted();
-        let (base, cap) = mock(200, r#"{"id":"sub_1","items":{"data":[{"id":"si_1"}]}}"#).await;
+        let (base, cap) = mock(
+            200,
+            r#"{"id":"sub_1","items":{"data":[{"id":"si_1","quantity":7}]}}"#,
+        )
+        .await;
         std::env::set_var("STRIPE_API_BASE", &base);
         let user = team_of_five(&pool).await;
 
@@ -827,7 +844,11 @@ mod tests {
     async fn seats_below_members_is_refused_before_stripe() {
         let pool = test_pool_or_skip!();
         let _billing = BillingMode::hosted();
-        let (base, cap) = mock(200, r#"{"id":"sub_1","items":{"data":[{"id":"si_1"}]}}"#).await;
+        let (base, cap) = mock(
+            200,
+            r#"{"id":"sub_1","items":{"data":[{"id":"si_1","quantity":7}]}}"#,
+        )
+        .await;
         std::env::set_var("STRIPE_API_BASE", &base);
         let user = team_of_five(&pool).await;
 
@@ -1179,7 +1200,7 @@ mod tests {
     async fn seats_with_a_declined_card_are_402_and_not_granted() {
         let pool = test_pool_or_skip!();
         let _billing = BillingMode::hosted();
-        let (base, _cap) = mock(
+        let (base, cap) = mock(
             200,
             r#"{"id":"sub_1","status":"active","items":{"data":[{"id":"si_1","quantity":3}]},
                 "pending_update":{"expires_at":1800000000},
@@ -1191,7 +1212,8 @@ mod tests {
         set_billing(&pool, user, "stripe", "active", "teams").await;
         let before = seat_count(&pool, user).await;
 
-        let res = set_seats(&pool, user, 7, Some(true)).await;
+        // Without the flag too: seats are never granted ahead of the payment.
+        let res = set_seats(&pool, user, 7, None).await;
 
         let (status, json) = error_parts(res.expect_err("refused")).await;
         assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
@@ -1200,6 +1222,62 @@ mod tests {
             serde_json::json!({"error": "PAYMENT_REQUIRED", "invoice_url": "https://invoice.stripe.com/i/1"})
         );
         assert_eq!(seat_count(&pool, user).await, before);
+        let f = form(&cap.lock().unwrap()[1].2);
+        assert!(has(&f, "proration_behavior", "always_invoice"));
+        assert!(has(&f, "payment_behavior", "pending_if_incomplete"));
+    }
+
+    #[tokio::test]
+    async fn fewer_seats_are_settled_on_the_next_invoice() {
+        let pool = test_pool_or_skip!();
+        let _billing = BillingMode::hosted();
+        let (base, cap) = mock(200, sub_json(false)).await;
+        std::env::set_var("STRIPE_API_BASE", &base);
+        let user = verified_user(&pool).await;
+        set_billing(&pool, user, "stripe", "active", "teams").await;
+
+        let res = set_seats(&pool, user, 4, None).await;
+
+        assert_eq!(res.ok(), Some(StatusCode::NO_CONTENT));
+        assert_eq!(seat_count(&pool, user).await, Some(4));
+        let f = form(&cap.lock().unwrap()[1].2);
+        assert!(has(&f, "proration_behavior", "create_prorations"));
+        assert!(!f.iter().any(|(k, _)| k == "payment_behavior"));
+    }
+
+    #[tokio::test]
+    async fn seats_are_only_added_to_an_active_subscription() {
+        let pool = test_pool_or_skip!();
+        let _billing = BillingMode::hosted();
+        let user = verified_user(&pool).await;
+        set_billing(&pool, user, "stripe", "active", "teams").await;
+        let before = seat_count(&pool, user).await;
+
+        for (status, code) in [
+            ("trialing", "TRIAL_ACTIVE"),
+            ("past_due", "PAYMENT_PENDING"),
+            ("unpaid", "PAYMENT_PENDING"),
+        ] {
+            let sub = stripe_sub(status, serde_json::json!({"id": "in_1"}));
+            let (base, cap) = mock(200, Box::leak(sub.into_boxed_str())).await;
+            std::env::set_var("STRIPE_API_BASE", &base);
+
+            let res = set_seats(&pool, user, 5, None).await;
+
+            let (http, json) = error_parts(res.expect_err("refused")).await;
+            assert_eq!(http, StatusCode::CONFLICT, "{status}");
+            assert_eq!(json["error"], code, "{status}");
+            assert_eq!(cap.lock().unwrap().len(), 1, "{status}: only the read");
+        }
+        assert_eq!(seat_count(&pool, user).await, before);
+
+        // Giving seats back costs nothing, so an open payment doesn't block it.
+        let sub = stripe_sub("past_due", serde_json::json!({"id": "in_1"}))
+            .replace(r#""quantity":1"#, r#""quantity":7"#);
+        let (base, _cap) = mock(200, Box::leak(sub.into_boxed_str())).await;
+        std::env::set_var("STRIPE_API_BASE", &base);
+        let res = set_seats(&pool, user, 5, None).await;
+        assert_eq!(res.ok(), Some(StatusCode::NO_CONTENT));
     }
 
     #[tokio::test]
@@ -1338,7 +1416,7 @@ mod tests {
         assert_eq!(
             requests(&cap),
             [
-                "GET /v1/subscriptions/sub_1",
+                "GET /v1/subscriptions/sub_1?expand%5B%5D=latest_invoice",
                 "POST /v1/subscription_schedules/sub_sched_1/release",
                 "POST /v1/subscriptions/sub_1",
             ]

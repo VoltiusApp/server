@@ -30,7 +30,7 @@ Scripts are in `scripts/billing-test/`:
 | 3 | Checkouts: Teams with 3 seats, Business yearly with 5 seats, Pro monthly | PASS: MP Checkout ("sold via Link"), webhooks 200, rows set to `stripe` with the right tier, seats and price |
 | 3 | Teams checkout with 2 seats | PASS: 422 |
 | 3 | +2 seats, `invoice_immediately=true` | PASS: quantity 5 in Stripe and DB, `subscription_update` invoice paid at once |
-| 3 | +1 seat deferred, then −1 seat | PASS: 6, then 5, in Stripe and DB |
+| 3 | +1 seat deferred, then −1 seat | PASS: 6, then 5, in Stripe and DB. Since then an increase is always invoiced at once |
 | 3 | Set 2 seats | PASS: 422 |
 | 3 | Pro owner changes seats | PASS: 402 |
 | 3 | Business team full (5/5) and a join request is approved | PASS: 402, request stays `pending` with reason `seat_limit` |
