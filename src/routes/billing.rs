@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::auth::AuthUser;
 use crate::billing::{
-    end_subscription, persist_for_user, price_id_for,
+    end_subscription, lock_subscription, persist_for_user, price_id_for,
     stripe::{self, CheckoutParams},
     LinkMode, Plan,
 };
@@ -302,6 +302,11 @@ async fn pending_first_payment(
     ) else {
         return Ok(Pending::Live);
     };
+    let db_err = |e: sqlx::Error| {
+        error!(error = %e, user_id = %user_id, "Failed to re-sync pending subscription");
+        status_response(StatusCode::INTERNAL_SERVER_ERROR)
+    };
+    let mut lock = lock_subscription(pool, sub_id).await.map_err(db_err)?;
     let v = stripe::get_subscription_with_invoice(sub_id)
         .await
         .map_err(|e| status_response(e.into()))?;
@@ -317,14 +322,11 @@ async fn pending_first_payment(
         );
         status_response(StatusCode::BAD_GATEWAY)
     })?;
-    let db_err = |e: sqlx::Error| {
-        error!(error = %e, user_id = %user_id, "Failed to re-sync pending subscription");
-        status_response(StatusCode::INTERNAL_SERVER_ERROR)
-    };
     if state.status == "expired" {
-        end_subscription(pool, sub_id, "subscription_expired")
+        end_subscription(lock.conn(), sub_id, "subscription_expired")
             .await
             .map_err(db_err)?;
+        lock.commit().await.map_err(db_err)?;
         let row = fetch_billing_row(pool, user_id)
             .await
             .map_err(status_response)?;
@@ -334,9 +336,10 @@ async fn pending_first_payment(
             Pending::Expired
         });
     }
-    persist_for_user(pool, user_id, &state, LinkMode::CurrentOnly)
+    persist_for_user(lock.conn(), user_id, &state, LinkMode::CurrentOnly)
         .await
         .map_err(db_err)?;
+    lock.commit().await.map_err(db_err)?;
     Ok(Pending::Live)
 }
 
@@ -465,6 +468,14 @@ pub async fn update_seats(
         .subscription_id
         .ok_or_else(|| status_response(StatusCode::NOT_FOUND))?;
 
+    let db_err = |e: sqlx::Error| {
+        error!(error = %e, user_id = %auth.0, "Failed to change seats");
+        status_response(StatusCode::INTERNAL_SERVER_ERROR)
+    };
+    // Until the seats are stored, so that two changes can't both start from the same quantity.
+    let mut lock = lock_subscription(&pool, &subscription_id)
+        .await
+        .map_err(db_err)?;
     let sub = stripe::get_subscription_with_invoice(&subscription_id)
         .await
         .map_err(|e| status_response(e.into()))?;
@@ -493,12 +504,10 @@ pub async fn update_seats(
     sqlx::query("UPDATE users SET seat_count = $1 WHERE id = $2 AND admin_override = FALSE")
         .bind(body.seats as i32)
         .bind(auth.0)
-        .execute(&pool)
+        .execute(lock.conn())
         .await
-        .map_err(|e| {
-            error!(error = %e, "Failed to optimistically update seat_count");
-            status_response(StatusCode::INTERNAL_SERVER_ERROR)
-        })?;
+        .map_err(db_err)?;
+    lock.commit().await.map_err(db_err)?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1225,6 +1234,34 @@ mod tests {
         let f = form(&cap.lock().unwrap()[1].2);
         assert!(has(&f, "proration_behavior", "always_invoice"));
         assert!(has(&f, "payment_behavior", "pending_if_incomplete"));
+    }
+
+    #[tokio::test]
+    async fn a_seat_change_waits_for_the_one_before_it() {
+        let pool = test_pool_or_skip!();
+        let _billing = BillingMode::hosted();
+        let (base, cap) = mock(200, sub_json(false)).await;
+        std::env::set_var("STRIPE_API_BASE", &base);
+        let user = verified_user(&pool).await;
+        set_billing(&pool, user, "stripe", "active", "teams").await;
+        let id = format!("sub_{}", Uuid::new_v4().simple());
+        sqlx::query("UPDATE users SET billing_subscription_id = $2 WHERE id = $1")
+            .bind(user)
+            .bind(&id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let earlier = lock_subscription(&pool, &id).await.unwrap();
+
+        let change = set_seats(&pool, user, 7, None);
+        tokio::pin!(change);
+        let early = tokio::time::timeout(std::time::Duration::from_millis(500), &mut change).await;
+        assert!(early.is_err(), "it must wait: {early:?}");
+        assert!(cap.lock().unwrap().is_empty(), "and not ask Stripe yet");
+
+        earlier.commit().await.unwrap();
+        change.await.expect("changed");
+        assert_eq!(seat_count(&pool, user).await, Some(7));
     }
 
     #[tokio::test]

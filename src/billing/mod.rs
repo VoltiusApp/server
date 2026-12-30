@@ -8,7 +8,8 @@ pub use config::{
 };
 
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -113,8 +114,51 @@ pub async fn persist_for_user<'e>(
     Ok(row.map_or(PersistOutcome::Ignored, |(id,)| PersistOutcome::Updated(id)))
 }
 
-pub async fn end_subscription(
+/// How many locks this process holds or waits for at once. Each keeps a database connection
+/// while Stripe answers, so a slow Stripe must not use up the pool. Others wait without one.
+static LOCK_SLOTS: Semaphore = Semaphore::const_new(3);
+
+/// A transaction holding the lock of one subscription.
+pub struct SubscriptionLock {
+    tx: Transaction<'static, Postgres>,
+    _slot: SemaphorePermit<'static>,
+}
+
+impl SubscriptionLock {
+    pub fn conn(&mut self) -> &mut PgConnection {
+        &mut self.tx
+    }
+
+    pub async fn commit(self) -> sqlx::Result<()> {
+        self.tx.commit().await
+    }
+}
+
+/// Take the lock before reading the subscription from Stripe and store through it:
+/// otherwise two webhooks can read in one order and write in the other, leaving the
+/// older state behind.
+pub async fn lock_subscription(
     pool: &PgPool,
+    subscription_id: &str,
+) -> sqlx::Result<SubscriptionLock> {
+    let slot = LOCK_SLOTS
+        .acquire()
+        .await
+        .map_err(|_| sqlx::Error::PoolClosed)?;
+    let mut tx = pool.begin().await?;
+    // The holder may be waiting for Stripe. Giving up answers 500, and Stripe sends the event again.
+    sqlx::query("SET LOCAL lock_timeout = '15s'")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('billing_subscription:' || $1, 0))")
+        .bind(subscription_id)
+        .execute(&mut *tx)
+        .await?;
+    Ok(SubscriptionLock { tx, _slot: slot })
+}
+
+pub async fn end_subscription(
+    conn: &mut PgConnection,
     subscription_id: &str,
     reason: &str,
 ) -> sqlx::Result<Option<Uuid>> {
@@ -149,7 +193,7 @@ pub async fn end_subscription(
          RETURNING u.id, old.subscription_tier, old.unpaid",
     )
     .bind(subscription_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await?;
     let Some((user_id, old_tier, unpaid)) = ended else {
         return Ok(None);
@@ -163,7 +207,7 @@ pub async fn end_subscription(
     .bind(user_id)
     .bind(&old_tier)
     .bind(reason)
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
     Ok(Some(user_id))
 }
@@ -385,7 +429,12 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(out, PersistOutcome::Ignored);
-        assert_eq!(end_subscription(&pool, "sub_a", "x").await.unwrap(), None);
+        assert_eq!(
+            end_subscription(&mut pool.acquire().await.unwrap(), "sub_a", "x")
+                .await
+                .unwrap(),
+            None
+        );
         let r = row(&pool, uid).await;
         assert_eq!(r.0, "business");
         assert_eq!(r.3, None);
@@ -408,7 +457,9 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            end_subscription(&pool, &sub, "stripe_deleted").await.unwrap(),
+            end_subscription(&mut pool.acquire().await.unwrap(), &sub, "stripe_deleted")
+                .await
+                .unwrap(),
             Some(uid)
         );
         let r: (String, Option<String>, Option<String>) = sqlx::query_as(
@@ -432,9 +483,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            end_subscription(&pool, "sub_e", "stripe_deleted")
-                .await
-                .unwrap(),
+            end_subscription(
+                &mut pool.acquire().await.unwrap(),
+                "sub_e",
+                "stripe_deleted"
+            )
+            .await
+            .unwrap(),
             Some(uid)
         );
         let r = row(&pool, uid).await;
