@@ -47,4 +47,4 @@ metrics-exporter-prometheus = { version = "0.18", default-features = false }
 [dev-dependencies]
 # `oneshot` for driving middleware through a throwaway Router in authz tests.
 tower = { version = "0.5", features = ["util"] }
-webauthn-authenticator-rs = { version = "0.5.5", default-features = false, features = ["softpasskey"] }
+webauthn-authenticator-rs = { version = "0.6.3", default-features = false, features = ["softpasskey"] }
