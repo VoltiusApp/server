@@ -1152,6 +1152,10 @@ pub(crate) mod tests {
         assert_eq!(error_message(&serde_json::json!({"error": {}})), "");
     }
 
+    pub fn fresh_secret() -> String {
+        format!("whsec_{}", hex::encode(crate::random::os_bytes::<24>()))
+    }
+
     #[test]
     fn verify_signature_accepts_valid_rejects_tampered_and_stale() {
         let body = br#"{"a":1}"#;
@@ -1161,13 +1165,14 @@ pub(crate) mod tests {
             m.update(body);
             hex::encode(m.finalize().into_bytes())
         };
+        let (secret, other) = (fresh_secret(), fresh_secret());
         let t = 1_000_000;
-        let hdr = format!("t={t},v1=deadbeef,v1={}", sign(t, "whsec_x"));
-        assert!(verify_signature(body, &hdr, "whsec_x", t));
-        assert!(verify_signature(body, &hdr, "whsec_x", t + 300));
-        assert!(!verify_signature(body, &hdr, "whsec_x", t + 301));
-        assert!(!verify_signature(body, &hdr, "whsec_y", t));
-        assert!(!verify_signature(b"{\"a\":2}", &hdr, "whsec_x", t));
-        assert!(!verify_signature(body, "garbage", "whsec_x", t));
+        let hdr = format!("t={t},v1=deadbeef,v1={}", sign(t, &secret));
+        assert!(verify_signature(body, &hdr, &secret, t));
+        assert!(verify_signature(body, &hdr, &secret, t + 300));
+        assert!(!verify_signature(body, &hdr, &secret, t + 301));
+        assert!(!verify_signature(body, &hdr, &other, t));
+        assert!(!verify_signature(b"{\"a\":2}", &hdr, &secret, t));
+        assert!(!verify_signature(body, "garbage", &secret, t));
     }
 }

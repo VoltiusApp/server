@@ -429,12 +429,13 @@ async fn sync_subscription(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::billing::stripe::tests::{mock_routes, Captured};
+    use crate::billing::stripe::tests::{fresh_secret, mock_routes, Captured};
     use crate::test_support::{seed_user, BillingMode};
     use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
+    use std::sync::LazyLock;
 
-    const SECRET: &str = "whsec_test";
+    static SECRET: LazyLock<String> = LazyLock::new(fresh_secret);
     const VARS: [&str; 5] = [
         "STRIPE_WEBHOOK_SECRET",
         "STRIPE_API_BASE",
@@ -449,7 +450,7 @@ mod tests {
     impl Env {
         fn new(base: &str) -> Self {
             let g = BillingMode::hosted();
-            std::env::set_var("STRIPE_WEBHOOK_SECRET", SECRET);
+            std::env::set_var("STRIPE_WEBHOOK_SECRET", &*SECRET);
             std::env::set_var("STRIPE_API_BASE", base);
             std::env::set_var("BILLING_PRICE_PRO_MONTHLY", "price_wh_pro");
             std::env::set_var("BILLING_PRICE_TEAMS_MONTHLY", "price_wh_teams");
@@ -493,7 +494,7 @@ mod tests {
 
     async fn send(pool: &PgPool, kind: &str, object: Value) -> StatusCode {
         let body = event(kind, object);
-        let sig = sign(&body, SECRET, chrono::Utc::now().timestamp());
+        let sig = sign(&body, &SECRET, chrono::Utc::now().timestamp());
         send_raw(pool, body, Some(sig)).await
     }
 
@@ -594,7 +595,7 @@ mod tests {
         let _env = Env::new(NOWHERE);
         let body = event("customer.subscription.deleted", json!({"id": "sub_x"}));
         let now = chrono::Utc::now().timestamp();
-        let wrong = sign(&body, "whsec_other", now);
+        let wrong = sign(&body, &fresh_secret(), now);
         assert_eq!(
             send_raw(&pool, body.clone(), Some(wrong)).await,
             StatusCode::UNAUTHORIZED
@@ -603,7 +604,7 @@ mod tests {
             send_raw(&pool, body.clone(), None).await,
             StatusCode::UNAUTHORIZED
         );
-        let tampered = sign(&body, SECRET, now);
+        let tampered = sign(&body, &SECRET, now);
         let other = event("customer.subscription.deleted", json!({"id": "sub_y"}));
         assert_eq!(
             send_raw(&pool, other, Some(tampered)).await,
@@ -616,7 +617,7 @@ mod tests {
         let pool = crate::test_support::dead_pool().await;
         let _env = Env::new(NOWHERE);
         let body = event("customer.subscription.deleted", json!({"id": "sub_x"}));
-        let stale = sign(&body, SECRET, chrono::Utc::now().timestamp() - 301);
+        let stale = sign(&body, &SECRET, chrono::Utc::now().timestamp() - 301);
         assert_eq!(
             send_raw(&pool, body, Some(stale)).await,
             StatusCode::UNAUTHORIZED
@@ -629,7 +630,8 @@ mod tests {
         let _env = Env::new(NOWHERE);
         std::env::set_var("STRIPE_WEBHOOK_SECRET", "  ");
         let body = event("customer.subscription.deleted", json!({"id": "sub_x"}));
-        let sig = sign(&body, "", chrono::Utc::now().timestamp());
+        let no_secret = String::new();
+        let sig = sign(&body, &no_secret, chrono::Utc::now().timestamp());
         assert_eq!(
             send_raw(&pool, body, Some(sig)).await,
             StatusCode::SERVICE_UNAVAILABLE
