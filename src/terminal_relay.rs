@@ -8,13 +8,13 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tokio_tungstenite::tungstenite::{
     client::IntoClientRequest,
     http::HeaderValue,
-    protocol::{frame::coding::CloseCode, CloseFrame as OwnerClose},
+    protocol::{frame::coding::CloseCode, CloseFrame as OwnerClose, WebSocketConfig},
     Message as OwnerMessage,
 };
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::routes::terminal::{bid_restart, end_socket, SILENCE_LIMIT};
+use crate::routes::terminal::{bid_restart, end_socket, READ_BUFFER_BYTES, SILENCE_LIMIT};
 use crate::shutdown::Drain;
 
 pub const RELAY_HEADER: &str = "x-voltius-relay";
@@ -51,22 +51,22 @@ fn attach_url(internal_url: &str, session_id: Uuid) -> String {
 
 fn to_client(frame: OwnerMessage) -> Option<ClientMessage> {
     Some(match frame {
-        OwnerMessage::Text(text) => ClientMessage::Text(text),
+        OwnerMessage::Text(text) => ClientMessage::Text(text.as_str().into()),
         OwnerMessage::Binary(data) => ClientMessage::Binary(data),
         OwnerMessage::Ping(data) => ClientMessage::Ping(data),
         OwnerMessage::Pong(data) => ClientMessage::Pong(data),
-        OwnerMessage::Close(close) => ClientMessage::Close(close.map(|c| ClientClose { code: c.code.into(), reason: c.reason })),
+        OwnerMessage::Close(close) => ClientMessage::Close(close.map(|c| ClientClose { code: c.code.into(), reason: c.reason.as_str().into() })),
         OwnerMessage::Frame(_) => return None,
     })
 }
 
 fn to_owner(frame: ClientMessage) -> Option<OwnerMessage> {
     Some(match frame {
-        ClientMessage::Text(text) => OwnerMessage::Text(text),
+        ClientMessage::Text(text) => OwnerMessage::Text(text.as_str().into()),
         ClientMessage::Binary(data) => OwnerMessage::Binary(data),
         ClientMessage::Ping(data) => OwnerMessage::Ping(data),
         ClientMessage::Pong(data) => OwnerMessage::Pong(data),
-        ClientMessage::Close(close) => OwnerMessage::Close(close.map(|c| OwnerClose { code: c.code.into(), reason: c.reason })),
+        ClientMessage::Close(close) => OwnerMessage::Close(close.map(|c| OwnerClose { code: c.code.into(), reason: c.reason.as_str().into() })),
     })
 }
 
@@ -120,7 +120,9 @@ async fn connect(who: &SocketIdentity, internal_url: &str) -> Result<WebSocketSt
     let mut request = attach_url(internal_url, who.session_id).into_client_request().map_err(|e| e.to_string())?;
     let identity = HeaderValue::from_str(&sign(who, chrono::Utc::now().timestamp())).map_err(|e| e.to_string())?;
     request.headers_mut().insert(RELAY_HEADER, identity);
-    let connecting = tokio::time::timeout(CONNECT_WITHIN, tokio_tungstenite::connect_async(request));
+    let config = WebSocketConfig::default().read_buffer_size(READ_BUFFER_BYTES);
+    let dial = tokio_tungstenite::connect_async_with_config(request, Some(config), false);
+    let connecting = tokio::time::timeout(CONNECT_WITHIN, dial);
     let (upstream, _) = connecting.await.map_err(|_| "timed out".to_string())?.map_err(|e| e.to_string())?;
     Ok(upstream)
 }

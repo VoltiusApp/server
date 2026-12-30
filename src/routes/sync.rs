@@ -29,7 +29,7 @@ pub fn pro_routes(pool: &PgPool, limiter: crate::rate_limit::SyncRateLimiter, no
         .route("/v1/sync/blob", get(get_blob))
         .route("/v1/sync/blob", put(put_blob).layer(DefaultBodyLimit::max(MAX_PUT_BODY)))
         .route("/v1/sync/versions", get(list_versions))
-        .route("/v1/sync/versions/:id", get(get_version))
+        .route("/v1/sync/versions/{id}", get(get_version))
         .layer(middleware::from_fn(crate::auth::require_pro))
         .layer(middleware::from_fn(crate::rate_limit::sync_rate_limit))
         .layer(Extension(limiter))

@@ -1445,15 +1445,15 @@ pub(crate) async fn attach_handler(
 
 fn upgrade(ws: WebSocketUpgrade, who: SocketIdentity, owner: SessionOwner, arrival: Arrival) -> axum::response::Response {
     let drain = owner.drain.clone();
-    ws.on_upgrade(move |socket| drain.track(handle_socket(socket, who, owner, arrival)))
+    ws.read_buffer_size(READ_BUFFER_BYTES).on_upgrade(move |socket| drain.track(handle_socket(socket, who, owner, arrival)))
 }
 
 pub(crate) fn ws_routes(owner: SessionOwner) -> Router<PgPool> {
-    Router::new().route("/v1/terminal-sessions/:id/ws", get(ws_handler)).layer(Extension(owner))
+    Router::new().route("/v1/terminal-sessions/{id}/ws", get(ws_handler)).layer(Extension(owner))
 }
 
 pub(crate) fn internal_routes(owner: SessionOwner) -> Router<PgPool> {
-    Router::new().route("/internal/terminal/:id/attach", get(attach_handler)).layer(Extension(owner))
+    Router::new().route("/internal/terminal/{id}/attach", get(attach_handler)).layer(Extension(owner))
 }
 
 // Token claims carry `is_banned` from issue time, so a ban needs this read.
@@ -1631,12 +1631,14 @@ const SNAPSHOT_REQUEST_FRAME: &str = r#"{"type":"snapshot_request"}"#;
 const PING_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
 // The relay answers the owner's pings itself, so only frames from the client prove it is alive.
 pub(crate) const SILENCE_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+/// Held by every open socket. The default of 128 KiB is meant for bulk traffic, not for keystrokes.
+pub(crate) const READ_BUFFER_BYTES: usize = 8 * 1024;
 const CLOSE_GONE: u16 = 4404;
 const CLOSE_REFUSED: u16 = 4403;
 
 pub(crate) async fn end_socket<S: futures_util::Sink<Message> + Unpin>(sender: &mut S, frame: Option<&str>, close_code: Option<u16>) {
     if let Some(frame) = frame {
-        let _ = sender.send(Message::Text(frame.to_string())).await;
+        let _ = sender.send(Message::Text(frame.into())).await;
     }
     let close = close_code.map(|code| axum::extract::ws::CloseFrame { code, reason: "".into() });
     let _ = sender.send(Message::Close(close)).await;
@@ -1980,7 +1982,7 @@ async fn handle_socket(mut socket: WebSocket, who: SocketIdentity, owner: Sessio
 
     // Replay terminal history so the new joiner sees what happened before they joined.
     for msg in opening.into_iter().chain(history_snapshot) {
-        if ws_sender.send(Message::Text(msg)).await.is_err() {
+        if ws_sender.send(Message::Text(msg.into())).await.is_err() {
             cleanup_participant(&owner, session_id, user_id, &tx, conn).await;
             return;
         }
@@ -2032,18 +2034,18 @@ async fn handle_socket(mut socket: WebSocket, who: SocketIdentity, owner: Sessio
                         }
                     }
                     _ = ping.tick() => {
-                        if ws_sender.send(Message::Ping(Vec::new())).await.is_err() {
+                        if ws_sender.send(Message::Ping(Default::default())).await.is_err() {
                             break;
                         }
                     }
                     Some(frame) = direct_rx.recv() => {
-                        if ws_sender.send(Message::Text(frame)).await.is_err() {
+                        if ws_sender.send(Message::Text(frame.into())).await.is_err() {
                             break;
                         }
                     }
                     msg = rx.recv() => match msg {
                         Ok(msg) => {
-                            if ws_sender.send(Message::Text(msg)).await.is_err() {
+                            if ws_sender.send(Message::Text(msg.into())).await.is_err() {
                                 break;
                             }
                         }
@@ -5146,7 +5148,7 @@ mod live_revoke_tests {
     }
 
     async fn send_json(ws: &mut Client, frame: serde_json::Value) {
-        ws.send(WsMessage::Text(frame.to_string())).await.unwrap();
+        ws.send(WsMessage::Text(frame.to_string().into())).await.unwrap();
     }
 
     async fn joined_mate(pool: &PgPool) -> (TerminalManager, Uuid, Uuid, Uuid, Client, Client) {
