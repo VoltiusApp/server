@@ -200,7 +200,7 @@ DOCKERFILE
 
   for check in ${ONLY:-check_cross_instance_event check_forwarded_for check_drain_with_stream check_half_open check_terminal}; do
     both_ready || { fail "both instances ready before $check"; break; }
-    rm -f "$WORK"/*
+    rm -f "${WORK:?}"/*
     "$check"
   done
 
