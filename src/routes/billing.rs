@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::auth::AuthUser;
 use crate::billing::{
-    end_subscription, persist_for_user, price_id_for,
+    end_subscription, lock_subscription, persist_for_user, price_id_for,
     stripe::{self, CheckoutParams, StripeError},
     LinkMode, Plan,
 };
@@ -294,6 +294,11 @@ async fn pending_first_payment(
     ) else {
         return Ok(Pending::Live);
     };
+    let db_err = |e: sqlx::Error| {
+        error!(error = %e, user_id = %user_id, "Failed to re-sync pending subscription");
+        status_response(StatusCode::INTERNAL_SERVER_ERROR)
+    };
+    let mut lock = lock_subscription(pool, sub_id).await.map_err(db_err)?;
     let v = stripe::get_subscription_with_invoice(sub_id)
         .await
         .map_err(|e| status_response(e.into()))?;
@@ -309,14 +314,11 @@ async fn pending_first_payment(
         );
         status_response(StatusCode::BAD_GATEWAY)
     })?;
-    let db_err = |e: sqlx::Error| {
-        error!(error = %e, user_id = %user_id, "Failed to re-sync pending subscription");
-        status_response(StatusCode::INTERNAL_SERVER_ERROR)
-    };
     if state.status == "expired" {
-        end_subscription(pool, sub_id, "subscription_expired")
+        end_subscription(lock.conn(), sub_id, "subscription_expired")
             .await
             .map_err(db_err)?;
+        lock.commit().await.map_err(db_err)?;
         let row = fetch_billing_row(pool, user_id)
             .await
             .map_err(status_response)?;
@@ -326,9 +328,10 @@ async fn pending_first_payment(
             Pending::Expired
         });
     }
-    persist_for_user(pool, user_id, &state, LinkMode::CurrentOnly)
+    persist_for_user(lock.conn(), user_id, &state, LinkMode::CurrentOnly)
         .await
         .map_err(db_err)?;
+    lock.commit().await.map_err(db_err)?;
     Ok(Pending::Live)
 }
 
