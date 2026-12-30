@@ -120,14 +120,14 @@ Action (by hand: steps 3 to 5 under "Deploy" in `docs/runbooks/deploy-server.md`
 Verify:
 - NOT-SELF-HOSTED CHECK (shared check above): the `docker exec` env test prints `set`, the unsigned Stripe webhook POST answers 4xx not 503, health 200, unauthenticated billing 401, `BILLING_PRODUCT_*` all set.
 - `docker inspect voltius-server --format '{{.Image}}'` matches the manifest digest.
-- Migrations 077 and 078 are applied. The query in `deploy-server.md` lists only the two newest migrations, and those are later ones, so ask for these two by number:
+- Migrations 077, 078 and 085 are applied. The query in `deploy-server.md` lists only the two newest migrations, so ask for these three by number:
 
   ```sh
   docker exec voltius-db psql -U voltius -d voltius -t \
-    -c "SELECT version, description, success FROM _sqlx_migrations WHERE version IN (77, 78) ORDER BY version;"
+    -c "SELECT version, description, success FROM _sqlx_migrations WHERE version IN (77, 78, 85) ORDER BY version;"
   ```
 
-  Expect two rows, both with `t`. After a rollback, expect none.
+  Expect three rows, all with `t`. After a rollback, expect none.
 - Read-only look at the customer: admin dashboard user page, or `SELECT subscription_tier, billing_provider, subscription_renews_at FROM users WHERE email = '<customer email>'` shows pro, `lemonsqueezy`, renewal 2027-12-05.
 - Stripe dashboard test event: reachability only.
 - Re-pack the secrets bundle (`bootstrap-host.md`, "The secrets bundle") once the checks pass: it carries `.env.prod`, and `ansible/migrate.yml` refuses a host whose bundle disagrees with the running image.
