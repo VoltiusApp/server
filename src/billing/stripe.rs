@@ -1,7 +1,7 @@
 use super::{config::stripe_secret_key, normalise_stripe_status, SubscriptionState};
 use crate::settings::{self, Setting};
 use chrono::{DateTime, Utc};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde_json::Value;
 use sha2::Sha256;
 use std::time::Duration;

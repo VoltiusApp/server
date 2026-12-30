@@ -1,0 +1,28 @@
+version: 2
+updates:
+  # Cargo.toml moves too when a new version is outside its range. Only patch
+  # updates are grouped: a crate that needs code changes (axum 0.7 to 0.8, for
+  # example, which counts as a minor update) gets its own pull request.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      cargo-patch:
+        patterns: ["*"]
+        update-types: [patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # The server image only. The database image in pg-walg/ is updated by hand,
+  # see docs/runbooks/monitoring.md.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: monthly

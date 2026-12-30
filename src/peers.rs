@@ -10,7 +10,7 @@ use axum::{
     Extension, Json, Router,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use metrics_exporter_prometheus::PrometheusHandle;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::Sha256;
@@ -245,6 +245,17 @@ mod tests {
     use chrono::{DateTime, Utc};
     use metrics_exporter_prometheus::PrometheusBuilder;
     use serde_json::Value;
+
+    /// Computed outside this crate: during a rolling deploy the other instance runs an older binary.
+    #[test]
+    fn a_token_from_another_build_still_opens() {
+        let _env = keyed();
+        let token = "eyJmcm9tIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDAxIiwiZXhwIjoxMDAwfQ.\
+            ACPw4i4q5yytQriJLMZxx3t5EnzqPij7WCJ155HVX-A";
+        let from = Uuid::from_u128(1);
+        assert_eq!(open::<PeerCall>(PEER_LABEL, token, 1000).map(|call| call.from), Some(from));
+        assert_eq!(seal(PEER_LABEL, &PeerCall { from }, 1000), token);
+    }
 
     struct Served {
         peers: Peers,

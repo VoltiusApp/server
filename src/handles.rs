@@ -1,7 +1,7 @@
 //! The handle namespace: every user has one, it is never recycled, and a custom
 //! one is what makes an account fuzzy-searchable.
 
-use rand::Rng;
+use rand::RngExt;
 
 const ADJECTIVES: &[&str] = &[
     "swift", "quiet", "bright", "calm", "brave", "clever", "eager", "gentle", "happy", "jolly",
@@ -106,12 +106,12 @@ pub enum HandleError {
 /// A fresh generated handle. Uniqueness is the caller's job — the DB unique
 /// index is the authority and the caller retries on conflict.
 pub fn generate_handle() -> String {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     format!(
         "{}-{}-{:04}",
-        ADJECTIVES[rng.gen_range(0..ADJECTIVES.len())],
-        NOUNS[rng.gen_range(0..NOUNS.len())],
-        rng.gen_range(0..10_000),
+        ADJECTIVES[rng.random_range(0..ADJECTIVES.len())],
+        NOUNS[rng.random_range(0..NOUNS.len())],
+        rng.random_range(0..10_000),
     )
 }
 

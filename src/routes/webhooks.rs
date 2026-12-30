@@ -431,7 +431,7 @@ mod tests {
     use super::*;
     use crate::billing::stripe::tests::{mock_routes, Captured};
     use crate::test_support::{seed_user, BillingMode};
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
 
     const SECRET: &str = "whsec_test";

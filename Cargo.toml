@@ -24,23 +24,22 @@ tower = { version = "0.5", features = ["limit"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 chrono = { version = "0.4", features = ["serde"] }
-base64 = "0.22"
+base64 = "0.23"
 dotenvy = "0.15"
-rand = "0.8.6"
+rand = "0.10"
 tokio-stream = { version = "0.1.18", features = ["sync"] }
 tokio-util = { version = "0.7", features = ["rt"] }
-hmac = "0.12"
-hkdf = "0.12"
-sha2 = "0.10"
+hmac = "0.13"
+hkdf = "0.13"
+sha2 = "0.11"
 hex = "0.4"
-sha1 = "0.10"
+sha1 = "0.11"
 chacha20poly1305 = "0.10"
 data-encoding = "2"
 webauthn-rs = { version = "0.5.5", features = ["danger-allow-state-serialisation"] }
 url = "2"
 reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
-lettre = { version = "0.11.23", default-features = false, features = ["builder", "hostname", "smtp-transport", "tokio1-rustls", "ring", "webpki-roots"] }
-dashmap = "6"
+lettre = { version = "0.11.26", default-features = false, features = ["builder", "hostname", "smtp-transport", "tokio1-rustls", "ring", "webpki-roots"] }
 metrics = "0.24"
 tokio-tungstenite = "0.24"
 metrics-exporter-prometheus = { version = "0.18", default-features = false }

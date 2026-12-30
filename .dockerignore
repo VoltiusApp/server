@@ -1,0 +1,7 @@
+# The Dockerfile only copies what is listed here; everything else, secrets in
+# .env files included, stays out of the build context.
+*
+!Cargo.toml
+!Cargo.lock
+!src
+!migrations
