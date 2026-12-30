@@ -1,0 +1,7 @@
+# cargo deny check advisories, see .github/workflows/audit.yml.
+
+[advisories]
+unsound = "all"
+yanked = "deny"
+# An unmaintained crate needs a decision, not a red pull request.
+unmaintained = "none"
