@@ -16,7 +16,7 @@ the cutover can happen before mid-January 2027:
    legal pages) off Lemon Squeezy wording and fields;
 3. write the cutover runbook.
 
-The one paying customer (Pro yearly, LS sub 2726018, renews 2027-12-05) must
+The one paying customer (Pro yearly, LS sub <LS_SUB_ID>, renews 2027-12-05) must
 notice nothing and do nothing.
 
 ## Goals
@@ -242,7 +242,7 @@ for the owner's go:
    shows Pro.
 4. Deploy admin dashboard, web, docs.
 5. Toolkit "Migrate customers", then "Migrate subscriptions" (14-day notice
-   per batch). 5b: LS sub 2726018 shows migrated/cancelled, no future LS
+   per batch). 5b: LS sub <LS_SUB_ID> shows migrated/cancelled, no future LS
    charge; exactly one Stripe subscription for the customer.
 6. Verify `SELECT count(*) FROM users WHERE billing_provider='lemonsqueezy'
    AND billing_subscription_id IS NOT NULL` = 0; relink leftovers by hand.
@@ -279,7 +279,7 @@ for the owner's go:
   current quantity as the default.
 - **Old LS subscription.** The server has no LS webhook route any more, so LS
   events cannot touch a row. Runbook step 5b: after "Migrate subscriptions",
-  check in LS that sub 2726018 is marked migrated/cancelled with no future LS
+  check in LS that sub <LS_SUB_ID> is marked migrated/cancelled with no future LS
   charge (double-charge guard), and in Stripe that one subscription exists.
 - **Exit risk — decided (owner, 2026-12-06).** Stripe's support assistant, citing the docs, confirmed: no automatic conversion of MP subscriptions to plain Billing (customer must reconfirm the payment method in the portal), and Link-saved credentials are excluded from PAN exports. The owner keeps Managed Payments anyway: no tax/VAT paperwork is worth more than card portability. Exit path if ever needed: each subscriber reconfirms their card, renewal date kept. Runbook step 0 becomes "decision recorded" (done), no longer blocking. The 1.5 % promo is not documented: check the first live fees.
 

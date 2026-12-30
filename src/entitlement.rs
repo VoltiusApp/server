@@ -233,7 +233,7 @@ mod tests {
         let pool = crate::test_pool_or_skip!();
         let user = seed_user(&pool).await;
         sqlx::query(
-            "UPDATE users SET billing_subscription_id = '2726018', billing_customer_id = '10554516',
+            "UPDATE users SET billing_subscription_id = '1000001', billing_customer_id = '2000001',
                 billing_price_id = '1558912', billing_subscription_status = 'active',
                 billing_provider = 'lemonsqueezy', subscription_tier = 'pro' WHERE id = $1",
         )
