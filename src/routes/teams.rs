@@ -29,9 +29,11 @@ pub(crate) async fn team_owner(pool: &PgPool, team_id: Uuid) -> Result<Uuid, Sta
 
 /// The owner's effective seat cap, or `None` when uncapped. A trial clamps it to 10;
 /// Paid-provider trials clear `trial_ends_at` and show only as `trialing` status.
+/// While a downgrade to fewer seats is scheduled, its lower number applies already,
+/// except on a plan set by an admin.
 pub(crate) async fn owner_seat_cap(pool: &PgPool, owner_id: Uuid) -> Result<Option<i64>, StatusCode> {
     let (seat_count, on_trial) = sqlx::query_as::<_, (Option<i32>, bool)>(
-        "SELECT seat_count,
+        "SELECT LEAST(seat_count, CASE WHEN NOT admin_override THEN billing_scheduled_seats END),
                 trial_ends_at IS NOT NULL OR billing_subscription_status IS NOT DISTINCT FROM 'trialing'
          FROM users WHERE id = $1",
     )
@@ -54,7 +56,7 @@ fn effective_seat_cap(seat_count: Option<i32>, on_trial: bool) -> Option<i64> {
 /// Matches `owner_seats_used` and `owner_seat_cap`; self-hosted is uncapped.
 async fn owner_seats_for(pool: &PgPool, owners: &[Uuid]) -> Result<std::collections::HashMap<Uuid, OwnerSeats>, sqlx::Error> {
     let rows = sqlx::query_as::<_, (Uuid, Option<i32>, bool, i64)>(
-        "SELECT u.id, u.seat_count,
+        "SELECT u.id, LEAST(u.seat_count, CASE WHEN NOT u.admin_override THEN u.billing_scheduled_seats END),
                 u.trial_ends_at IS NOT NULL OR u.billing_subscription_status IS NOT DISTINCT FROM 'trialing',
                 (SELECT COUNT(DISTINCT tm.user_id) FROM team_members tm JOIN teams t ON tm.team_id = t.id
                  WHERE t.owner_id = u.id)
@@ -3168,6 +3170,68 @@ mod authz_tests {
             set_user_seats(&pool, owner, 50).await;
             set_user_billing_status(&pool, owner, status).await;
             assert_eq!(owner_seat_cap(&pool, owner).await.unwrap(), Some(expected), "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_downgrade_lowers_the_seat_cap_for_invites() {
+        let pool = test_pool_or_skip!();
+        let _billing = crate::test_support::BillingMode::hosted();
+        // seats, scheduled tier and seats, expected cap
+        for (scheduled_tier, scheduled_seats, expected) in
+            [("teams", Some(3), 3), ("teams", Some(60), 50), ("pro", None, 50)]
+        {
+            let owner = seed_user(&pool).await;
+            set_user_seats(&pool, owner, 50).await;
+            sqlx::query(
+                "UPDATE users SET billing_scheduled_tier = $1, billing_scheduled_seats = $2,
+                    billing_scheduled_at = now() + interval '10 days' WHERE id = $3",
+            )
+            .bind(scheduled_tier)
+            .bind(scheduled_seats)
+            .bind(owner)
+            .execute(&pool)
+            .await
+            .unwrap();
+            assert_eq!(owner_seat_cap(&pool, owner).await.unwrap(), Some(expected));
+            let listed = owner_seats_for(&pool, &[owner]).await.unwrap();
+            assert_eq!(listed[&owner].total, Some(expected));
+
+            let team = seed_team(&pool, owner).await;
+            for _ in 0..3 {
+                let member = seed_user(&pool).await;
+                sqlx::query("INSERT INTO team_members (team_id, user_id) VALUES ($1, $2)")
+                    .bind(team)
+                    .bind(member)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            let invite = ensure_seat_available(&pool, owner, None).await;
+            let refused = Err(axum::http::StatusCode::PAYMENT_REQUIRED);
+            assert_eq!(invite, if expected == 3 { refused } else { Ok(()) });
+        }
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_downgrade_does_not_limit_a_plan_set_by_an_admin() {
+        let pool = test_pool_or_skip!();
+        let _billing = crate::test_support::BillingMode::hosted();
+        for seats in [Some(100), None] {
+            let owner = seed_user(&pool).await;
+            sqlx::query(
+                "UPDATE users SET admin_override = TRUE, seat_count = $1, billing_scheduled_tier = 'teams',
+                    billing_scheduled_seats = 3, billing_scheduled_at = now() WHERE id = $2",
+            )
+            .bind(seats)
+            .bind(owner)
+            .execute(&pool)
+            .await
+            .unwrap();
+            let expected = seats.map(i64::from);
+            assert_eq!(owner_seat_cap(&pool, owner).await.unwrap(), expected);
+            let listed = owner_seats_for(&pool, &[owner]).await.unwrap();
+            assert_eq!(listed[&owner].total, expected);
         }
     }
 

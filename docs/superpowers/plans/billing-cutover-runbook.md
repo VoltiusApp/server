@@ -1,7 +1,7 @@
 # Billing cutover runbook: Lemon Squeezy to Stripe Managed Payments
 
 Owner executes each step only after giving an explicit go. Tick "GO (owner)" before running it.
-Stakes: one paying customer (Pro yearly, LS sub 2726018, renews 2027-12-05) must notice nothing.
+Stakes: one paying customer (Pro yearly, LS sub <LS_SUB_ID>, renews 2027-12-05) must notice nothing.
 
 Spec numbering (spec section 6) vs this runbook: spec 1 (env) is step 2 here and spec 2 (webhook) is step 1 here, so `.env.prod` is filled once, never half-filled. Spec 3 is "3-pre" plus step 3; spec 4 is 4a/4b; 4c (customer notice) is new; spec 5/5b, 6, 7, 8, 9, 10 keep their numbers.
 
@@ -96,25 +96,43 @@ Rollback: nothing is deployed yet; production is unchanged.
 
 Pre-checks (read-only): `git -C <server clone> diff --stat <deployed-git-sha>..<new-git-sha>` (git shas, not image tags). Migration 077 renames `ls_*` columns to `billing_*`: it is NOT forward-compatible with the old binary. Once it has run, the old binary (origin/main) fails every authenticated request (`src/routes/auth.rs:201`, `src/entitlement.rs:34` query `ls_subscription_id`) even though `db.rs` sets `set_ignore_missing(true)` so it starts and `/health` returns 200. Record the current `SERVER_TAG` and the deployed commit of the deployment tree (`git -C ~/fourretout/voltius-server rev-parse HEAD`). Take a DB dump right before the deploy with the owner's usual DB backup (no command is documented in the repo; do not improvise a container name) and keep it as the rollback reference.
 
-Action (owner's usual deploy, `docs/runbooks/deploy-server.md`, with the extra compose step):
-1. Bring the deployment tree's tracked files to the deployed commit (owner's usual git pull of main in `~/fourretout/voltius-server`), so `compose.prod.yml` is the new one. Confirm the Stripe variables resolve, printing names only:
+**Do not use `scripts/rolling-deploy.sh` for this release**, neither to deploy nor to roll back, although `deploy-server.md` recommends it. If the new version fails its checks, the script puts only the old image back. That image then runs on the renamed schema, where every authenticated request fails, and with the new compose file, which does not pass `LEMONSQUEEZY_API_KEY`, so it goes self-hosted.
+
+Action (by hand: steps 3 to 5 under "Deploy" in `docs/runbooks/deploy-server.md`, with two extra steps before them; set `SHA` as in its step 1 first):
+1. Stop `server-b` if it exists. It runs the old binary, which stops working as soon as `server` has applied 077:
+
+   ```sh
+   docker ps -a --filter name=voltius-server-b --format '{{.Names}} {{.Status}}'
+   docker stop voltius-server-b && docker rm voltius-server-b   # only if the line above printed it
+   ```
+
+   Leave it off until the checks under Verify pass and you have ruled out a rollback.
+2. Bring the deployment tree's tracked files to the commit you are deploying (owner's usual git pull of main in `~/fourretout/voltius-server`), so `compose.prod.yml` is the new one. Confirm the Stripe variables resolve, printing names only:
 
    ```sh
    cd ~/fourretout/voltius-server
    docker compose -p voltius -f compose.prod.yml --env-file .env.prod config | grep -oE '^ +(STRIPE_[A-Z_]+|BILLING_[A-Z_]+):' | sort -u
    ```
 
-   Expect `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, the six `BILLING_PRICE_*`, the three `BILLING_PRODUCT_*`, `BILLING_RETURN_URL`. Never print values; if compose errors with a `:?` message, step 2 is incomplete.
-2. Pull, set `SERVER_TAG=sha-<short>` in `.env.prod`, recreate with `--env-file .env.prod`, wait for health.
+   Expect `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, the six `BILLING_PRICE_*`, the three `BILLING_PRODUCT_*`, `BILLING_RETURN_URL`. Never print values; if compose errors with a `:?` message, "Step 2: Prod env with LIVE ids" is incomplete. If you stop here without deploying, put the old `compose.prod.yml` back first (rollback, item 3). Otherwise the next `up -d server` starts the old image self-hosted.
+3. Pull, set `SERVER_TAG=sha-<short>` in `.env.prod`, recreate `server` with `--env-file .env.prod`, wait for health.
 
 Verify:
 - NOT-SELF-HOSTED CHECK (shared check above): the `docker exec` env test prints `set`, the unsigned Stripe webhook POST answers 4xx not 503, health 200, unauthenticated billing 401, `BILLING_PRODUCT_*` all set.
-- `docker inspect voltius-server --format '{{.Image}}'` matches the manifest digest; if a migration shipped, the `_sqlx_migrations` query from `deploy-server.md` shows `success`.
+- `docker inspect voltius-server --format '{{.Image}}'` matches the manifest digest.
+- Migrations 077 and 078 are applied. The query in `deploy-server.md` lists only the two newest migrations, and those are later ones, so ask for these two by number:
+
+  ```sh
+  docker exec voltius-db psql -U voltius -d voltius -t \
+    -c "SELECT version, description, success FROM _sqlx_migrations WHERE version IN (77, 78) ORDER BY version;"
+  ```
+
+  Expect two rows, both with `t`. After a rollback, expect none.
 - Read-only look at the customer: admin dashboard user page, or `SELECT subscription_tier, billing_provider, subscription_renews_at FROM users WHERE email = '<customer email>'` shows pro, `lemonsqueezy`, renewal 2027-12-05.
 - Stripe dashboard test event: reachability only.
 - Re-pack the secrets bundle (`bootstrap-host.md`, "The secrets bundle") once the checks pass: it carries `.env.prod`, and `ansible/migrate.yml` refuses a host whose bundle disagrees with the running image.
 
-Rollback gate: from step 3 on, live checkout can create Stripe subscriptions, so "before step 5" is not enough. Roll back only if BOTH hold: `SELECT count(*) FROM users WHERE billing_provider='stripe'` = 0, AND the live Stripe dashboard → Subscriptions shows zero (this catches a checkout whose webhook has not landed yet). The down migration cannot keep `billing_provider='stripe'` rows (`DROP COLUMN billing_provider` loses them). If either is non-zero, the owner decides case by case (for example refund and cancel in Stripe first); never roll back blindly. A rollback must revert the schema too, or every user is locked out. In order:
+Rollback gate: from step 3 on, live checkout can create Stripe subscriptions, so "before step 5" is not enough. Roll back only if BOTH hold: `SELECT count(*) FROM users WHERE billing_provider='stripe'` = 0, AND the live Stripe dashboard → Subscriptions shows zero (this catches a checkout whose webhook has not landed yet). The down migration cannot keep `billing_provider='stripe'` rows (`DROP COLUMN billing_provider` loses them). If either is non-zero, the owner decides case by case (for example refund and cancel in Stripe first); never roll back blindly. A rollback means the schema, `compose.prod.yml` and `SERVER_TAG` together, by hand. With only one or two of them back, users are locked out or the server goes self-hosted. If you started `voltius-server-b` again, stop it along with `voltius-server` in step 1. In order:
 1. Stop the new server container.
 2. Revert 085, then 078, then 077 (their down sections are commented out in `migrations/085_billing_checkout_session.sql`, `migrations/078_billing_scheduled_change.sql` and `migrations/077_billing_provider_neutral.sql`; run exactly this, paused to past_due is not reverted; the columns of 078 (scheduled downgrade, billing interval) and 085 (open checkout) are unknown to the old binary):
    ```sql
@@ -136,9 +154,18 @@ Rollback gate: from step 3 on, live checkout can create Stripe subscriptions, so
    COMMIT;
    ```
    Any later migration shipped in the same release must be reverted the same way; the pre-deploy dump is the reference. If in doubt, restore the dump instead.
-3. Revert the tree's `compose.prod.yml` to the previous commit AND set `SERVER_TAG` back to the old tag together, then recreate. The kept `LEMONSQUEEZY_*` values are what let the old binary start in billing mode.
+3. Put `compose.prod.yml` back to the deployed commit you recorded in the pre-checks (not just one commit back, which may still be the Stripe version) AND set `SERVER_TAG` back to the old tag, both before you recreate:
+
+   ```sh
+   cd ~/fourretout/voltius-server
+   git checkout <recorded-sha> -- compose.prod.yml
+   grep ^SERVER_TAG .env.prod   # must show the old tag
+   docker compose -p voltius --env-file .env.prod -f compose.prod.yml up -d server
+   ```
+
+   The kept `LEMONSQUEEZY_*` values are what let the old binary start in billing mode.
 4. NOT-SELF-HOSTED CHECK in its post-rollback form (including the authenticated request); re-pack the secrets bundle.
-LS still processes until 2027-03-31 as long as step 5 has not run. Note: `docs/runbooks/deploy-server.md` ("A rollback reverts the binary, never the schema", lines 116-118) does not hold for this release.
+LS still processes until 2027-03-31 as long as step 5 has not run. Note: the "Rollback" section of `docs/runbooks/deploy-server.md` (run `rolling-deploy.sh` with the previous tag, leave the schema alone) does not hold for this release.
 
 ## Step 4: Other deploys
 
@@ -158,10 +185,10 @@ Rollback: redeploy the previous version of that repo. Roll back server and admin
 
 Action: Stripe dashboard → Lemon Squeezy Migration Toolkit app → "Migrate customers" (5a), later "Migrate subscriptions" (5b). Never run subscriptions before customers.
 
-Before 5b: in the Toolkit preview/settings check that the billing anchor for sub 2726018 is 2027-12-05 and that nothing will be charged now. If either is wrong, stop.
+Before 5b: in the Toolkit preview/settings check that the billing anchor for sub <LS_SUB_ID> is 2027-12-05 and that nothing will be charged now. If either is wrong, stop.
 
 5b verification (double-charge guard):
-- In LS, sub 2726018 is marked migrated or cancelled with no future LS charge. If the Toolkit does not cancel the LS sub itself, cancelling it by hand in LS may send LS's own cancellation email to the customer: the owner decides whether to accept that.
+- In LS, sub <LS_SUB_ID> is marked migrated or cancelled with no future LS charge. If the Toolkit does not cancel the LS sub itself, cancelling it by hand in LS may send LS's own cancellation email to the customer: the owner decides whether to accept that.
 - In Stripe, exactly one subscription exists for that customer; it has no paid invoice (nothing charged at migration) and its next invoice date is 2027-12-05.
 
 Rollback: none once subscriptions are migrated. If two Stripe subscriptions exist, first run the step 6 SELECT form `SELECT billing_subscription_id FROM users WHERE email = '<customer email>'` and cancel only the OTHER one in Stripe. Cancelling the stored one fires `customer.subscription.deleted` and drops the customer to free. A cancel is not a refund; refund separately if a charge happened. If LS still bills, cancel it by hand (see the email caveat). Do not go to step 6 until 5b is clean.
