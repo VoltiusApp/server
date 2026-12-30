@@ -133,23 +133,25 @@ Action (by hand: steps 3 to 5 under "Deploy" in `docs/runbooks/deploy-server.md`
 Verify:
 - NOT-SELF-HOSTED CHECK (shared check above): the `docker exec` env test prints `set`, the unsigned Stripe webhook POST answers 4xx not 503, health 200, unauthenticated billing 401, `BILLING_PRODUCT_*` all set.
 - `docker inspect voltius-server --format '{{.Image}}'` matches the manifest digest.
-- Migrations 077 and 078 are applied. The query in `deploy-server.md` lists only the two newest migrations, and those are later ones, so ask for these two by number:
+- Migrations 077, 078 and 085 are applied. The query in `deploy-server.md` lists only the two newest migrations, so ask for these three by number:
 
   ```sh
   docker exec voltius-db psql -U voltius -d voltius -t \
-    -c "SELECT version, description, success FROM _sqlx_migrations WHERE version IN (77, 78) ORDER BY version;"
+    -c "SELECT version, description, success FROM _sqlx_migrations WHERE version IN (77, 78, 85) ORDER BY version;"
   ```
 
-  Expect two rows, both with `t`. After a rollback, expect none.
+  Expect three rows, all with `t`. After a rollback, expect none.
 - Read-only look at the customer: admin dashboard user page, or `SELECT subscription_tier, billing_provider, subscription_renews_at FROM users WHERE email = '<customer email>'` shows pro, `lemonsqueezy`, renewal 2027-12-05.
 - Stripe dashboard test event: reachability only.
 - Re-pack the secrets bundle (`bootstrap-host.md`, "The secrets bundle") once the checks pass: it carries `.env.prod`, and `ansible/migrate.yml` refuses a host whose bundle disagrees with the running image.
 
 Rollback gate: from step 3 on, live checkout can create Stripe subscriptions, so "before step 5" is not enough. Roll back only if BOTH hold: `SELECT count(*) FROM users WHERE billing_provider='stripe'` = 0, AND the live Stripe dashboard → Subscriptions shows zero (this catches a checkout whose webhook has not landed yet). The down migration cannot keep `billing_provider='stripe'` rows (`DROP COLUMN billing_provider` loses them). If either is non-zero, the owner decides case by case (for example refund and cancel in Stripe first); never roll back blindly. A rollback means the schema, `compose.prod.yml` and `SERVER_TAG` together, by hand. With only one or two of them back, users are locked out or the server goes self-hosted. If you started `voltius-server-b` again, stop it along with `voltius-server` in step 1. In order:
 1. Stop the new server container.
-2. Revert 078, then 077 (their down sections are commented out in `migrations/078_billing_scheduled_change.sql` and `migrations/077_billing_provider_neutral.sql`; run exactly this, paused to past_due is not reverted; 078's columns (scheduled downgrade, billing interval) are unknown to the old binary):
+2. Revert 085, then 078, then 077 (their down sections are commented out in `migrations/085_billing_checkout_session.sql`, `migrations/078_billing_scheduled_change.sql` and `migrations/077_billing_provider_neutral.sql`; run exactly this, paused to past_due is not reverted; the columns of 078 (scheduled downgrade, billing interval) and 085 (open checkout) are unknown to the old binary):
    ```sql
    BEGIN;
+   ALTER TABLE users DROP COLUMN billing_checkout_session_id;
+   DELETE FROM _sqlx_migrations WHERE version = 85;
    ALTER TABLE users DROP COLUMN billing_interval;
    ALTER TABLE users DROP COLUMN billing_scheduled_at;
    ALTER TABLE users DROP COLUMN billing_scheduled_seats;
@@ -248,7 +250,7 @@ Verify: the key no longer authenticates; the account is gone. Rollback: none (sa
 - Confirm no dev or staging DB applied the old migration 077, nor a pre-`billing_interval` version of migration 078 (078 was edited on the branch); reset or recreate any such DB before running this branch. Prod never ran either. This is a pre-deploy concern: check it before step 3.
 - Watch a customer cancelling via the Managed Payments portal while a downgrade schedule is active: check the schedule is released or cancelled consistently and the webhook cleared `billing_scheduled_*` in the DB; if not, fix by hand in Stripe.
 - Watch the first real scheduled downgrade (the sandbox cannot simulate the renewal). Before its `effective_at` (admin user page "Scheduled", or `billing_scheduled_at`): the Stripe subscription has a schedule with two phases, phase 0 the current price and quantity ending at the period end, phase 1 the lower price, `iterations` 1, both `proration_behavior` none, `end_behavior` release. After the renewal: the renewal invoice amount equals the lower price (times the scheduled seats, plus tax) with no proration line and no credit; the `customer.subscription.updated` webhook moved `subscription_tier` to the scheduled tier and cleared `billing_scheduled_*`; the payment method carried over (invoice paid); a Pro target's team members lost access as for any tier drop. If the invoice or tier is wrong, fix the subscription in Stripe by hand before the customer notices, and stop offering self-serve downgrades until understood.
-- Sandbox: add seats with a card that is declined, then pay the hosted invoice. `seat_count` must go up. The server relies on `customer.subscription.updated` for that; Stripe's docs name `customer.subscription.pending_update_applied` for this case and don't say clearly that both are sent.
+- Done on 2026-12-30, directly against the Stripe sandbox: add seats with a card that is declined, then pay the hosted invoice. The quantity goes up only after the payment, and Stripe sends `customer.subscription.updated`, which the server relies on, together with `customer.subscription.pending_update_applied`.
 
 - Watch the first renewal whose payment fails for good: after the last retry Stripe cancels the subscription, the `customer.subscription.deleted` webhook arrives and the user is on `free`. If the subscription stays `past_due` or `unpaid` instead, step 2b is not set as described.
 
