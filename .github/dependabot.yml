@@ -1,15 +1,16 @@
 version: 2
 updates:
-  # Only Cargo.lock moves, within the ranges in Cargo.toml. A crate that needs a
-  # new range (axum 0.7 to 0.8, for example) is a change for its own pull request.
+  # Cargo.toml moves too when a new version is outside its range. Only patch
+  # updates are grouped: a crate that needs code changes (axum 0.7 to 0.8, for
+  # example, which counts as a minor update) gets its own pull request.
   - package-ecosystem: cargo
     directory: /
-    versioning-strategy: lockfile-only
     schedule:
       interval: monthly
     groups:
-      cargo:
+      cargo-patch:
         patterns: ["*"]
+        update-types: [patch]
 
   - package-ecosystem: github-actions
     directory: /
