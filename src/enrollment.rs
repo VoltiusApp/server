@@ -1,6 +1,5 @@
 use axum::http::StatusCode;
 use base64::Engine;
-use rand::RngCore;
 use serde::ser::{Serialize, SerializeStruct, Serializer};
 use serde_json::json;
 use sqlx::{PgConnection, PgPool};
@@ -24,9 +23,7 @@ pub(crate) fn role_or_default(role: Option<&str>) -> &str {
 }
 
 pub fn mint_secret() -> String {
-    let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(crate::random::os_bytes::<32>())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
