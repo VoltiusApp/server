@@ -14,6 +14,7 @@ mod models;
 mod object_authz;
 mod observability;
 mod permissions;
+mod random;
 mod rate_limit;
 mod routes;
 mod self_host;

@@ -7,7 +7,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     Extension,
 };
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use sqlx::PgPool;
 use tracing::{error, info, warn};

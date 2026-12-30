@@ -1,12 +1,12 @@
 //! Passkeys as a second factor: the relying party, browser ceremonies and the codes they hand back.
 
+use crate::enrollment::mint_secret;
 use crate::settings::{self, Setting};
 use std::sync::Arc;
 
 use axum::http::StatusCode;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine};
 use chrono::{DateTime, Utc};
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -118,12 +118,6 @@ struct OpenCeremony {
     purpose: String,
     return_to: Json<ReturnTo>,
     state: Option<Json<Value>>,
-}
-
-fn secret() -> String {
-    let mut bytes = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
-    B64URL.encode(bytes)
 }
 
 fn digest(value: &str) -> String {
@@ -246,7 +240,7 @@ impl Passkeys {
             .execute(&mut *conn)
             .await
             .map_err(db_failure)?;
-        let handle = secret();
+        let handle = mint_secret();
         sqlx::query(
             "INSERT INTO passkey_ceremonies (user_id, purpose, handle_hash, binding, return_to, name, expires_at)
              VALUES ($1, $2, $3, $4, $5, $6, now() + make_interval(mins => $7))",
@@ -352,7 +346,7 @@ impl Passkeys {
                 .map_err(db_failure)?;
         }
 
-        let code = secret();
+        let code = mint_secret();
         sqlx::query("UPDATE passkey_ceremonies SET code_hash = $2, state = NULL WHERE id = $1")
             .bind(ceremony.id)
             .bind(digest(&code))

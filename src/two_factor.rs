@@ -7,13 +7,13 @@ use axum::{
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use chacha20poly1305::{
-    aead::{Aead, AeadCore, KeyInit, OsRng, Payload},
+    aead::{Aead, AeadCore, KeyInit as _, OsRng, Payload},
     XChaCha20Poly1305, XNonce,
 };
 use chrono::Utc;
 use data_encoding::BASE32_NOPAD;
-use hmac::{Hmac, Mac};
-use rand::RngCore;
+use hmac::{Hmac, KeyInit as _, Mac};
+use rand::RngExt;
 use serde::Deserialize;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
@@ -23,6 +23,7 @@ use tracing::{error, warn};
 use uuid::Uuid;
 
 use crate::passkeys::{self, Passkeys};
+use crate::random::{os_bytes, os_rng};
 use crate::routes::coded_error;
 
 const STEP_SECONDS: i64 = 30;
@@ -100,9 +101,7 @@ pub(crate) fn decode_key(value: Option<&str>) -> Result<Option<[u8; 32]>, &'stat
 }
 
 pub fn generate_seed() -> [u8; 20] {
-    let mut seed = [0u8; 20];
-    rand::rngs::OsRng.fill_bytes(&mut seed);
-    seed
+    os_bytes()
 }
 
 pub fn seed_base32(seed: &[u8]) -> String {
@@ -128,7 +127,7 @@ pub fn current_step() -> i64 {
 }
 
 pub fn totp_at(seed: &[u8], step: i64) -> String {
-    let mut mac = <Hmac<Sha1> as Mac>::new_from_slice(seed).expect("hmac accepts any key length");
+    let mut mac = Hmac::<Sha1>::new_from_slice(seed).expect("hmac accepts any key length");
     mac.update(&(step as u64).to_be_bytes());
     let digest = mac.finalize().into_bytes();
     let offset = (digest[19] & 0x0f) as usize;
@@ -147,11 +146,11 @@ fn matching_step(seed: &[u8], code: &str, now_step: i64) -> Option<i64> {
 }
 
 pub fn generate_recovery_codes() -> Vec<String> {
-    let mut rng = rand::rngs::OsRng;
+    let mut rng = os_rng();
     (0..RECOVERY_CODE_COUNT)
         .map(|_| {
             let chars: Vec<char> = (0..16)
-                .map(|_| RECOVERY_ALPHABET[(rng.next_u32() as usize) % RECOVERY_ALPHABET.len()] as char)
+                .map(|_| RECOVERY_ALPHABET[rng.random_range(0..RECOVERY_ALPHABET.len())] as char)
                 .collect();
             chars.chunks(4).map(|group| group.iter().collect::<String>()).collect::<Vec<_>>().join("-")
         })
@@ -514,6 +513,14 @@ mod tests {
         assert!(!SeedCipher::parse(Some("  ")).unwrap().available());
         assert!(SeedCipher::parse(Some("not base64!")).is_err());
         assert!(SeedCipher::parse(Some(&B64.encode([1u8; 16]))).is_err());
+    }
+
+    #[test]
+    fn recovery_codes_are_four_groups_from_the_alphabet() {
+        for code in generate_recovery_codes() {
+            assert_eq!(code.split('-').map(str::len).collect::<Vec<_>>(), [4; 4], "{code}");
+            assert!(code.bytes().all(|b| b == b'-' || RECOVERY_ALPHABET.contains(&b)), "{code}");
+        }
     }
 
     #[test]
