@@ -19,7 +19,7 @@ jsonwebtoken = { version = "12", default-features = false, features = ["rust_cry
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
-tower-http = { version = "0.6", features = ["cors", "trace"] }
+tower-http = { version = "0.7", features = ["cors", "trace"] }
 tower = { version = "0.5", features = ["limit"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
@@ -34,15 +34,15 @@ hkdf = "0.13"
 sha2 = "0.11"
 hex = "0.4"
 sha1 = "0.11"
-chacha20poly1305 = "0.10"
+chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 data-encoding = "2"
 webauthn-rs = { version = "0.5.5", features = ["danger-allow-state-serialisation"] }
 url = "2"
 reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
 lettre = { version = "0.11.26", default-features = false, features = ["builder", "hostname", "smtp-transport", "tokio1-rustls", "ring", "webpki-roots"] }
-metrics = "0.24"
+metrics = "0.25"
 tokio-tungstenite = "0.29"
-metrics-exporter-prometheus = { version = "0.18", default-features = false }
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
 
 [dev-dependencies]
 # `oneshot` for driving middleware through a throwaway Router in authz tests.
