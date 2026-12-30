@@ -7,13 +7,13 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::auth::AuthUser;
 use crate::billing::{
     end_subscription, lock_subscription, persist_for_user, price_id_for,
-    stripe::{self, CheckoutParams},
+    stripe::{self, CheckoutParams, StripeError},
     LinkMode, Plan,
 };
 use crate::routes::{coded_error, email_not_verified_response};
@@ -335,6 +335,51 @@ async fn pending_first_payment(
     Ok(Pending::Live)
 }
 
+/// Closes the checkout the user opened before, so only one can be paid. A paid one
+/// whose webhook has not arrived yet refuses the new checkout.
+#[allow(clippy::result_large_err)]
+async fn close_previous_checkout(session_id: &str) -> Result<(), Response> {
+    let failed = |e: StripeError| status_response(e.into());
+    match stripe::expire_checkout_session(session_id).await {
+        Ok(()) | Err(StripeError::Http(404)) => return Ok(()),
+        Err(StripeError::Http(400)) => {}
+        Err(e) => return Err(failed(e)),
+    }
+    let session = stripe::get_checkout_session(session_id)
+        .await
+        .map_err(failed)?;
+    if session["status"].as_str() == Some("expired") {
+        return Ok(());
+    }
+    if let Some(sub) = session["subscription"].as_str() {
+        let sub = stripe::get_subscription(sub).await.map_err(failed)?;
+        if stripe::parse_subscription(&sub).is_some_and(|s| s.status == "expired") {
+            return Ok(());
+        }
+    }
+    Err(coded_error(StatusCode::CONFLICT, "ALREADY_SUBSCRIBED"))
+}
+
+/// Stores the user's open checkout session and returns the one it replaces.
+async fn replace_checkout_session(
+    pool: &PgPool,
+    user_id: Uuid,
+    session_id: &str,
+) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar(
+        "WITH old AS (
+            SELECT id, billing_checkout_session_id FROM users WHERE id = $1 FOR UPDATE
+         )
+         UPDATE users u SET billing_checkout_session_id = $2
+           FROM old WHERE u.id = old.id
+         RETURNING old.billing_checkout_session_id",
+    )
+    .bind(user_id)
+    .bind(session_id)
+    .fetch_one(pool)
+    .await
+}
+
 // `Response` in the Err slot is the point: these handlers answer with a typed
 // JSON error body, not a bare status. Boxing it, as the lint suggests, would
 // cost the `IntoResponse` impl axum requires of a handler's error type.
@@ -347,11 +392,14 @@ pub async fn create_checkout(
     if self_host::is_self_hosted() {
         return Err(status_response(StatusCode::SERVICE_UNAVAILABLE));
     }
-    let (email, email_verified) = fetch_checkout_user(&pool, auth.0)
+    let (email, email_verified, admin_override) = fetch_checkout_user(&pool, auth.0)
         .await
         .map_err(status_response)?;
     if !email_verified {
         return Err(email_not_verified_response());
+    }
+    if admin_override {
+        return Err(coded_error(StatusCode::CONFLICT, "PLAN_MANAGED"));
     }
     let row = fetch_billing_row(&pool, auth.0)
         .await
@@ -388,7 +436,21 @@ pub async fn create_checkout(
         .as_deref()
         .filter(|_| row.provider.as_deref() == Some("stripe"));
 
-    let checkout_url = stripe::create_checkout_session(CheckoutParams {
+    let db_err = |e: sqlx::Error| {
+        error!(error = %e, user_id = %auth.0, "Failed to record the checkout session");
+        status_response(StatusCode::INTERNAL_SERVER_ERROR)
+    };
+    let previous: Option<String> =
+        sqlx::query_scalar("SELECT billing_checkout_session_id FROM users WHERE id = $1")
+            .bind(auth.0)
+            .fetch_one(&pool)
+            .await
+            .map_err(db_err)?;
+    if let Some(previous) = &previous {
+        close_previous_checkout(previous).await?;
+    }
+
+    let session = stripe::create_checkout_session(CheckoutParams {
         price_id: &price_id,
         quantity,
         user_id: auth.0,
@@ -399,8 +461,22 @@ pub async fn create_checkout(
     })
     .await
     .map_err(|e| status_response(e.into()))?;
+    let replaced = replace_checkout_session(&pool, auth.0, &session.id)
+        .await
+        .map_err(db_err)?;
+    // A checkout started at the same time stored its session in between: only ours stays open.
+    if let Some(other) = replaced.filter(|r| previous.as_ref() != Some(r)) {
+        if let Err(refused) = close_previous_checkout(&other).await {
+            if let Err(e) = stripe::expire_checkout_session(&session.id).await {
+                warn!(error = ?e, user_id = %auth.0, "Refused checkout session was not expired");
+            }
+            return Err(refused);
+        }
+    }
 
-    Ok(Json(CheckoutResponse { checkout_url }))
+    Ok(Json(CheckoutResponse {
+        checkout_url: session.url,
+    }))
 }
 
 #[allow(clippy::result_large_err)]
@@ -600,8 +676,11 @@ pub async fn get_subscription(
     }))
 }
 
-async fn fetch_checkout_user(pool: &PgPool, user_id: Uuid) -> Result<(String, bool), StatusCode> {
-    sqlx::query_as::<_, (String, bool)>("SELECT email, email_verified FROM users WHERE id = $1")
+async fn fetch_checkout_user(
+    pool: &PgPool,
+    user_id: Uuid,
+) -> Result<(String, bool, bool), StatusCode> {
+    sqlx::query_as("SELECT email, email_verified, admin_override FROM users WHERE id = $1")
         .bind(user_id)
         .fetch_one(pool)
         .await
@@ -616,7 +695,9 @@ mod tests {
     use axum::{body::to_bytes, Extension};
 
     use super::*;
-    use crate::billing::stripe::tests::{form, has, mock, mock_routes, Captured};
+    use crate::billing::stripe::tests::{
+        form, has, mock, mock_routes, mock_routes_with_status, Captured,
+    };
     use crate::test_pool_or_skip;
     use crate::test_support::{seed_user, BillingMode};
 
@@ -892,7 +973,7 @@ mod tests {
             ("/v1/subscriptions/sub_1".into(), sub_reply),
             (
                 "/v1/checkout/sessions".into(),
-                r#"{"url":"https://checkout.stripe.com/c/new"}"#.into(),
+                r#"{"id":"cs_new","url":"https://checkout.stripe.com/c/new"}"#.into(),
             ),
         ])
         .await
@@ -994,6 +1075,198 @@ mod tests {
         assert!(cap.lock().unwrap().is_empty());
     }
 
+    const PREVIOUS: &str = "/v1/checkout/sessions/cs_old";
+
+    /// Checkout for a user who already opened `cs_old`; Stripe answers `routes` about it.
+    async fn second_checkout(
+        pool: &PgPool,
+        mut routes: Vec<(String, u16, String)>,
+    ) -> (Uuid, CheckoutResult, Vec<String>) {
+        routes.push((
+            "/v1/checkout/sessions".into(),
+            200,
+            r#"{"id":"cs_new","url":"https://checkout.stripe.com/c/new"}"#.into(),
+        ));
+        let (base, cap) = mock_routes_with_status(routes).await;
+        std::env::set_var("STRIPE_API_BASE", &base);
+        set_prices();
+        let user = verified_user(pool).await;
+        sqlx::query("UPDATE users SET billing_checkout_session_id = 'cs_old' WHERE id = $1")
+            .bind(user)
+            .execute(pool)
+            .await
+            .unwrap();
+        let res = create_checkout(
+            State(pool.clone()),
+            Extension(AuthUser(user)),
+            checkout_body("pro", None),
+        )
+        .await;
+        clear_env();
+        (user, res, requests(&cap))
+    }
+
+    /// Stripe's answers about `cs_old` once it was paid for a subscription in `status`.
+    fn paid_before(status: &str) -> Vec<(String, u16, String)> {
+        vec![
+            (format!("{PREVIOUS}/expire"), 400, r#"{"error":{}}"#.into()),
+            (
+                PREVIOUS.into(),
+                200,
+                r#"{"id":"cs_old","status":"complete","subscription":"sub_1"}"#.into(),
+            ),
+            (
+                "/v1/subscriptions/sub_1".into(),
+                200,
+                stripe_sub(status, serde_json::Value::Null),
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_second_checkout_expires_the_first_and_is_remembered() {
+        let pool = test_pool_or_skip!();
+        let _billing = BillingMode::hosted();
+        let routes = vec![(format!("{PREVIOUS}/expire"), 200, "{}".into())];
+        let (user, res, requests) = second_checkout(&pool, routes).await;
+        assert_eq!(
+            res.expect("new checkout").0.checkout_url,
+            "https://checkout.stripe.com/c/new"
+        );
+        assert_eq!(
+            requests,
+            [
+                "POST /v1/checkout/sessions/cs_old/expire",
+                "POST /v1/checkout/sessions"
+            ]
+        );
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT billing_checkout_session_id FROM users WHERE id = $1")
+                .bind(user)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored.as_deref(), Some("cs_new"));
+    }
+
+    #[tokio::test]
+    async fn checkout_after_a_paid_one_is_409_before_the_webhook_arrives() {
+        let pool = test_pool_or_skip!();
+        let _billing = BillingMode::hosted();
+        let (_, res, requests) = second_checkout(&pool, paid_before("active")).await;
+        let (status, json) = error_parts(res.err().expect("refused")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(json, serde_json::json!({ "error": "ALREADY_SUBSCRIBED" }));
+        assert!(!requests.contains(&"POST /v1/checkout/sessions".to_string()));
+    }
+
+    #[tokio::test]
+    async fn checkout_after_an_ended_subscription_is_allowed() {
+        let pool = test_pool_or_skip!();
+        let _billing = BillingMode::hosted();
+        let (_, res, _) = second_checkout(&pool, paid_before("canceled")).await;
+        assert!(res.is_ok());
+    }
+
+    #[tokio::test]
+    async fn checkout_is_refused_when_the_first_can_not_be_closed() {
+        let pool = test_pool_or_skip!();
+        let _billing = BillingMode::hosted();
+        let routes = vec![(format!("{PREVIOUS}/expire"), 500, "{}".into())];
+        let (_, res, requests) = second_checkout(&pool, routes).await;
+        assert_eq!(
+            res.err().expect("refused").status(),
+            StatusCode::BAD_GATEWAY
+        );
+        assert_eq!(requests, ["POST /v1/checkout/sessions/cs_old/expire"]);
+    }
+
+    #[tokio::test]
+    async fn two_checkouts_started_at_once_leave_only_the_stored_one_open() {
+        use axum::{extract::Path, routing::post, Router};
+        use std::sync::{Arc, Mutex};
+        let pool = test_pool_or_skip!();
+        let _billing = BillingMode::hosted();
+        let expired: Arc<Mutex<Vec<String>>> = Arc::default();
+        let created = Arc::new(tokio::sync::Barrier::new(2));
+        let seen = expired.clone();
+        // Both creations answer together, so neither request can see the other's session first.
+        let app = Router::new()
+            .route(
+                "/v1/checkout/sessions",
+                post(move || async move {
+                    created.wait().await;
+                    let id = Uuid::new_v4().simple();
+                    format!(r#"{{"id":"cs_{id}","url":"https://checkout.stripe.com/c/{id}"}}"#)
+                }),
+            )
+            .route(
+                "/v1/checkout/sessions/:id/expire",
+                post(move |Path(id): Path<String>| async move {
+                    seen.lock().unwrap().push(id);
+                    "{}"
+                }),
+            );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        std::env::set_var(
+            "STRIPE_API_BASE",
+            format!("http://{}", l.local_addr().unwrap()),
+        );
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        set_prices();
+        let user = verified_user(&pool).await;
+        let checkout = || {
+            create_checkout(
+                State(pool.clone()),
+                Extension(AuthUser(user)),
+                checkout_body("pro", None),
+            )
+        };
+        let (a, b) = tokio::join!(checkout(), checkout());
+        clear_env();
+
+        let ids: Vec<String> = [a, b]
+            .into_iter()
+            .map(|r| r.expect("checkout").0.checkout_url)
+            .map(|url| format!("cs_{}", url.rsplit('/').next().unwrap()))
+            .collect();
+        let stored: String =
+            sqlx::query_scalar("SELECT billing_checkout_session_id FROM users WHERE id = $1")
+                .bind(user)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let expired = expired.lock().unwrap();
+        let open: Vec<&String> = ids.iter().filter(|id| !expired.contains(id)).collect();
+        assert_eq!(open, [&stored]);
+    }
+
+    #[tokio::test]
+    async fn checkout_on_a_managed_plan_is_refused_before_stripe() {
+        let pool = test_pool_or_skip!();
+        let _billing = BillingMode::hosted();
+        let (base, cap) = mock(200, r#"{"id":"cs_1","url":"u"}"#).await;
+        std::env::set_var("STRIPE_API_BASE", &base);
+        set_prices();
+        let user = verified_user(&pool).await;
+        sqlx::query("UPDATE users SET admin_override = TRUE WHERE id = $1")
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let res = create_checkout(
+            State(pool),
+            Extension(AuthUser(user)),
+            checkout_body("pro", None),
+        )
+        .await;
+        clear_env();
+        let (status, json) = error_parts(res.err().expect("refused")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(json, serde_json::json!({ "error": "PLAN_MANAGED" }));
+        assert!(cap.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn checkout_teams_below_three_seats_is_422() {
         let pool = test_pool_or_skip!();
@@ -1022,7 +1295,11 @@ mod tests {
     async fn checkout_pro_sends_quantity_one() {
         let pool = test_pool_or_skip!();
         let _billing = BillingMode::hosted();
-        let (base, cap) = mock(200, r#"{"url":"https://checkout.stripe.com/c/1"}"#).await;
+        let (base, cap) = mock(
+            200,
+            r#"{"id":"cs_1","url":"https://checkout.stripe.com/c/1"}"#,
+        )
+        .await;
         std::env::set_var("STRIPE_API_BASE", &base);
         set_prices();
         let user = verified_user(&pool).await;
