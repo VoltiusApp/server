@@ -7,7 +7,7 @@ use axum::{
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use chacha20poly1305::{
-    aead::{Aead, AeadCore, KeyInit as _, OsRng, Payload},
+    aead::{Aead, Payload},
     XChaCha20Poly1305, XNonce,
 };
 use chrono::Utc;
@@ -77,7 +77,7 @@ impl SeedCipher {
 
 /// A fresh nonce followed by the ciphertext of `msg`, authenticated together with `aad`.
 pub(crate) fn seal_bytes(cipher: &XChaCha20Poly1305, msg: &[u8], aad: &[u8]) -> Option<Vec<u8>> {
-    let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+    let nonce = XNonce::from(os_bytes::<NONCE_LEN>());
     let mut sealed = nonce.to_vec();
     sealed.extend(cipher.encrypt(&nonce, Payload { msg, aad }).ok()?);
     Some(sealed)
@@ -87,8 +87,8 @@ pub(crate) fn open_bytes(cipher: &XChaCha20Poly1305, sealed: &[u8], aad: &[u8]) 
     if sealed.len() <= NONCE_LEN {
         return None;
     }
-    let (nonce, msg) = sealed.split_at(NONCE_LEN);
-    cipher.decrypt(XNonce::from_slice(nonce), Payload { msg, aad }).ok()
+    let (nonce, msg) = sealed.split_first_chunk::<NONCE_LEN>()?;
+    cipher.decrypt(&XNonce::from(*nonce), Payload { msg, aad }).ok()
 }
 
 /// `TOTP_ENC_KEY` as raw key bytes, or `None` when it is unset or empty.
@@ -505,6 +505,13 @@ mod tests {
         let other = SeedCipher::parse(Some(&B64.encode([8u8; 32]))).unwrap();
         assert_eq!(other.open(&sealed), None);
         assert_eq!(SeedCipher::absent().seal(&seed), None);
+    }
+
+    /// Sealed with chacha20poly1305 0.10: seeds and settings in the database outlive the crate version.
+    #[test]
+    fn a_seed_sealed_by_an_older_build_still_opens() {
+        let sealed = "5mnqBOKi2DxlXaUAVNzHOtnQCUacodZdT1JxXim/vT2Cxoj9ToKHKBZAmfh5qDApbW39SmoAz+hwlzCw";
+        assert_eq!(SeedCipher::for_tests().open(sealed).as_deref(), Some(&b"12345678901234567890"[..]));
     }
 
     #[test]

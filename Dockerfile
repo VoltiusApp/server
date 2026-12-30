@@ -14,7 +14,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 
 # --- Runtime Stage ---
-FROM alpine:3.23
+FROM alpine:3.25
 RUN apk add --no-cache ca-certificates openssl tzdata
 RUN addgroup -S appgroup && adduser -S appuser -G appgroup
 USER appuser
