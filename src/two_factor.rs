@@ -475,12 +475,12 @@ pub async fn clear(tx: &mut sqlx::PgConnection, user_id: Uuid) -> Result<bool, s
 mod tests {
     use super::*;
 
-    // RFC 6238 appendix B, SHA-1 rows, truncated to six digits.
+    // RFC 6238 appendix B, SHA-1 rows, truncated to six digits. The seed is the ASCII text 1234567890, twice.
     #[test]
     fn totp_matches_the_rfc_vectors() {
-        let seed = b"12345678901234567890";
+        let seed: Vec<u8> = (1..=20u8).map(|i| b'0' + i % 10).collect();
         for (time, code) in [(59, "287082"), (1_111_111_109, "081804"), (1_234_567_890, "005924"), (20_000_000_000, "353130")] {
-            assert_eq!(totp_at(seed, time / STEP_SECONDS), code);
+            assert_eq!(totp_at(&seed, time / STEP_SECONDS), code);
         }
     }
 
