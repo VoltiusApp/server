@@ -15,6 +15,8 @@ use sqlx::{PgConnection, PgPool};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
+const DISPUTE_LOST: &str = "dispute_lost";
+
 enum Failure {
     BadPayload(&'static str),
     Db(sqlx::Error),
@@ -119,7 +121,7 @@ pub async fn stripe_webhook(
         }
         "charge.dispute.closed" => {
             if obj["status"].as_str() == Some("lost") {
-                revoke(&pool, obj, kind, "dispute_lost").await
+                revoke(&pool, obj, kind, DISPUTE_LOST).await
             } else {
                 info!(dispute = ?obj["id"].as_str(), status = ?obj["status"].as_str(), "Stripe webhook: dispute not lost, access kept");
                 Ok(None)
@@ -189,11 +191,15 @@ async fn revoke(
     };
     let sub = payment.subscription_id;
     let billing_reason = payment.billing_reason.as_deref();
-    if !matches!(
-        billing_reason,
-        Some("subscription_create" | "subscription_cycle")
-    ) {
-        warn!(subscription_id = %sub, billing_reason = ?billing_reason, reason, "Stripe webhook: not a subscription period charge, access kept");
+    let revokes = match billing_reason {
+        Some("subscription_create" | "subscription_cycle") => true,
+        // Refunding an upgrade or added seats is our own gesture. Losing the dispute means
+        // they were never paid for, and nothing is granted unpaid.
+        Some("subscription_update") => reason == DISPUTE_LOST,
+        _ => false,
+    };
+    if !revokes {
+        warn!(subscription_id = %sub, billing_reason = ?billing_reason, reason, "Stripe webhook: this charge does not decide the subscription, access kept");
         return Ok(None);
     }
     match stripe::cancel_now(&sub).await {
@@ -1033,26 +1039,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lost_dispute_on_a_proration_invoice_keeps_access() {
-        let pool = crate::test_pool_or_skip!();
-        let seed = seed_user(&pool).await;
-        let sub = format!("sub_dpu_{}", seed.simple());
-        let uid = paying_user(&pool, &sub).await;
-        let (base, cap) = mock_routes(refund_routes_for(&sub, "subscription_update")).await;
-        let _env = Env::new(&base);
-        let status = send(
-            &pool,
-            "charge.dispute.closed",
-            json!({"id": "dp_u", "object": "dispute", "status": "lost",
-                   "charge": "ch_u", "payment_intent": "pi_u"}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(row(&pool, uid).await, paid(&sub));
-        assert!(!requests(&cap).iter().any(|r| r.starts_with("DELETE")));
-    }
-
-    #[tokio::test]
     async fn partial_refund_keeps_access() {
         let pool = crate::test_pool_or_skip!();
         let seed = seed_user(&pool).await;
@@ -1073,25 +1059,49 @@ mod tests {
         assert!(requests(&cap).is_empty());
     }
 
-    #[tokio::test]
-    async fn lost_dispute_ends_access() {
-        let pool = crate::test_pool_or_skip!();
-        let seed = seed_user(&pool).await;
+    async fn lost_dispute(pool: &PgPool, billing_reason: &str) -> (Uuid, String, Captured) {
+        let seed = seed_user(pool).await;
         let sub = format!("sub_dl_{}", seed.simple());
-        let uid = paying_user(&pool, &sub).await;
-        let (base, cap) = mock_routes(refund_routes(&sub)).await;
-        let _env = Env::new(&base);
+        let uid = paying_user(pool, &sub).await;
+        let (base, cap) = mock_routes(refund_routes_for(&sub, billing_reason)).await;
+        std::env::set_var("STRIPE_API_BASE", &base);
         let status = send(
-            &pool,
+            pool,
             "charge.dispute.closed",
             json!({"id": "dp_1", "object": "dispute", "status": "lost",
                    "charge": "ch_3", "payment_intent": "pi_3"}),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(row(&pool, uid).await.0, "free");
-        assert_eq!(churn(&pool, uid).await, vec!["dispute_lost".to_string()]);
-        assert!(requests(&cap).contains(&format!("DELETE /v1/subscriptions/{sub}")));
+        (uid, sub, cap)
+    }
+
+    #[tokio::test]
+    async fn lost_dispute_ends_access() {
+        let pool = crate::test_pool_or_skip!();
+        let _env = Env::new(NOWHERE);
+        for reason in [
+            "subscription_create",
+            "subscription_cycle",
+            "subscription_update",
+        ] {
+            let (uid, sub, cap) = lost_dispute(&pool, reason).await;
+            assert_eq!(row(&pool, uid).await.0, "free", "{reason}");
+            assert_eq!(churn(&pool, uid).await, [DISPUTE_LOST], "{reason}");
+            assert!(
+                requests(&cap).contains(&format!("DELETE /v1/subscriptions/{sub}")),
+                "{reason}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn lost_dispute_on_a_manual_invoice_keeps_access() {
+        let pool = crate::test_pool_or_skip!();
+        let _env = Env::new(NOWHERE);
+        let (uid, sub, cap) = lost_dispute(&pool, "manual").await;
+        assert_eq!(row(&pool, uid).await, paid(&sub));
+        assert!(!requests(&cap).iter().any(|r| r.starts_with("DELETE")));
     }
 
     #[tokio::test]

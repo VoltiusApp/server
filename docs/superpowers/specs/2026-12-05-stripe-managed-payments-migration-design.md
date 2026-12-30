@@ -111,7 +111,7 @@ Endpoint verifies the `Stripe-Signature` header (HMAC-SHA256, 5-minute tolerance
 
 Handled events: `checkout.session.completed`, `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, `charge.refunded`, `charge.dispute.closed`. Everything else: 200 + info log.
 
-Refunds and disputes (owner decision 2026-12-05): a **full** refund of a subscription charge, or a dispute closed as **lost**, ends access immediately — cancel the Stripe subscription now (not at period end) and apply the same downgrade as `deleted` (`churn_events.reason` = `refunded` / `dispute_lost`). A partial refund changes nothing.
+Refunds and disputes (owner decision 2026-12-05): a **full** refund of a subscription charge, or a dispute closed as **lost**, ends access immediately — cancel the Stripe subscription now (not at period end) and apply the same downgrade as `deleted` (`churn_events.reason` = `refunded` / `dispute_lost`). A partial refund changes nothing. A dispute lost on an upgrade or on added seats ends access too (2026-12-30, from the owner's rule that nothing is granted unpaid); a full refund of such an invoice does not.
 
 No provider-side trials: checkout never sets a Stripe trial (Voltius trials are card-free and app-side; the LS Teams trial was already off). `trialing` can therefore only appear on migrated subscriptions (handled below).
 
