@@ -6,7 +6,7 @@ Date: 2026-12-05 · Status: approved by owner 2026-12-05 · Repos: `server`, `ad
 
 Lemon Squeezy (LS) is winding down: no new sign-ups since 2026-11-16, and it **stops processing every transaction, renewals included, on 2027-03-31** (no extension). LS's official tooling migrates stores to **Stripe Managed Payments** (MP), Stripe's merchant-of-record product. Voltius must move its billing before that date.
 
-Voltius has exactly **one paying customer** (Pro yearly, bought 2026-12-05, renews 2027-12-05, LS subscription `2726018`). Protecting that customer is the top priority: **he must not have to do anything and must not lose access at any moment.**
+Voltius has exactly **one paying customer** (Pro yearly, bought 2026-12-05, renews 2027-12-05, LS subscription `<LS_SUB_ID>`). Protecting that customer is the top priority: **he must not have to do anything and must not lose access at any moment.**
 
 ## 2. Goals, non-goals, anti-goals
 

@@ -1,7 +1,7 @@
 # Billing cutover runbook: Lemon Squeezy to Stripe Managed Payments
 
 Owner executes each step only after giving an explicit go. Tick "GO (owner)" before running it.
-Stakes: one paying customer (Pro yearly, LS sub 2726018, renews 2027-12-05) must notice nothing.
+Stakes: one paying customer (Pro yearly, LS sub <LS_SUB_ID>, renews 2027-12-05) must notice nothing.
 
 Spec numbering (spec section 6) vs this runbook: spec 1 (env) is step 2 here and spec 2 (webhook) is step 1 here, so `.env.prod` is filled once, never half-filled. Spec 3 is "3-pre" plus step 3; spec 4 is 4a/4b; 4c (customer notice) is new; spec 5/5b, 6, 7, 8, 9, 10 keep their numbers.
 
@@ -156,10 +156,10 @@ Rollback: redeploy the previous version of that repo. Roll back server and admin
 
 Action: Stripe dashboard → Lemon Squeezy Migration Toolkit app → "Migrate customers" (5a), later "Migrate subscriptions" (5b). Never run subscriptions before customers.
 
-Before 5b: in the Toolkit preview/settings check that the billing anchor for sub 2726018 is 2027-12-05 and that nothing will be charged now. If either is wrong, stop.
+Before 5b: in the Toolkit preview/settings check that the billing anchor for sub <LS_SUB_ID> is 2027-12-05 and that nothing will be charged now. If either is wrong, stop.
 
 5b verification (double-charge guard):
-- In LS, sub 2726018 is marked migrated or cancelled with no future LS charge. If the Toolkit does not cancel the LS sub itself, cancelling it by hand in LS may send LS's own cancellation email to the customer: the owner decides whether to accept that.
+- In LS, sub <LS_SUB_ID> is marked migrated or cancelled with no future LS charge. If the Toolkit does not cancel the LS sub itself, cancelling it by hand in LS may send LS's own cancellation email to the customer: the owner decides whether to accept that.
 - In Stripe, exactly one subscription exists for that customer; it has no paid invoice (nothing charged at migration) and its next invoice date is 2027-12-05.
 
 Rollback: none once subscriptions are migrated. If two Stripe subscriptions exist, first run the step 6 SELECT form `SELECT billing_subscription_id FROM users WHERE email = '<customer email>'` and cancel only the OTHER one in Stripe. Cancelling the stored one fires `customer.subscription.deleted` and drops the customer to free. A cancel is not a refund; refund separately if a charge happened. If LS still bills, cancel it by hand (see the email caveat). Do not go to step 6 until 5b is clean.
