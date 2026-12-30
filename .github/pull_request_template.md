@@ -8,8 +8,8 @@
 
 ## Checklist
 
-- [ ] `cargo fmt` leaves nothing to change
+- [ ] My own lines are formatted, files I didn't touch are not reformatted
 - [ ] `cargo clippy --all-targets -- -D warnings` passes
 - [ ] `cargo test --all-targets` passes
-- [ ] New environment variables are documented in `.env.example`
+- [ ] New environment variables are documented in `.env.example` and passed through in the compose files
 - [ ] No new state shared between requests lives in process memory (see `CLAUDE.md`)

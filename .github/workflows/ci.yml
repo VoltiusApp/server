@@ -6,6 +6,13 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -31,13 +38,13 @@ jobs:
       TEST_DATABASE_URL: postgres://voltius:voltius@localhost:5432/voltius_test
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       # Hard gate: all tests (pure-function + DB-backed) must pass.
       - name: cargo test
@@ -47,10 +54,28 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --all-targets -- -D warnings
 
-  shellcheck:
+  lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: shellcheck the deploy and smoke scripts
-        run: shellcheck -x scripts/env-file.sh scripts/rolling-deploy.sh scripts/multi-instance-smoke.sh scripts/bootstrap-host.sh
+        run: shellcheck -x scripts/env-file.sh scripts/rolling-deploy.sh scripts/multi-instance-smoke.sh scripts/bootstrap-host.sh scripts/smoke-test.sh
+
+      - name: shellcheck the other scripts
+        run: shellcheck -x --severity=warning scripts/*.sh pg-walg/*.sh
+
+      # Also runs shellcheck over the scripts inside the workflows.
+      - name: actionlint
+        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 -color
+
+  # Fails when a pull request adds a package version with a known vulnerability.
+  dependencies:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: moderate
