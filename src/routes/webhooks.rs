@@ -11,7 +11,7 @@ use axum::{
     Extension,
 };
 use serde_json::{json, Value};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
@@ -152,7 +152,19 @@ fn fully_refunded(charge: &Value) -> bool {
 }
 
 async fn end(pool: &PgPool, sub: &str, reason: &str) -> Result<Option<Uuid>, Failure> {
-    let uid = billing::end_subscription(pool, sub, reason).await?;
+    let mut lock = billing::lock_subscription(pool, sub).await?;
+    let uid = end_locked(lock.conn(), sub, reason).await?;
+    lock.commit().await?;
+    Ok(uid)
+}
+
+/// `end` for a caller already holding the subscription's lock.
+async fn end_locked(
+    conn: &mut PgConnection,
+    sub: &str,
+    reason: &str,
+) -> Result<Option<Uuid>, Failure> {
+    let uid = billing::end_subscription(conn, sub, reason).await?;
     match uid {
         Some(u) => {
             info!(user_id = %u, subscription_id = %sub, reason, "Stripe subscription ended, downgraded to free")
@@ -209,6 +221,7 @@ async fn schedule_ended(pool: &PgPool, obj: &Value) -> Result<Option<Uuid>, Fail
         );
         return Ok(None);
     };
+    let mut lock = billing::lock_subscription(pool, sub).await?;
     let current = match stripe::get_subscription(sub).await {
         Ok(v) => stripe::schedule_id(&v).map(str::to_string),
         Err(StripeError::Http(404)) => None,
@@ -224,9 +237,10 @@ async fn schedule_ended(pool: &PgPool, obj: &Value) -> Result<Option<Uuid>, Fail
          WHERE billing_subscription_id = $1 AND billing_scheduled_tier IS NOT NULL",
     )
     .bind(sub)
-    .execute(pool)
+    .execute(lock.conn())
     .await?
     .rows_affected();
+    lock.commit().await?;
     info!(
         subscription_id = sub,
         schedule_id = schedule,
@@ -252,7 +266,7 @@ fn mode_for(current: Option<&str>, provider: Option<&str>, sub: &str) -> LinkMod
 }
 
 async fn resolve_user(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     st: &SubscriptionState,
     hint: Option<Uuid>,
 ) -> Result<Option<Resolved>, Failure> {
@@ -263,7 +277,7 @@ async fn resolve_user(
                 "SELECT id, billing_subscription_id, billing_provider FROM users WHERE id = $1",
             )
             .bind(uid)
-            .fetch_optional(pool)
+            .fetch_optional(&mut *conn)
             .await?
         }
         None => {
@@ -276,7 +290,7 @@ async fn resolve_user(
             )
             .bind(sub)
             .bind(&st.customer_id)
-            .fetch_optional(pool)
+            .fetch_optional(&mut *conn)
             .await?
         }
     };
@@ -301,7 +315,7 @@ async fn resolve_user(
          WHERE billing_provider = 'lemonsqueezy' AND lower(email) = lower($1)",
     )
     .bind(email.trim())
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await?;
     Ok(row.map(|(user_id, current)| Resolved {
         user_id,
@@ -315,10 +329,13 @@ async fn sync_subscription(
     sub: &str,
     hint: Option<Uuid>,
 ) -> Result<Option<Uuid>, Failure> {
+    let mut lock = billing::lock_subscription(pool, sub).await?;
     let v = stripe::get_subscription(sub).await?;
     let st = stripe::parse_subscription(&v).ok_or(StripeError::Parse)?;
     if st.status == "expired" {
-        return end(pool, &st.subscription_id, "subscription_expired").await;
+        let uid = end_locked(lock.conn(), &st.subscription_id, "subscription_expired").await?;
+        lock.commit().await?;
+        return Ok(uid);
     }
     if billing::tier_for(st.price_id.as_deref(), st.product_id.as_deref()).is_none() {
         error!(
@@ -329,7 +346,7 @@ async fn sync_subscription(
         );
     }
     let hint = stripe::subscription_user_id(&v).or(hint);
-    let Some(r) = resolve_user(pool, &st, hint).await? else {
+    let Some(r) = resolve_user(lock.conn(), &st, hint).await? else {
         warn!(
             subscription_id = %st.subscription_id,
             customer_id = ?st.customer_id,
@@ -338,9 +355,8 @@ async fn sync_subscription(
         return Ok(None);
     };
 
-    let mut tx = pool.begin().await?;
     let PersistOutcome::Updated(uid) =
-        billing::persist_for_user(&mut *tx, r.user_id, &st, r.mode).await?
+        billing::persist_for_user(lock.conn(), r.user_id, &st, r.mode).await?
     else {
         if matches!(
             billing::stored_status(&st),
@@ -365,11 +381,11 @@ async fn sync_subscription(
          FROM users WHERE id = $1",
     )
     .bind(uid)
-    .fetch_one(&mut *tx)
+    .fetch_one(lock.conn())
     .await?;
     let schedule = stripe::schedule_id(&v);
     if reached || schedule.is_none() {
-        crate::routes::billing::clear_scheduled_change(&mut *tx, uid).await?;
+        crate::routes::billing::clear_scheduled_change(lock.conn(), uid).await?;
     }
     if r.mode == LinkMode::MigrationRelink {
         sqlx::query(
@@ -383,10 +399,10 @@ async fn sync_subscription(
             "customer_id": st.customer_id,
             "previous_subscription_id": r.previous_subscription_id,
         }))
-        .execute(&mut *tx)
+        .execute(lock.conn())
         .await?;
     }
-    tx.commit().await?;
+    lock.commit().await?;
     if let (true, Some(schedule)) = (reached, schedule) {
         match stripe::release_schedule(schedule).await {
             Ok(_) => {
@@ -1363,6 +1379,94 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(row(&pool, uid).await.0, "free");
         assert_eq!(scheduled(&pool, uid).await, CLEARED);
+    }
+
+    /// Stripe whose first answer about a subscription is slow; later ones are `then`.
+    /// The receiver fires once the first request has arrived.
+    async fn slow_first_read(
+        first: String,
+        then: String,
+    ) -> (String, tokio::sync::oneshot::Receiver<()>) {
+        use axum::{routing::any, Router};
+        use std::sync::{Arc, Mutex};
+        let (arrived, wait) = tokio::sync::oneshot::channel();
+        let first = Arc::new(Mutex::new(Some((first, arrived))));
+        let app = Router::new().route(
+            "/*p",
+            any(move || {
+                let (first, then) = (first.lock().unwrap().take(), then.clone());
+                async move {
+                    let Some((first, arrived)) = first else {
+                        return then;
+                    };
+                    let _ = arrived.send(());
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    first
+                }
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        (base, wait)
+    }
+
+    /// Delivers `later` while the first delivery is still waiting for its answer from Stripe.
+    async fn overlapping(pool: &PgPool, uid: Uuid, sub: &str, read: (&str, &str), later: &str) {
+        let json = |status| {
+            sub_json(
+                sub,
+                Some(uid),
+                status,
+                "price_wh_pro",
+                "prod_any",
+                "cus_race",
+            )
+        };
+        let (base, arrived) = slow_first_read(json(read.0), json(read.1)).await;
+        let _env = Env::new(&base);
+        let obj = json!({"id": sub, "object": "subscription"});
+        let (a, b) = tokio::join!(
+            send(pool, "customer.subscription.created", obj.clone()),
+            async {
+                arrived.await.unwrap();
+                send(pool, later, obj.clone()).await
+            }
+        );
+        assert_eq!((a, b), (StatusCode::OK, StatusCode::OK));
+    }
+
+    #[tokio::test]
+    async fn an_older_read_never_overwrites_a_newer_one() {
+        let pool = crate::test_pool_or_skip!();
+        let uid = seed_user(&pool).await;
+        let sub = format!("sub_race_{}", uid.simple());
+        overlapping(
+            &pool,
+            uid,
+            &sub,
+            ("incomplete", "active"),
+            "customer.subscription.updated",
+        )
+        .await;
+        assert_eq!(row(&pool, uid).await, paid(&sub));
+    }
+
+    #[tokio::test]
+    async fn a_read_from_before_the_end_does_not_link_the_subscription_again() {
+        let pool = crate::test_pool_or_skip!();
+        let uid = paying_user(&pool, &format!("sub_end_{}", Uuid::new_v4().simple())).await;
+        let sub = row(&pool, uid).await.2.expect("linked");
+        overlapping(
+            &pool,
+            uid,
+            &sub,
+            ("active", "canceled"),
+            "customer.subscription.deleted",
+        )
+        .await;
+        let after = row(&pool, uid).await;
+        assert_eq!((after.0.as_str(), after.2), ("free", None));
     }
 
     #[tokio::test]
