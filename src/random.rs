@@ -6,7 +6,15 @@ pub(crate) fn os_rng() -> UnwrapErr<SysRng> {
 }
 
 pub(crate) fn os_bytes<const N: usize>() -> [u8; N] {
-    let mut bytes = [0u8; N];
-    os_rng().fill(&mut bytes);
-    bytes
+    os_rng().random()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn os_bytes_are_fresh_every_time() {
+        assert_ne!(os_bytes::<32>(), os_bytes::<32>());
+    }
 }
