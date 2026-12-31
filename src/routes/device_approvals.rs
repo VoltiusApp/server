@@ -159,7 +159,7 @@ mod tests {
 
     impl Case {
         async fn open_within(&self, limiter: &RateLimiter<Uuid>) -> Result<Opened, ApiError> {
-            let device = Device { name: Some("Laptop".into()), ..Default::default() };
+            let device = Device { name: Some("Lap\u{202E}top".into()), ..Default::default() };
             let body = OpenRequest { ticket: self.ticket.clone(), commitment: "commitment".into(), device };
             let limiter = DeviceApprovalRateLimiter(limiter.clone());
             open(State(self.pool.clone()), Extension(self.notifier.clone()), Extension(limiter), Json(body))
@@ -208,7 +208,7 @@ mod tests {
         let case = case(test_pool_or_skip!()).await;
         let Opened { id, secret, .. } = case.opened().await;
         let shown = case.pending(case.user).await.expect("shown on the account's devices");
-        assert_eq!((shown.state, shown.device_name.as_deref(), shown.commitment.as_str()), (Stage::Waiting, Some("Laptop"), "commitment"));
+        assert_eq!((shown.state, shown.device_name.as_deref(), shown.commitment.as_deref()), (Stage::Waiting, Some("Laptop"), Some("commitment")));
 
         assert_eq!(case.reveal(id, &secret).await, StatusCode::GONE, "nothing to open before the answer");
         assert_eq!(case.reply(case.user, id, approve()).await, StatusCode::GONE);
@@ -216,7 +216,8 @@ mod tests {
         assert_eq!(case.reply(case.user, id, answer()).await, StatusCode::NO_CONTENT, "a repeat after a lost response");
         let other = Reply::Answer { answer: "another-device".into() };
         assert_eq!(case.reply(case.user, id, other).await, StatusCode::GONE, "only one device answers");
-        assert_eq!(case.pending(case.user).await.unwrap().answer.as_deref(), Some("answer"));
+        let answered = case.pending(case.user).await.unwrap();
+        assert_eq!((answered.answer.as_deref(), answered.commitment), (Some("answer"), None));
         assert_eq!(case.reply(case.user, id, approve()).await, StatusCode::GONE, "not before the opening");
         assert_eq!(case.wait(id, &secret, Stage::Waiting).await.unwrap().answer.as_deref(), Some("answer"));
 
@@ -290,6 +291,8 @@ mod tests {
         case.opened().await;
         assert!(crate::routes::external_auth::remove(&case.pool, case.user, "google").await.unwrap());
         assert!(case.pending(case.user).await.is_none());
+        let limiter = RateLimiter::new(9, Duration::from_secs(60));
+        assert_eq!(case.open_within(&limiter).await.err().unwrap().0, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -347,6 +350,14 @@ mod tests {
         let email = format!("{}@test.local", case.user);
         let unlinked = Case { ticket: seed_ticket(&case.pool, &email, true).await, ..case };
         assert_eq!(unlinked.open_within(&limiter).await.err().unwrap().0, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn a_banned_account_cannot_ask() {
+        let case = case(test_pool_or_skip!()).await;
+        sqlx::query("UPDATE users SET is_banned = TRUE WHERE id = $1").bind(case.user).execute(&case.pool).await.unwrap();
+        let limiter = RateLimiter::new(9, Duration::from_secs(60));
+        assert_eq!(case.open_within(&limiter).await.err().unwrap().0, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

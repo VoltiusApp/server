@@ -1,5 +1,14 @@
 //! A signed-in device hands a new one the key to the vault. The server only carries opaque messages:
 //! commitment, answer, opening, then the sealed key. The devices check them, never the server.
+//!
+//! What the apps must do, since a malicious server is the threat:
+//! - The new device commits to a fresh public key and a random nonce, and opens once, for one answer.
+//! - The signed-in device answers only after a click, with a fresh key, and caps how often it does.
+//! - It checks the opening against the commitment it saw before it answered, never a later copy.
+//! - The digits and the sealing key cover the account, the request id and all three messages.
+//! - The new device uses the key only after a confirmation number from the other device was typed in,
+//!   otherwise the server could hand it a key of its own.
+//! - A mismatch ends the attempt; nothing retries silently.
 
 use std::time::Duration;
 
@@ -59,7 +68,8 @@ pub struct Request {
     pub state: Stage,
     pub device_name: Option<String>,
     pub device_platform: Option<String>,
-    pub commitment: String,
+    /// Only until a device answers, which has to keep its own copy.
+    pub commitment: Option<String>,
     /// Tells a device whether the answer that got in was its own.
     pub answer: Option<String>,
     pub opening: Option<String>,
@@ -239,7 +249,8 @@ pub async fn withdraw(conn: &mut PgConnection, user_id: Uuid) -> Result<(), sqlx
 
 pub async fn pending(pool: &PgPool, user_id: Uuid) -> Result<Option<Request>, ApiError> {
     sqlx::query_as(&format!(
-        "SELECT id, {STATE} AS state, device_name, device_platform, commitment, answer, opening, created_at, expires_at
+        "SELECT id, {STATE} AS state, device_name, device_platform,
+                CASE WHEN answer IS NULL THEN commitment END AS commitment, answer, opening, created_at, expires_at
          FROM device_approvals
          WHERE user_id = $1 AND expires_at > now() AND refused_at IS NULL AND sealed IS NULL"
     ))
