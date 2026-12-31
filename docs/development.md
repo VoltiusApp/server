@@ -1,6 +1,6 @@
 # Development
 
-You need a stable [Rust](https://rustup.rs) toolchain, a C compiler with the OpenSSL headers (`build-essential pkg-config libssl-dev` on Debian and Ubuntu), and Docker for the database. On Windows, build and test in WSL or a container.
+You need a stable [Rust](https://rustup.rs) toolchain, a C compiler (`build-essential` on Debian and Ubuntu), and Docker for the database. On Windows, build and test in WSL or a container.
 
 ## Run it locally
 

@@ -26,6 +26,9 @@ const MAX_PASSKEYS: usize = 10;
 const MAX_NAME_CHARS: usize = 64;
 const LOWEST_LOOPBACK_PORT: u16 = 1024;
 const MAX_STATE_CHARS: usize = 64;
+/// COSE ids of ES256 and RS256. webauthn-rs 0.6 also offers ES384, which 0.5 stores but cannot
+/// verify: until no 0.5 build can come back in a rollback, such a passkey could lock its owner out.
+const OFFERED_ALGORITHMS: [i64; 2] = [-7, -257];
 
 struct RelyingParty {
     webauthn: Webauthn,
@@ -276,10 +279,11 @@ impl Passkeys {
 
         let (options, state) = if purpose == Purpose::Register {
             let exclude = held.iter().map(|passkey| passkey.cred_id().clone()).collect();
-            let (options, state) = party
+            let (mut options, state) = party
                 .webauthn
                 .start_passkey_registration(ceremony.user_id, &email, &email, Some(exclude))
                 .map_err(ceremony_failure)?;
+            options.public_key.pub_key_cred_params.retain(|param| OFFERED_ALGORITHMS.contains(&param.alg));
             (serde_json::to_value(options), serde_json::to_value(state))
         } else {
             if locked {
@@ -455,6 +459,29 @@ mod tests {
         assert!(Passkeys::parse(Some("localhost"), "http://localhost:3000").unwrap().available());
         assert!(Passkeys::parse(Some("example.com"), "https://app.voltius.app").is_err());
         assert!(Passkeys::parse(Some("voltius.app"), "not a url").is_err());
+    }
+
+    fn rewritten<T: Serialize + serde::de::DeserializeOwned>(stored: &str) -> (Value, Value) {
+        let read: T = serde_json::from_str(stored).expect("still readable");
+        (serde_json::to_value(read).unwrap(), serde_json::from_str(stored).unwrap())
+    }
+
+    /// Written by webauthn-rs 0.5.5. Both directions matter: during a rolling deploy, and after a
+    /// rollback, that version reads what this one stored.
+    #[test]
+    fn stored_passkeys_and_open_ceremonies_keep_their_json() {
+        let (now, before) = rewritten::<Passkey>(
+            r#"{"cred":{"cred_id":"Z_9X5QLm7r0FC0uFp8UOGZricuE38Ys3WCSifhw9A9w","cred":{"type_":"ES256","key":{"EC_EC2":{"curve":"SECP256R1","x":"VWQFu5KRT44qwTIeBBnUUDjQ5QiZJIlASpNM8rG3VDU","y":"kvmDpUDNa1wVSnnald_Lbf_F3FvVzysXBAOVgzogiuM"}}},"counter":0,"transports":null,"user_verified":true,"backup_eligible":false,"backup_state":false,"registration_policy":"required","extensions":{"cred_protect":"Ignored","hmac_create_secret":"NotRequested","appid":"NotRequested","cred_props":"Ignored"},"attestation":{"data":"Self_","metadata":"None"},"attestation_format":"packed"}}"#,
+        );
+        assert_eq!(now, before);
+        let (now, before) = rewritten::<PasskeyRegistration>(
+            r#"{"rs":{"policy":"required","exclude_credentials":[],"challenge":"8BQTzENi3pIn5JMv0My_1NA6ZU3Q1wXJ70k3Dx5lCp4","credential_algorithms":["ES256","RS256"],"require_resident_key":false,"authenticator_attachment":null,"extensions":{"credentialProtectionPolicy":"userVerificationRequired","enforceCredentialProtectionPolicy":false,"uvm":true,"credProps":true},"allow_synchronised_authenticators":true}}"#,
+        );
+        assert_eq!(now, before);
+        let (now, before) = rewritten::<PasskeyAuthentication>(
+            r#"{"ast":{"credentials":[{"cred_id":"Z_9X5QLm7r0FC0uFp8UOGZricuE38Ys3WCSifhw9A9w","cred":{"type_":"ES256","key":{"EC_EC2":{"curve":"SECP256R1","x":"VWQFu5KRT44qwTIeBBnUUDjQ5QiZJIlASpNM8rG3VDU","y":"kvmDpUDNa1wVSnnald_Lbf_F3FvVzysXBAOVgzogiuM"}}},"counter":0,"transports":null,"user_verified":true,"backup_eligible":false,"backup_state":false,"registration_policy":"required","extensions":{"cred_protect":"Ignored","hmac_create_secret":"NotRequested","appid":"NotRequested","cred_props":"Ignored"},"attestation":{"data":"Self_","metadata":"None"},"attestation_format":"packed"}],"policy":"required","challenge":"Hmw_UUdSOf7TEgjv7u39r5FipZpbvqFi2d4wiVKBxEI","appid":null,"allow_backup_eligible_upgrade":true}}"#,
+        );
+        assert_eq!(now, before);
     }
 
     #[test]
