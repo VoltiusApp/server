@@ -171,21 +171,7 @@ pub async fn link(
     Json(body): Json<LinkRequest>,
 ) -> Result<StatusCode, Response> {
     step_up(&pool, &cipher, auth.0, &body.step_up).await.map_err(IntoResponse::into_response)?;
-    let failed = |err: sqlx::Error| match err {
-        sqlx::Error::RowNotFound => external_auth::expired(),
-        sqlx::Error::Database(e) if e.is_unique_violation() => {
-            let already_linked = e.constraint() == Some("user_external_identities_user_id_provider_key");
-            ApiError::coded(
-                StatusCode::CONFLICT,
-                if already_linked { "EXTERNAL_PROVIDER_ALREADY_LINKED" } else { "EXTERNAL_ACCOUNT_IN_USE" },
-            )
-        }
-        other => db_failure(other),
-    };
-    let mut tx = pool.begin().await.map_err(|e| db_failure(e).into_response())?;
-    external_auth::attach(&mut tx, &body.ticket, auth.0).await.map_err(|e| failed(e).into_response())?;
-    tx.commit().await.map_err(|e| db_failure(e).into_response())?;
-    info!(user_id = %auth.0, "Linked a sign-in provider");
+    external_auth::link(&pool, &body.ticket, auth.0).await.map_err(IntoResponse::into_response)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -226,7 +212,8 @@ mod tests {
     use crate::passkeys::digest;
     use crate::test_pool_or_skip;
     use crate::test_support::{seed_user, seed_user_with_credentials};
-    use crate::routes::two_factor::tests::{code, enrol, jwt_env, step_up_request, unused_code, AUTH_KEY};
+    use crate::routes::auth::{login, LoginOutcome, LoginRequest};
+    use crate::routes::two_factor::tests::{code, enrol, finish_linking, jwt_env, step_up_request, unused_code, AUTH_KEY};
     use crate::two_factor::SecondFactorProof;
     use axum::routing::{get, post};
     use axum::{http::HeaderMap, Form, Router};
@@ -471,6 +458,49 @@ mod tests {
         };
         assert!(unlink(SecondFactorProof::default()).await.is_err());
         assert_eq!(unlink(code(&unused_code(&pool, &user).await)).await.unwrap(), StatusCode::NO_CONTENT);
+    }
+
+    async fn sign_in(pool: &PgPool, account_id: Uuid, ticket: &str) -> LoginOutcome {
+        let request = LoginRequest { external_ticket: Some(ticket.into()), ..LoginRequest::for_tests(account_id, AUTH_KEY) };
+        login(State(pool.clone()), Extension(SeedCipher::for_tests()), Extension(crate::passkeys::Passkeys::for_tests()), Json(request))
+            .await
+            .expect("password accepted")
+    }
+
+    #[tokio::test]
+    async fn signing_in_connects_the_provider_and_a_spent_ticket_does_not_undo_it() {
+        let _env = jwt_env();
+        let pool = test_pool_or_skip!();
+        let external = fake_provider().await;
+        let account_id = Uuid::new_v4();
+        seed_user_with_credentials(&pool, account_id, AUTH_KEY).await;
+        let who = person();
+        let ticket = ticket(finished(&pool, &external, &who).await);
+        for expected in [true, false] {
+            let LoginOutcome::Session(session) = sign_in(&pool, account_id, &ticket).await else { panic!("no second factor here") };
+            assert_eq!(session.external_linked, Some(expected));
+        }
+        assert!(matches!(finished(&pool, &external, &who).await, Finished::Known { account_id: found, .. } if found == account_id));
+    }
+
+    #[tokio::test]
+    async fn with_a_second_factor_the_provider_is_connected_only_once_it_is_proven() {
+        let _env = jwt_env();
+        let pool = test_pool_or_skip!();
+        let external = fake_provider().await;
+        let user = enrol(&pool).await;
+        let who = person();
+        let ticket = ticket(finished(&pool, &external, &who).await);
+        let LoginOutcome::SecondFactorRequired(challenge) = sign_in(&pool, user.account_id, &ticket).await else {
+            panic!("a session was issued without the second factor")
+        };
+        let finish = |proof| finish_linking(&pool, SeedCipher::for_tests(), &challenge.pending_token, proof, Some(ticket.clone()));
+        assert!(finish(code("000000")).await.is_err());
+        assert!(matches!(finished(&pool, &external, &who).await, Finished::New { .. }));
+
+        let session = finish(code(&unused_code(&pool, &user).await)).await.expect("signed in");
+        assert_eq!(session.external_linked, Some(true));
+        assert!(matches!(finished(&pool, &external, &who).await, Finished::Known { .. }));
     }
 
     #[tokio::test]
