@@ -346,7 +346,7 @@ mod tests {
         assert_eq!(replayed.unwrap_err().0, StatusCode::GONE);
 
         let opened = open(&pool, &external, "google").await;
-        let back = answer(&pool, &external, &opened["state"], Some(token("other")), None).await.unwrap();
+        let back = answer(&pool, &external, &opened["state"], Some(token(&crate::passkeys::digest(&opened["nonce"]))), None).await.unwrap();
         assert_eq!(back["e"], "failed");
     }
 
