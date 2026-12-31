@@ -80,7 +80,7 @@ pub struct FinishRequest {
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum Finished {
     /// The provider account is linked: signing in still takes the password, the recovery key or an approval.
-    Known { email: String, account_id: Uuid, ticket: String },
+    Known { email: String, account_id: Uuid, uses_recovery_key: bool, ticket: String },
     New { email: String, ticket: String },
     /// `can_release`: nobody ever proved the address there and the provider just did, so registering may take it back.
     EmailTaken { email: String, account_id: Uuid, can_release: bool, ticket: String },
@@ -90,9 +90,9 @@ pub enum Finished {
 pub async fn finish(State(pool): State<PgPool>, Json(body): Json<FinishRequest>) -> Result<Json<Finished>, ApiError> {
     let mut tx = pool.begin().await.map_err(db_failure)?;
     let (identity, ticket) = external_auth::redeem(&mut tx, &body.code, &body.app_secret).await?;
-    let found: Option<(String, Uuid, bool, bool, bool, bool)> = sqlx::query_as(
+    let found: Option<(String, Uuid, bool, bool, bool, bool, bool)> = sqlx::query_as(
         "SELECT u.email, u.account_id, u.is_banned, u.deleted_at IS NOT NULL,
-                u.email_verified OR u.email_proven_at IS NOT NULL, i.id IS NOT NULL
+                u.email_verified OR u.email_proven_at IS NOT NULL, i.id IS NOT NULL, u.uses_recovery_key
          FROM users u
          LEFT JOIN user_external_identities i ON i.user_id = u.id AND i.provider = $1 AND i.subject = $2
          WHERE i.id IS NOT NULL OR u.email = $3
@@ -108,9 +108,9 @@ pub async fn finish(State(pool): State<PgPool>, Json(body): Json<FinishRequest>)
 
     let finished = match found {
         None => Finished::New { email: identity.email, ticket },
-        Some((_, _, true, _, _, _)) => return Err(StatusCode::FORBIDDEN.into()),
-        Some((_, _, _, true, _, _)) => Finished::RecentlyDeleted,
-        Some((email, account_id, _, _, _, true)) => {
+        Some((_, _, true, _, _, _, _)) => return Err(StatusCode::FORBIDDEN.into()),
+        Some((_, _, _, true, _, _, _)) => Finished::RecentlyDeleted,
+        Some((email, account_id, _, _, _, true, uses_recovery_key)) => {
             sqlx::query(
                 "UPDATE user_external_identities SET last_used_at = now() WHERE provider = $1 AND subject = $2",
             )
@@ -119,9 +119,9 @@ pub async fn finish(State(pool): State<PgPool>, Json(body): Json<FinishRequest>)
             .execute(&mut *tx)
             .await
             .map_err(db_failure)?;
-            Finished::Known { email, account_id, ticket }
+            Finished::Known { email, account_id, uses_recovery_key, ticket }
         }
-        Some((email, account_id, _, _, verified, false)) => {
+        Some((email, account_id, _, _, verified, false, _)) => {
             Finished::EmailTaken { email, account_id, can_release: identity.owns_email && !verified, ticket }
         }
     };
@@ -370,7 +370,11 @@ mod tests {
         assert_eq!(link_to(&pool, user_id, "wrong", first.clone()).await, StatusCode::UNAUTHORIZED);
         assert_eq!(link_to(&pool, user_id, "key", first.clone()).await, StatusCode::NO_CONTENT);
         assert_eq!(link_to(&pool, user_id, "key", first).await, StatusCode::GONE);
-        assert!(matches!(finished(&pool, &external, &who).await, Finished::Known { account_id: found, .. } if found == account_id));
+        for generated in [false, true] {
+            sqlx::query("UPDATE users SET uses_recovery_key = $2 WHERE id = $1").bind(user_id).bind(generated).execute(&pool).await.unwrap();
+            let found = finished(&pool, &external, &who).await;
+            assert!(matches!(found, Finished::Known { account_id: id, uses_recovery_key, .. } if id == account_id && uses_recovery_key == generated));
+        }
 
         let step_up = || Json(step_up_request("key", SecondFactorProof::default()));
         let unlink = || {
