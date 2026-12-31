@@ -163,11 +163,11 @@ mod tests {
         ReturnTo::App { state: String::new() }
     }
 
-    struct Device(WebauthnAuthenticator<SoftPasskey>);
+    struct Device(SoftPasskey);
 
     impl Device {
         fn new() -> Self {
-            Self(WebauthnAuthenticator::new(SoftPasskey::new(true)))
+            Self(SoftPasskey::new(true))
         }
 
         async fn answer(&mut self, pool: &PgPool, handle: &Handle) -> Result<Value, Refusal> {
@@ -274,6 +274,22 @@ mod tests {
         let mut device = Device::new();
         let added = add_passkey(pool, uid, &mut device, SecondFactorProof::default()).await.expect("first passkey");
         Holder { uid, account_id, device, added }
+    }
+
+    /// ES384 waits until no build with webauthn-rs 0.5 can come back: it stores such a key but cannot verify it.
+    #[tokio::test]
+    async fn a_new_passkey_can_only_use_algorithms_the_previous_build_verifies() {
+        let pool = test_pool_or_skip!();
+        let uid = seed_user_with_credentials(&pool, Uuid::new_v4(), AUTH_KEY).await;
+        let handle =
+            open_registration(&pool, Passkeys::for_tests(), uid, SecondFactorProof::default()).await.expect("handle");
+        let request = BeginRequest { handle: handle.handle };
+        let Json(begun) = begin(State(pool), Extension(Passkeys::for_tests()), Json(request)).await.expect("begun");
+
+        let offered = begun.options["publicKey"]["pubKeyCredParams"].as_array().expect("algorithms");
+        let mut offered: Vec<i64> = offered.iter().map(|param| param["alg"].as_i64().unwrap()).collect();
+        offered.sort_unstable();
+        assert_eq!(offered, [-257, -7]);
     }
 
     async fn signs_in_with_the_password_alone(pool: &PgPool, account_id: Uuid) -> bool {

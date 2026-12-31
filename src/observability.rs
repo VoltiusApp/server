@@ -158,7 +158,7 @@ mod tests {
     async fn records_the_route_pattern_not_the_uri() {
         let h = test_handle();
         let app = Router::new()
-            .route("/t1/:id", get(ok_handler))
+            .route("/t1/{id}", get(ok_handler))
             .layer(from_fn(track_requests));
 
         let resp = app
@@ -175,7 +175,7 @@ mod tests {
         h.run_upkeep();
         let rendered = h.render();
         assert!(
-            rendered.contains("path=\"/t1/:id\""),
+            rendered.contains("path=\"/t1/{id}\""),
             "route pattern missing from:\n{rendered}"
         );
         assert!(

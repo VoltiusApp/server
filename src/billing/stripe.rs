@@ -610,7 +610,7 @@ pub(crate) mod tests {
             )
         }
         let app = Router::new()
-            .route("/*p", any(h))
+            .route("/{*p}", any(h))
             .with_state((cap.clone(), status, reply));
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
@@ -656,7 +656,7 @@ pub(crate) mod tests {
             }
         }
         let app = Router::new()
-            .route("/*p", any(h))
+            .route("/{*p}", any(h))
             .with_state((cap.clone(), Arc::new(routes)));
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();

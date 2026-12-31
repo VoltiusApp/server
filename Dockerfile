@@ -1,7 +1,7 @@
 # --- Builder Stage ---
 FROM rust:alpine AS builder
 WORKDIR /app
-RUN apk add --no-cache musl-dev pkgconfig openssl-dev openssl-libs-static
+RUN apk add --no-cache musl-dev
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY migrations ./migrations
@@ -14,7 +14,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 
 # --- Runtime Stage ---
-FROM alpine:3.23
+FROM alpine:3.25
 RUN apk add --no-cache ca-certificates openssl tzdata
 RUN addgroup -S appgroup && adduser -S appuser -G appgroup
 USER appuser

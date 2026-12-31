@@ -1404,7 +1404,7 @@ mod tests {
         let (arrived, wait) = tokio::sync::oneshot::channel();
         let first = Arc::new(Mutex::new(Some((first, arrived))));
         let app = Router::new().route(
-            "/*p",
+            "/{*p}",
             any(move || {
                 let (first, then) = (first.lock().unwrap().take(), then.clone());
                 async move {

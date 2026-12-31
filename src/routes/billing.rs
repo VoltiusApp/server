@@ -1201,7 +1201,7 @@ mod tests {
                 }),
             )
             .route(
-                "/v1/checkout/sessions/:id/expire",
+                "/v1/checkout/sessions/{id}/expire",
                 post(move |Path(id): Path<String>| async move {
                     seen.lock().unwrap().push(id);
                     "{}"

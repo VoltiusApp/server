@@ -94,15 +94,15 @@ fn signup_routes(
 fn enrollment_routes() -> Router<sqlx::PgPool> {
     Router::new()
         .route(
-            "/v1/teams/:team_id/enrollment-token",
+            "/v1/teams/{team_id}/enrollment-token",
             post(routes::team_enrollment::create_token)
                 .get(routes::team_enrollment::get_token)
                 .delete(routes::team_enrollment::revoke_token),
         )
         .route("/v1/enrollment/redeem", post(routes::team_enrollment::redeem))
-        .route("/v1/teams/:team_id/join-requests", get(routes::team_enrollment::list_requests))
-        .route("/v1/teams/:team_id/join-requests/:request_id/approve", post(routes::team_enrollment::approve))
-        .route("/v1/teams/:team_id/join-requests/:request_id/deny", post(routes::team_enrollment::deny))
+        .route("/v1/teams/{team_id}/join-requests", get(routes::team_enrollment::list_requests))
+        .route("/v1/teams/{team_id}/join-requests/{request_id}/approve", post(routes::team_enrollment::approve))
+        .route("/v1/teams/{team_id}/join-requests/{request_id}/deny", post(routes::team_enrollment::deny))
         .route_layer(middleware::from_fn(features::require_team_invites))
 }
 
@@ -447,7 +447,7 @@ async fn main() {
         .route("/v1/auth/login/2fa/passkey", post(routes::passkeys::sign_in))
         .route("/v1/auth/verify-email", post(routes::auth::verify_email))
         .route(
-            "/v1/invitations/:token",
+            "/v1/invitations/{token}",
             get(routes::invitations::get_invitation),
         )
         .layer(middleware::from_fn(rate_limit::auth_rate_limit))
@@ -489,7 +489,7 @@ async fn main() {
     // Invite — auth required + dedicated 20/hr limit (sends email)
     let invite_route = Router::new()
         .route(
-            "/v1/teams/:team_id/invite",
+            "/v1/teams/{team_id}/invite",
             post(routes::teams::invite_member),
         )
         .layer(middleware::from_fn(rate_limit::invite_rate_limit))
@@ -511,7 +511,7 @@ async fn main() {
     // Audit log — client self-reporting (CONNECT permission + rate limit by team_id)
     let audit_client = Router::new()
         .route(
-            "/v1/teams/:team_id/audit-logs/client",
+            "/v1/teams/{team_id}/audit-logs/client",
             axum::routing::post(routes::audit::report_client_event),
         )
         .layer(Extension(audit_client_limiter))
@@ -527,7 +527,7 @@ async fn main() {
         .route("/v1/auth/sessions", get(routes::auth::list_sessions))
         .route("/v1/auth/sessions/revoke-others", post(routes::auth::logout_all))
         .route("/v1/auth/sessions/revoke-all", post(routes::auth::logout_everywhere))
-        .route("/v1/auth/sessions/:id", delete(routes::auth::end_session))
+        .route("/v1/auth/sessions/{id}", delete(routes::auth::end_session))
         .route("/v1/auth/2fa/setup", post(routes::two_factor::setup))
         .route("/v1/auth/2fa/enable", post(routes::two_factor::enable))
         .route("/v1/auth/2fa/disable", post(routes::two_factor::disable))
@@ -536,7 +536,7 @@ async fn main() {
         .route("/v1/auth/2fa/passkeys/step-up", post(routes::passkeys::step_up))
         .route("/v1/auth/2fa/passkeys/register", post(routes::passkeys::register))
         .route("/v1/auth/2fa/passkeys/activate", post(routes::passkeys::activate))
-        .route("/v1/auth/2fa/passkeys/:id/remove", post(routes::passkeys::remove_passkey))
+        .route("/v1/auth/2fa/passkeys/{id}/remove", post(routes::passkeys::remove_passkey))
         .route(
             "/v1/auth/2fa/recovery-codes",
             post(routes::two_factor::regenerate_recovery_codes),
@@ -571,74 +571,74 @@ async fn main() {
         )
         .route("/v1/presence", get(routes::presence::get_online_teammates))
         .route(
-            "/v1/sync/blob/:device_id",
+            "/v1/sync/blob/{device_id}",
             delete(routes::sync::delete_blob),
         )
         // Teams — read routes open to all authed users
         .route("/v1/teams", get(routes::teams::list_teams))
         .route(
-            "/v1/teams/:team_id/members",
+            "/v1/teams/{team_id}/members",
             get(routes::teams::list_members),
         )
         .route(
-            "/v1/teams/:team_id/members",
+            "/v1/teams/{team_id}/members",
             post(routes::teams::add_member)
                 .layer(middleware::from_fn(features::require_team_invites)),
         )
-        .route("/v1/teams/:team_id", delete(routes::teams::delete_team).patch(routes::teams::rename_team))
-        .route("/v1/teams/:team_id/billing-owner", put(routes::team_ownership::transfer_billing_owner))
+        .route("/v1/teams/{team_id}", delete(routes::teams::delete_team).patch(routes::teams::rename_team))
+        .route("/v1/teams/{team_id}/billing-owner", put(routes::team_ownership::transfer_billing_owner))
         .merge(enrollment_routes())
         .route("/v1/enrollment/requests", get(routes::team_enrollment::my_requests))
         .route(
-            "/v1/teams/:team_id/lock-policy",
+            "/v1/teams/{team_id}/lock-policy",
             put(routes::team_lock_policy::set_lock_policy).delete(routes::team_lock_policy::clear_lock_policy),
         )
         .route(
-            "/v1/teams/:team_id/policy",
+            "/v1/teams/{team_id}/policy",
             get(routes::team_policy::get_policy)
                 .put(routes::team_policy::put_policy)
                 .delete(routes::team_policy::delete_policy),
         )
         .route(
-            "/v1/teams/:team_id/members/:user_id",
+            "/v1/teams/{team_id}/members/{user_id}",
             delete(routes::teams::remove_member),
         )
         .route(
-            "/v1/teams/:team_id/members/:user_id/roles",
+            "/v1/teams/{team_id}/members/{user_id}/roles",
             get(routes::teams::list_member_roles),
         )
         .route(
-            "/v1/teams/:team_id/members/:user_id/roles",
+            "/v1/teams/{team_id}/members/{user_id}/roles",
             post(routes::teams::assign_member_role),
         )
         .route(
-            "/v1/teams/:team_id/members/:user_id/roles/:role_id",
+            "/v1/teams/{team_id}/members/{user_id}/roles/{role_id}",
             delete(routes::teams::remove_member_role),
         )
         .route(
-            "/v1/teams/:team_id/members/:user_id/permissions",
+            "/v1/teams/{team_id}/members/{user_id}/permissions",
             put(routes::teams::set_member_permissions),
         )
         .route(
-            "/v1/teams/:team_id/members/:user_id/name",
+            "/v1/teams/{team_id}/members/{user_id}/name",
             put(routes::member_names::set_member_name),
         )
         .route("/v1/users/search", get(routes::teams::search_users))
         .route(
-            "/v1/users/:user_id/public-key",
+            "/v1/users/{user_id}/public-key",
             get(routes::users::get_user_public_key),
         )
         // Team invitations (invite POST is on invite_route with stricter rate limit)
         .route(
-            "/v1/teams/:team_id/pending-invitations",
+            "/v1/teams/{team_id}/pending-invitations",
             get(routes::teams::list_pending_invitations),
         )
         .route(
-            "/v1/teams/:team_id/pending-invitations/:inv_id",
+            "/v1/teams/{team_id}/pending-invitations/{inv_id}",
             delete(routes::teams::revoke_pending_invitation),
         )
         .route(
-            "/v1/invitations/:token/accept",
+            "/v1/invitations/{token}/accept",
             post(routes::invitations::accept_invitation),
         )
         // In-app pending invitation consent flow
@@ -647,11 +647,11 @@ async fn main() {
             get(routes::invitations::list_my_pending_invitations),
         )
         .route(
-            "/v1/my/pending-invitations/:inv_id/accept",
+            "/v1/my/pending-invitations/{inv_id}/accept",
             post(routes::invitations::accept_my_pending_invitation),
         )
         .route(
-            "/v1/my/pending-invitations/:inv_id",
+            "/v1/my/pending-invitations/{inv_id}",
             delete(routes::invitations::decline_my_pending_invitation),
         )
         .route(
@@ -659,153 +659,153 @@ async fn main() {
             get(routes::member_identity_picks::list_picks),
         )
         .route(
-            "/v1/my/identity-picks/objects/:object_id",
+            "/v1/my/identity-picks/objects/{object_id}",
             put(routes::member_identity_picks::put_object_pick),
         )
         .route(
-            "/v1/my/identity-picks/objects/:object_id",
+            "/v1/my/identity-picks/objects/{object_id}",
             delete(routes::member_identity_picks::delete_object_pick),
         )
         .route(
-            "/v1/my/identity-picks/teams/:team_id",
+            "/v1/my/identity-picks/teams/{team_id}",
             put(routes::member_identity_picks::put_team_default),
         )
         .route(
-            "/v1/my/identity-picks/teams/:team_id",
+            "/v1/my/identity-picks/teams/{team_id}",
             delete(routes::member_identity_picks::delete_team_default),
         )
         // Custom roles
-        .route("/v1/teams/:team_id/roles", get(routes::teams::list_roles))
-        .route("/v1/teams/:team_id/roles", post(routes::teams::create_role))
+        .route("/v1/teams/{team_id}/roles", get(routes::teams::list_roles))
+        .route("/v1/teams/{team_id}/roles", post(routes::teams::create_role))
         .route(
-            "/v1/teams/:team_id/roles/:role_id",
+            "/v1/teams/{team_id}/roles/{role_id}",
             patch(routes::teams::update_role),
         )
         .route(
-            "/v1/teams/:team_id/roles/:role_id",
+            "/v1/teams/{team_id}/roles/{role_id}",
             delete(routes::teams::delete_role),
         )
         // Team join grants (link-borne membership; never vault access)
         .route(
-            "/v1/teams/:team_id/grants",
+            "/v1/teams/{team_id}/grants",
             post(routes::team_grants::create_grant)
                 .layer(middleware::from_fn(features::require_team_invites)),
         )
         .route(
-            "/v1/teams/:team_id/grants",
+            "/v1/teams/{team_id}/grants",
             get(routes::team_grants::list_grants),
         )
         .route(
-            "/v1/teams/:team_id/grants/:grant_id",
+            "/v1/teams/{team_id}/grants/{grant_id}",
             delete(routes::team_grants::revoke_grant),
         )
         .route(
-            "/v1/grants/:grant_id/preview",
+            "/v1/grants/{grant_id}/preview",
             post(routes::team_grants::preview_grant),
         )
         .route(
-            "/v1/grants/:grant_id/redeem",
+            "/v1/grants/{grant_id}/redeem",
             post(routes::team_grants::redeem_grant),
         )
         // Team vault sync
         .route(
-            "/v1/teams/:team_id/vault-key",
+            "/v1/teams/{team_id}/vault-key",
             get(routes::team_sync::get_my_vault_key),
         )
         .route(
-            "/v1/teams/:team_id/vault-key/holders",
+            "/v1/teams/{team_id}/vault-key/holders",
             get(routes::team_sync::get_vault_key_holders),
         )
         .route(
-            "/v1/teams/:team_id/vault-key/:version",
+            "/v1/teams/{team_id}/vault-key/{version}",
             get(routes::team_sync::get_vault_key_at_version),
         )
         .route(
-            "/v1/teams/:team_id/vault-key/rotation-status",
+            "/v1/teams/{team_id}/vault-key/rotation-status",
             get(routes::team_sync::get_rotation_status),
         )
         .route(
-            "/v1/teams/:team_id/vault-key/stale-items",
+            "/v1/teams/{team_id}/vault-key/stale-items",
             get(routes::team_sync::get_stale_items),
         )
         .route(
-            "/v1/teams/:team_id/vault-key",
+            "/v1/teams/{team_id}/vault-key",
             put(routes::team_sync::put_vault_keys),
         )
         .route(
-            "/v1/teams/:team_id/vault-key/rotate",
+            "/v1/teams/{team_id}/vault-key/rotate",
             post(routes::team_sync::rotate_vault_key),
         )
         .route(
-            "/v1/teams/:team_id/sync-blob",
+            "/v1/teams/{team_id}/sync-blob",
             get(routes::team_sync::get_team_blob),
         )
         .route(
-            "/v1/teams/:team_id/sync-blob",
+            "/v1/teams/{team_id}/sync-blob",
             put(routes::team_sync::put_team_blob),
         )
         .route(
-            "/v1/teams/:team_id/objects",
+            "/v1/teams/{team_id}/objects",
             get(routes::team_objects::list_objects),
         )
         .route(
-            "/v1/teams/:team_id/objects",
+            "/v1/teams/{team_id}/objects",
             put(routes::team_objects::upsert_object),
         )
         .route(
-            "/v1/teams/:team_id/objects/:object_id",
+            "/v1/teams/{team_id}/objects/{object_id}",
             delete(routes::team_objects::delete_object),
         )
         .route(
-            "/v1/teams/:team_id/objects/reencrypt",
+            "/v1/teams/{team_id}/objects/reencrypt",
             put(routes::team_objects::reencrypt_objects),
         )
         .route(
-            "/v1/teams/:team_id/object_prefs",
+            "/v1/teams/{team_id}/object_prefs",
             get(routes::team_object_prefs::list_object_prefs),
         )
         .route(
-            "/v1/teams/:team_id/object_prefs/:object_id",
+            "/v1/teams/{team_id}/object_prefs/{object_id}",
             put(routes::team_object_prefs::upsert_object_pref),
         )
         .route(
-            "/v1/teams/:team_id/object_prefs/:object_id",
+            "/v1/teams/{team_id}/object_prefs/{object_id}",
             delete(routes::team_object_prefs::delete_object_pref),
         )
         .route(
-            "/v1/teams/:team_id/secrets",
+            "/v1/teams/{team_id}/secrets",
             get(routes::team_objects::list_secrets),
         )
         .route(
-            "/v1/teams/:team_id/secrets",
+            "/v1/teams/{team_id}/secrets",
             put(routes::team_objects::upsert_secret),
         )
         .route(
-            "/v1/teams/:team_id/secrets/:secret_id",
+            "/v1/teams/{team_id}/secrets/{secret_id}",
             delete(routes::team_objects::delete_secret),
         )
         .route(
-            "/v1/teams/:team_id/secrets/reencrypt",
+            "/v1/teams/{team_id}/secrets/reencrypt",
             put(routes::team_objects::reencrypt_secrets),
         )
         .route(
-            "/v1/teams/:team_id/rule-sets",
+            "/v1/teams/{team_id}/rule-sets",
             post(routes::team_rule_sets::create_rule_set),
         )
         .route(
-            "/v1/teams/:team_id/permissions/preview",
+            "/v1/teams/{team_id}/permissions/preview",
             post(routes::team_permission_preview::preview_permissions),
         )
         .route(
-            "/v1/teams/:team_id/rule-sets/:set_id",
+            "/v1/teams/{team_id}/rule-sets/{set_id}",
             get(routes::team_rule_sets::get_rule_set),
         )
         .route(
-            "/v1/teams/:team_id/rule-sets/:set_id",
+            "/v1/teams/{team_id}/rule-sets/{set_id}",
             put(routes::team_rule_sets::put_rule_set),
         )
         .route(
-            "/v1/teams/:team_id/rule-sets/:set_id/copy",
+            "/v1/teams/{team_id}/rule-sets/{set_id}/copy",
             post(routes::team_rule_sets::copy_rule_set),
         )
         // Terminal sessions (REST) — Pro-gated at handler level via claims
@@ -825,37 +825,37 @@ async fn main() {
             post(routes::session_codes::redeem_code),
         )
         .route(
-            "/v1/terminal-sessions/:id/code",
+            "/v1/terminal-sessions/{id}/code",
             post(routes::session_codes::create_code),
         )
         .route(
-            "/v1/terminal-sessions/:id/my-key",
+            "/v1/terminal-sessions/{id}/my-key",
             get(routes::terminal::get_my_session_key),
         )
         .route(
-            "/v1/terminal-sessions/:id",
+            "/v1/terminal-sessions/{id}",
             delete(routes::terminal::end_session),
         )
         .route(
-            "/v1/terminal-sessions/:id/invitees",
+            "/v1/terminal-sessions/{id}/invitees",
             post(routes::terminal::invite_to_session),
         )
-        // Registered before .../:user_id so the literal "me" wins the match.
+        // Registered before .../{user_id} so the literal "me" wins the match.
         .route(
-            "/v1/terminal-sessions/:id/invitees/me",
+            "/v1/terminal-sessions/{id}/invitees/me",
             delete(routes::terminal::decline_invite),
         )
         .route(
-            "/v1/terminal-sessions/:id/invitees/:user_id",
+            "/v1/terminal-sessions/{id}/invitees/{user_id}",
             delete(routes::terminal::uninvite),
         )
         // Audit logs — read + export (VIEW_AUDIT_LOG enforced in handler)
         .route(
-            "/v1/teams/:team_id/audit-logs",
+            "/v1/teams/{team_id}/audit-logs",
             get(routes::audit::list_audit_logs),
         )
         .route(
-            "/v1/teams/:team_id/audit-logs/export",
+            "/v1/teams/{team_id}/audit-logs/export",
             get(routes::audit::export_audit_logs),
         )
         // Billing
@@ -938,50 +938,50 @@ async fn main() {
             get(routes::admin::export_users_csv),
         )
         .route("/v1/admin/users", get(routes::admin::list_users))
-        .route("/v1/admin/users/:id", get(routes::admin::get_user))
-        .route("/v1/admin/users/:id", patch(routes::admin::patch_user))
-        .route("/v1/admin/users/:id", delete(routes::admin::delete_user))
+        .route("/v1/admin/users/{id}", get(routes::admin::get_user))
+        .route("/v1/admin/users/{id}", patch(routes::admin::patch_user))
+        .route("/v1/admin/users/{id}", delete(routes::admin::delete_user))
         .route(
-            "/v1/admin/users/:id/restore",
+            "/v1/admin/users/{id}/restore",
             post(routes::admin::restore_user),
         )
-        .route("/v1/admin/users/:id/ban", post(routes::admin::ban_user))
-        .route("/v1/admin/users/:id/handle", put(routes::admin::set_user_handle))
+        .route("/v1/admin/users/{id}/ban", post(routes::admin::ban_user))
+        .route("/v1/admin/users/{id}/handle", put(routes::admin::set_user_handle))
         .route("/v1/admin/handles/derive", post(routes::admin::derive_handles))
-        .route("/v1/admin/users/:id/unban", post(routes::admin::unban_user))
+        .route("/v1/admin/users/{id}/unban", post(routes::admin::unban_user))
         .route(
-            "/v1/admin/users/:id/2fa/clear",
+            "/v1/admin/users/{id}/2fa/clear",
             post(routes::admin::clear_two_factor),
         )
         .route(
-            "/v1/admin/users/:id/extend-trial",
+            "/v1/admin/users/{id}/extend-trial",
             post(routes::admin::extend_trial),
         )
         .route(
-            "/v1/admin/users/:id/devices",
+            "/v1/admin/users/{id}/devices",
             get(routes::admin::list_devices),
         )
-        .route("/v1/admin/users/:id/flags", get(routes::admin::list_flags))
+        .route("/v1/admin/users/{id}/flags", get(routes::admin::list_flags))
         .route(
-            "/v1/admin/users/:id/flags/:flag",
+            "/v1/admin/users/{id}/flags/{flag}",
             put(routes::admin::set_flag),
         )
         .route(
-            "/v1/admin/users/:id/churn",
+            "/v1/admin/users/{id}/churn",
             get(routes::admin::list_user_churn),
         )
         .route("/v1/admin/audit-log", get(routes::admin::list_audit_log))
         .route("/v1/admin/audit-log/facets", get(routes::admin::audit_log_facets))
         .route("/v1/admin/teams", get(routes::admin_teams::list_teams))
-        .route("/v1/admin/teams/:id", get(routes::admin_teams::get_team))
-        .route("/v1/admin/users/:id/teams", get(routes::admin_teams::list_user_teams))
-        .route("/v1/admin/users/:id/sessions", get(routes::admin::list_user_sessions))
+        .route("/v1/admin/teams/{id}", get(routes::admin_teams::get_team))
+        .route("/v1/admin/users/{id}/teams", get(routes::admin_teams::list_user_teams))
+        .route("/v1/admin/users/{id}/sessions", get(routes::admin::list_user_sessions))
         .route(
-            "/v1/admin/users/:id/sessions/end-all",
+            "/v1/admin/users/{id}/sessions/end-all",
             post(routes::admin::end_all_user_sessions),
         )
         .route(
-            "/v1/admin/users/:id/sessions/:session_id",
+            "/v1/admin/users/{id}/sessions/{session_id}",
             delete(routes::admin::end_user_session),
         )
         .route(
@@ -989,15 +989,15 @@ async fn main() {
             get(routes::admin_terminal::list_terminal_sessions),
         )
         .route(
-            "/v1/admin/terminal-sessions/:id",
+            "/v1/admin/terminal-sessions/{id}",
             delete(routes::admin_terminal::end_terminal_session),
         )
         .route("/v1/admin/email/undeliverable", get(routes::admin::list_undeliverable))
         .route(
-            "/v1/admin/users/:id/resend-verification",
+            "/v1/admin/users/{id}/resend-verification",
             post(routes::admin::resend_verification),
         )
-        .route("/v1/admin/users/:id/security", get(routes::admin::get_user_security))
+        .route("/v1/admin/users/{id}/security", get(routes::admin::get_user_security))
         .route("/v1/admin/churn", get(routes::admin::list_churn))
         .route("/v1/admin/presence", get(routes::admin::get_presence))
         .route("/v1/admin/instances", get(routes::admin::list_instances))
