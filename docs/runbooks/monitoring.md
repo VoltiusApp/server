@@ -45,7 +45,7 @@ Output is Prometheus text exposition (`text/plain; version=0.0.4`).
 Every metric also carries the `server_instance` label described above (not `instance`, which
 Prometheus sets to the scrape target).
 
-`path` is the route pattern (`/v1/users/:id`), never the raw request URI — user and object ids
+`path` is the route pattern (`/v1/users/{id}`), never the raw request URI — user and object ids
 never become label values (`src/observability.rs`). `method` is similarly collapsed to the known
 HTTP verbs plus `<other>`, since a client can send an arbitrary token as its request method.
 
@@ -53,7 +53,7 @@ The busiest `path` will be `/health`, not real traffic: the container healthchec
 (`compose.prod.yml`), roughly 17k requests/day, against roughly 4k/day of actual traffic at the
 current ~0.05 req/s.
 
-For the WebSocket and SSE routes (e.g. `/v1/terminal-sessions/:id/ws`), `voltius_http_request_duration_seconds`
+For the WebSocket and SSE routes (e.g. `/v1/terminal-sessions/{id}/ws`), `voltius_http_request_duration_seconds`
 times the handshake/upgrade, not the connection's lifetime — `next.run(req).await` returns once the
 response head is ready, before the socket does any further work — and `voltius_http_requests_total`
 counts connections opened, not messages carried. A sub-millisecond p99 on a websocket route means the
