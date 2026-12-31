@@ -59,6 +59,9 @@ response head is ready, before the socket does any further work — and `voltius
 counts connections opened, not messages carried. A sub-millisecond p99 on a websocket route means the
 upgrade was fast, not that the session was short.
 
+`/v1/auth/external/approvals/{id}/wait` is the opposite: a long poll that answers after up to 20 s when
+nothing happens, so its latency says how long people take, not how slow the server is.
+
 All of these are counters and gauges since **process start**: nothing scrapes them on a schedule,
 so a `curl` five minutes after a restart shows five minutes of traffic, not history. There is no
 dashboard. Reading `/metrics` is for an investigation already underway, not for noticing one.

@@ -11,11 +11,13 @@ use tracing::info;
 use uuid::Uuid;
 
 use crate::auth::AuthUser;
+use crate::device_approvals;
 use crate::external_auth::{self, db_failure, Callback, ExternalAuth};
 use crate::passkeys::ReturnTo;
 use crate::routes::auth::require_auth_key;
 use crate::routes::two_factor::StepUpRequest;
 use crate::routes::ApiError;
+use crate::sync_notifier::SyncNotifier;
 use crate::two_factor::{self, Refusal, SeedCipher};
 
 #[derive(Deserialize)]
@@ -78,7 +80,7 @@ pub struct FinishRequest {
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum Finished {
     /// The provider account is linked: signing in still takes the password, the recovery key or an approval.
-    Known { email: String, account_id: Uuid },
+    Known { email: String, account_id: Uuid, ticket: String },
     New { email: String, ticket: String },
     /// `can_release`: nobody ever proved the address there and the provider just did, so registering may take it back.
     EmailTaken { email: String, account_id: Uuid, can_release: bool, ticket: String },
@@ -117,7 +119,7 @@ pub async fn finish(State(pool): State<PgPool>, Json(body): Json<FinishRequest>)
             .execute(&mut *tx)
             .await
             .map_err(db_failure)?;
-            Finished::Known { email, account_id }
+            Finished::Known { email, account_id, ticket }
         }
         Some((email, account_id, _, _, verified, false)) => {
             Finished::EmailTaken { email, account_id, can_release: identity.owns_email && !verified, ticket }
@@ -187,23 +189,32 @@ pub async fn link(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Also drops an open device approval: it may come from the provider account being removed.
+pub(crate) async fn remove(pool: &PgPool, user_id: Uuid, provider: &str) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let removed = sqlx::query("DELETE FROM user_external_identities WHERE user_id = $1 AND provider = $2")
+        .bind(user_id)
+        .bind(provider)
+        .execute(&mut *tx)
+        .await?;
+    device_approvals::withdraw(&mut tx, user_id).await?;
+    tx.commit().await?;
+    Ok(removed.rows_affected() == 1)
+}
+
 pub async fn unlink(
     State(pool): State<PgPool>,
     Extension(auth): Extension<AuthUser>,
+    Extension(notifier): Extension<SyncNotifier>,
     Extension(cipher): Extension<SeedCipher>,
     Path(provider): Path<String>,
     Json(body): Json<StepUpRequest>,
 ) -> Result<StatusCode, Response> {
     step_up(&pool, &cipher, auth.0, &body).await.map_err(IntoResponse::into_response)?;
-    let removed = sqlx::query("DELETE FROM user_external_identities WHERE user_id = $1 AND provider = $2")
-        .bind(auth.0)
-        .bind(&provider)
-        .execute(&pool)
-        .await
-        .map_err(|e| db_failure(e).into_response())?;
-    if removed.rows_affected() == 0 {
+    if !remove(&pool, auth.0, &provider).await.map_err(|e| db_failure(e).into_response())? {
         return Err(StatusCode::NOT_FOUND.into_response());
     }
+    notifier.notify_device_approval_changed(auth.0);
     info!(user_id = %auth.0, provider, "Unlinked a sign-in provider");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -303,7 +314,7 @@ mod tests {
 
     fn ticket(finished: Finished) -> String {
         match finished {
-            Finished::New { ticket, .. } | Finished::EmailTaken { ticket, .. } => ticket,
+            Finished::Known { ticket, .. } | Finished::New { ticket, .. } | Finished::EmailTaken { ticket, .. } => ticket,
             other => panic!("no ticket in {other:?}"),
         }
     }
@@ -376,7 +387,7 @@ mod tests {
 
         let step_up = || Json(step_up_request("key", SecondFactorProof::default()));
         let unlink = || {
-            unlink(State(pool.clone()), Extension(AuthUser(user_id)), Extension(SeedCipher::for_tests()), Path("github".into()), step_up())
+            unlink(State(pool.clone()), Extension(AuthUser(user_id)), Extension(SyncNotifier::new()), Extension(SeedCipher::for_tests()), Path("github".into()), step_up())
         };
         assert_eq!(unlink().await.unwrap(), StatusCode::NO_CONTENT);
         assert_eq!(unlink().await.unwrap_err().status(), StatusCode::NOT_FOUND);
@@ -452,6 +463,7 @@ mod tests {
             unlink(
                 State(pool.clone()),
                 Extension(AuthUser(user.uid)),
+                Extension(SyncNotifier::new()),
                 Extension(SeedCipher::for_tests()),
                 Path("github".into()),
                 Json(step_up_request(AUTH_KEY, proof)),

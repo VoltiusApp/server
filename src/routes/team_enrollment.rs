@@ -1113,6 +1113,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_provider_account_that_belongs_to_someone_is_a_conflict() {
+        let _billing = BillingMode::self_hosted();
+        let pool = test_pool_or_skip!();
+        let app = signup_app(&pool, Features::open(), 5);
+        let taken = crate::external_auth::seed_ticket(&pool, &fresh_email("ext.test"), true).await;
+        assert_eq!(register_with_provider(&app, &taken, json!({})).await.0, StatusCode::CREATED);
+        let email = fresh_email("ext.test");
+        let again = crate::external_auth::seed_ticket(&pool, &email, true).await;
+        sqlx::query(
+            "UPDATE external_sign_ins SET subject = (SELECT subject FROM external_sign_ins WHERE ticket_hash = $1)
+             WHERE ticket_hash = $2",
+        )
+        .bind(crate::passkeys::digest(&taken))
+        .bind(crate::passkeys::digest(&again))
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(register_with_provider(&app, &again, json!({})).await.0, StatusCode::CONFLICT);
+        assert!(!app.user_exists(&email).await);
+    }
+
+    #[tokio::test]
     async fn a_provider_does_not_open_closed_registration() {
         let _billing = BillingMode::self_hosted();
         let pool = test_pool_or_skip!();

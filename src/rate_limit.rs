@@ -534,6 +534,9 @@ pub struct EnrollmentRegisterLimiter(pub RateLimiter<Uuid>);
 #[derive(Clone)]
 pub struct ResendVerificationRateLimiter(pub RateLimiter<Uuid>);
 
+#[derive(Clone)]
+pub struct DeviceApprovalRateLimiter(pub RateLimiter<Uuid>);
+
 pub async fn check_budget<K: Eq + Hash + Send + std::fmt::Display + 'static>(
     limiter: &RateLimiter<K>,
     key: K,

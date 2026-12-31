@@ -3,6 +3,7 @@ mod auth;
 mod billing;
 mod body_drain;
 mod db;
+mod device_approvals;
 mod email;
 mod enrollment;
 mod entitlement;
@@ -50,7 +51,7 @@ use axum::{
     Extension, Router,
 };
 use rate_limit::{
-    EnrollmentPolicyLimiter, EnrollmentRedeemRateLimiter, EnrollmentRegisterLimiter, EnrollmentResolveLimiter, GrantMintRateLimiter, GrantRedeemRateLimiter, InviteRateLimiter, KnockRateLimiter, RateLimiter,
+    DeviceApprovalRateLimiter, EnrollmentPolicyLimiter, EnrollmentRedeemRateLimiter, EnrollmentRegisterLimiter, EnrollmentResolveLimiter, GrantMintRateLimiter, GrantRedeemRateLimiter, InviteRateLimiter, KnockRateLimiter, RateLimiter,
     RedeemRateLimiter, RegisterRateLimiter, ResendVerificationRateLimiter, SearchRateLimiter, SessionCodeRateLimiter,
     SyncRateLimiter, WaitlistRateLimiter,
 };
@@ -306,6 +307,12 @@ async fn main() {
                     }
                 })
                 .await;
+                jobs::exclusive(&pool, jobs::Job::SignIns, || async {
+                    if let Err(e) = device_approvals::sweep(&pool).await {
+                        tracing::error!(error = %e, "Expired sign-in sweep failed");
+                    }
+                })
+                .await;
                 jobs::exclusive(&pool, jobs::Job::Instances, || async {
                     match instances::sweep_expired(&pool).await {
                         Ok(0) => {}
@@ -472,12 +479,19 @@ async fn main() {
         .route("/v1/auth/passkey/finish", post(routes::passkeys::finish))
         .layer(middleware::from_fn(rate_limit::auth_rate_limit))
         .layer(Extension(beside_sign_in("auth_passkey")));
+    let device_approval_limiter = DeviceApprovalRateLimiter(hourly(10.into(), "device_approval"));
     let external_sign_in = Router::new()
         .route("/v1/auth/external/start", post(routes::external_auth::start))
         .route("/v1/auth/external/callback", get(routes::external_auth::callback))
         .route("/v1/auth/external/finish", post(routes::external_auth::finish))
+        .route("/v1/auth/external/approvals", post(routes::device_approvals::open))
+        .route("/v1/auth/external/approvals/{id}/wait", post(routes::device_approvals::wait))
+        .route("/v1/auth/external/approvals/{id}/reveal", post(routes::device_approvals::reveal))
+        .route("/v1/auth/external/approvals/{id}/cancel", post(routes::device_approvals::cancel))
         .layer(middleware::from_fn(rate_limit::auth_rate_limit))
-        .layer(Extension(beside_sign_in("auth_external")));
+        .layer(Extension(beside_sign_in("auth_external")))
+        .layer(Extension(device_approval_limiter))
+        .layer(Extension(drain.clone()));
 
     let waitlist = Router::new()
         .route(
@@ -540,6 +554,8 @@ async fn main() {
         .route("/v1/auth/external", get(routes::external_auth::list))
         .route("/v1/auth/external/link", post(routes::external_auth::link))
         .route("/v1/auth/external/{provider}/unlink", post(routes::external_auth::unlink))
+        .route("/v1/auth/approvals", get(routes::device_approvals::pending))
+        .route("/v1/auth/approvals/{id}", post(routes::device_approvals::reply))
         .route("/v1/auth/2fa/setup", post(routes::two_factor::setup))
         .route("/v1/auth/2fa/enable", post(routes::two_factor::enable))
         .route("/v1/auth/2fa/disable", post(routes::two_factor::disable))

@@ -209,8 +209,6 @@ impl ExternalAuth {
         if !hashed || return_to == ReturnTo::Inline || !return_to.acceptable() {
             return Err(StatusCode::BAD_REQUEST.into());
         }
-        sqlx::query("DELETE FROM external_sign_ins WHERE expires_at < now()").execute(pool).await.map_err(db_failure)?;
-
         let (state, verifier, nonce) = (mint_secret(), mint_secret(), mint_secret());
         sqlx::query(
             "INSERT INTO external_sign_ins

@@ -19,11 +19,16 @@ pub struct Device {
     pub client: Option<String>,
 }
 
-fn label(value: &Option<String>, max: usize) -> Option<String> {
+/// Zero-width and direction characters, which can make a name read as something else.
+fn is_invisible(c: char) -> bool {
+    matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
+}
+
+pub(crate) fn label(value: &Option<String>, max: usize) -> Option<String> {
     let cleaned: String = value
         .as_deref()?
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !is_invisible(*c))
         .take(max)
         .collect();
     let trimmed = cleaned.trim();
