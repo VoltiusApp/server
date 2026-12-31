@@ -156,7 +156,25 @@ fn auth_response(
         seat_team: tier.seat_team,
         trial_ends_at: tier.trial_ends_at,
         wrapped_user_secrets,
+        external_linked: None,
     })
+}
+
+/// A finished sign-in. A provider that cannot be connected is only reported: it must not undo the sign-in.
+async fn finish_sign_in(
+    pool: &PgPool,
+    user_id: Uuid,
+    tier: TierInfo,
+    wrapped_user_secrets: Option<String>,
+    device: &Device,
+    external_ticket: Option<&str>,
+) -> Result<AuthResponse, StatusCode> {
+    let session = sign_in_response(pool, user_id, tier, wrapped_user_secrets, device).await?;
+    let external_linked = match external_ticket {
+        Some(ticket) => Some(crate::external_auth::link(pool, ticket, user_id).await.is_ok()),
+        None => None,
+    };
+    Ok(AuthResponse { external_linked, ..session })
 }
 
 #[derive(Serialize)]
@@ -370,6 +388,9 @@ pub struct AuthResponse {
     pub seat_team: Option<SeatTeam>,
     pub trial_ends_at: Option<i64>,
     pub wrapped_user_secrets: Option<String>,
+    /// Only when the sign-in brought a provider ticket: whether that provider is now connected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_linked: Option<bool>,
 }
 
 struct NewUser<'a> {
@@ -721,6 +742,16 @@ pub struct LoginRequest {
     pub auth_key: String,
     #[serde(default)]
     pub device: Device,
+    /// Connected only by a complete sign-in: with a second factor owed, it goes with that step instead.
+    #[serde(default)]
+    pub external_ticket: Option<String>,
+}
+
+#[cfg(test)]
+impl LoginRequest {
+    pub fn for_tests(account_id: Uuid, auth_key: &str) -> Self {
+        Self { account_id, auth_key: auth_key.to_string(), device: Device::default(), external_ticket: None }
+    }
 }
 
 #[derive(Serialize)]
@@ -804,7 +835,8 @@ pub async fn login(
 
     info!(user_id = %user_id, tier = %tier.tier, "User logged in");
 
-    Ok(LoginOutcome::Session(sign_in_response(&pool, user_id, tier, wrapped_user_secrets, &body.device).await?))
+    let ticket = body.external_ticket.as_deref();
+    Ok(LoginOutcome::Session(finish_sign_in(&pool, user_id, tier, wrapped_user_secrets, &body.device, ticket).await?))
 }
 
 #[derive(Deserialize)]
@@ -812,6 +844,8 @@ pub struct SecondFactorLoginRequest {
     pub pending_token: String,
     #[serde(default)]
     pub device: Device,
+    #[serde(default)]
+    pub external_ticket: Option<String>,
     #[serde(flatten)]
     pub proof: SecondFactorProof,
 }
@@ -861,7 +895,8 @@ pub async fn login_second_factor(
 
     info!(user_id = %user_id, tier = %tier.tier, "User logged in with second factor");
 
-    Ok(Json(sign_in_response(&pool, user_id, tier, wrapped_user_secrets, &body.device).await?))
+    let ticket = body.external_ticket.as_deref();
+    Ok(Json(finish_sign_in(&pool, user_id, tier, wrapped_user_secrets, &body.device, ticket).await?))
 }
 
 // ─── Refresh ─────────────────────────────────────────────────────────────────
@@ -1905,9 +1940,8 @@ mod handler_tests {
             Extension(SeedCipher::for_tests()),
             Extension(Passkeys::for_tests()),
             Json(LoginRequest {
-                account_id,
-                auth_key: auth_key.to_string(),
                 device: Device { name: Some("laptop".into()), platform: Some("linux".into()), client: Some("app".into()) },
+                ..LoginRequest::for_tests(account_id, auth_key)
             }),
         )
         .await?;

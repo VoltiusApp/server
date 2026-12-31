@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::{types::Json, PgConnection, PgPool};
-use tracing::{error, warn};
+use tracing::{error, info, warn};
 use url::Url;
 use uuid::Uuid;
 
@@ -406,6 +406,26 @@ pub async fn attach(conn: &mut PgConnection, ticket: &str, user_id: Uuid) -> Res
         .bind(&identity.email)
         .execute(conn)
         .await?;
+    Ok(())
+}
+
+/// `attach` for an account that already exists; the caller has checked the password and the second factor.
+pub async fn link(pool: &PgPool, ticket: &str, user_id: Uuid) -> Result<(), ApiError> {
+    let failed = |err: sqlx::Error| match err {
+        sqlx::Error::RowNotFound => expired(),
+        sqlx::Error::Database(e) if e.is_unique_violation() => {
+            let already_linked = e.constraint() == Some("user_external_identities_user_id_provider_key");
+            ApiError::coded(
+                StatusCode::CONFLICT,
+                if already_linked { "EXTERNAL_PROVIDER_ALREADY_LINKED" } else { "EXTERNAL_ACCOUNT_IN_USE" },
+            )
+        }
+        other => db_failure(other),
+    };
+    let mut tx = pool.begin().await.map_err(db_failure)?;
+    attach(&mut tx, ticket, user_id).await.map_err(failed)?;
+    tx.commit().await.map_err(db_failure)?;
+    info!(user_id = %user_id, "Linked a sign-in provider");
     Ok(())
 }
 

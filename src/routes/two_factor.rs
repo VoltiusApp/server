@@ -345,7 +345,7 @@ pub(crate) mod tests {
             State(pool.clone()),
             Extension(cipher),
             Extension(Passkeys::for_tests()),
-            Json(LoginRequest { account_id, auth_key: AUTH_KEY.to_string(), device: Default::default() }),
+            Json(LoginRequest::for_tests(account_id, AUTH_KEY)),
         )
         .await
         .expect("password accepted");
@@ -361,13 +361,19 @@ pub(crate) mod tests {
         pending_token: &str,
         proof: SecondFactorProof,
     ) -> Result<crate::routes::auth::AuthResponse, Refusal> {
-        login_second_factor(
-            State(pool.clone()),
-            Extension(cipher),
-            Json(SecondFactorLoginRequest { pending_token: pending_token.to_string(), device: Default::default(), proof }),
-        )
-        .await
-        .map(|Json(r)| r)
+        finish_linking(pool, cipher, pending_token, proof, None).await
+    }
+
+    pub(crate) async fn finish_linking(
+        pool: &PgPool,
+        cipher: SeedCipher,
+        pending_token: &str,
+        proof: SecondFactorProof,
+        external_ticket: Option<String>,
+    ) -> Result<crate::routes::auth::AuthResponse, Refusal> {
+        let pending_token = pending_token.to_string();
+        let request = SecondFactorLoginRequest { pending_token, device: Default::default(), external_ticket, proof };
+        login_second_factor(State(pool.clone()), Extension(cipher), Json(request)).await.map(|Json(r)| r)
     }
 
     pub(crate) async fn finish(
@@ -536,7 +542,7 @@ pub(crate) mod tests {
             State(pool.clone()),
             Extension(SeedCipher::for_tests()),
             Extension(Passkeys::for_tests()),
-            Json(LoginRequest { account_id: user.account_id, auth_key: AUTH_KEY.to_string(), device: Default::default() }),
+            Json(LoginRequest::for_tests(user.account_id, AUTH_KEY)),
         )
         .await
         .expect("login ok");
@@ -674,7 +680,7 @@ pub(crate) mod tests {
             State(pool.clone()),
             Extension(SeedCipher::for_tests()),
             Extension(Passkeys::for_tests()),
-            Json(LoginRequest { account_id: user.account_id, auth_key: AUTH_KEY.to_string(), device: Default::default() }),
+            Json(LoginRequest::for_tests(user.account_id, AUTH_KEY)),
         )
         .await
         .expect("login ok");

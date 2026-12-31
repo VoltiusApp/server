@@ -297,7 +297,7 @@ mod tests {
             State(pool.clone()),
             Extension(SeedCipher::for_tests()),
             Extension(Passkeys::for_tests()),
-            Json(LoginRequest { account_id, auth_key: AUTH_KEY.to_string(), device: Default::default() }),
+            Json(LoginRequest::for_tests(account_id, AUTH_KEY)),
         )
         .await
         .expect("password accepted");
