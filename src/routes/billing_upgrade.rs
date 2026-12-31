@@ -108,6 +108,23 @@ fn invoice_url(sub: &Value) -> Value {
         .map_or_else(|| json!({}), |url| json!({ "invoice_url": url }))
 }
 
+/// 402 with the invoice to pay when Stripe holds the change back until it is paid.
+#[allow(clippy::result_large_err)]
+pub(crate) fn require_applied(updated: &Value) -> Result<(), Response> {
+    if updated["pending_update"].is_null() {
+        return Ok(());
+    }
+    Err(coded_error_with(
+        StatusCode::PAYMENT_REQUIRED,
+        "PAYMENT_REQUIRED",
+        invoice_url(updated),
+    ))
+}
+
+pub(crate) fn plan_managed() -> Response {
+    coded_error(StatusCode::CONFLICT, "PLAN_MANAGED")
+}
+
 fn payment_pending(sub: &Value) -> Response {
     coded_error_with(StatusCode::CONFLICT, "PAYMENT_PENDING", invoice_url(sub))
 }
@@ -163,7 +180,7 @@ pub(crate) async fn eligible(pool: &PgPool, user_id: Uuid) -> Result<Eligible, R
                 status_response(StatusCode::INTERNAL_SERVER_ERROR)
             })?;
     if admin_override {
-        return Err(coded_error(StatusCode::CONFLICT, "PLAN_MANAGED"));
+        return Err(plan_managed());
     }
     let Some(sub_id) = row
         .subscription_id
@@ -192,6 +209,17 @@ pub(crate) async fn eligible(pool: &PgPool, user_id: Uuid) -> Result<Eligible, R
     })
 }
 
+/// Refuses a trial, where Stripe charges nothing yet, and a subscription with an open payment.
+#[allow(clippy::result_large_err)]
+pub(crate) fn require_active(sub: &Value) -> Result<(), Response> {
+    match sub["status"].as_str() {
+        Some("active") => Ok(()),
+        Some("trialing") => Err(coded_error(StatusCode::CONFLICT, "TRIAL_ACTIVE")),
+        Some("incomplete" | "past_due" | "unpaid") => Err(payment_pending(sub)),
+        _ => Err(no_subscription()),
+    }
+}
+
 #[allow(clippy::result_large_err)]
 pub(crate) async fn active_subscription(sub_id: &str) -> Result<Value, Response> {
     let sub = stripe::get_subscription_with_invoice(sub_id)
@@ -200,12 +228,7 @@ pub(crate) async fn active_subscription(sub_id: &str) -> Result<Value, Response>
     if !sub["pending_update"].is_null() {
         return Err(payment_pending(&sub));
     }
-    match sub["status"].as_str() {
-        Some("active") => {}
-        Some("trialing") => return Err(coded_error(StatusCode::CONFLICT, "TRIAL_ACTIVE")),
-        Some("incomplete" | "past_due" | "unpaid") => return Err(payment_pending(&sub)),
-        _ => return Err(no_subscription()),
-    }
+    require_active(&sub)?;
     if sub["cancel_at_period_end"].as_bool() == Some(true) {
         return Err(coded_error(StatusCode::CONFLICT, "RESUME_FIRST"));
     }
@@ -403,13 +426,9 @@ pub async fn apply_upgrade(
     let updated = stripe::apply_upgrade(&r.params(proration_date))
         .await
         .map_err(stripe_error)?;
-    if !updated["pending_update"].is_null() {
+    if let Err(refused) = require_applied(&updated) {
         warn!(user_id = %auth.0, subscription_id = %r.sub_id, "Upgrade payment not completed: tier unchanged");
-        return Err(coded_error_with(
-            StatusCode::PAYMENT_REQUIRED,
-            "PAYMENT_REQUIRED",
-            invoice_url(&updated),
-        ));
+        return Err(refused);
     }
     let state = stripe::parse_subscription(&updated).ok_or_else(|| bad_gateway("subscription"))?;
     match record_upgrade(&pool, auth.0, &r, &state, proration_date).await {
