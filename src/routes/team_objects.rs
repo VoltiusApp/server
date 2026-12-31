@@ -1169,7 +1169,7 @@ mod authz_tests {
         assert_eq!(res.unwrap_err(), axum::http::StatusCode::FORBIDDEN);
     }
 
-    // ── upsert_secret gates on the *object's* edit permission, not VIEW_SECRETS ──
+    // ── upsert_secret gates on the *object's* edit permission ──
 
     /// Create a connection object owned by an EDIT_CONNECTIONS member so secret
     /// writes have a target. Returns the object_id.
@@ -1219,6 +1219,52 @@ mod authz_tests {
             Json(body),
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn an_editor_without_view_secrets_cannot_write_or_delete_a_host() {
+        let pool = test_pool_or_skip!();
+        let owner = seed_user(&pool).await;
+        let team = seed_team(&pool, owner).await;
+        let object_id = seed_connection_object(&pool, team).await;
+        let role = crate::test_support::seed_role(&pool, team, "edit-only", PERM_VIEW | PERM_CONNECT | PERM_EDIT_CONNECTIONS).await;
+        let caller = seed_user(&pool).await;
+        crate::test_support::add_member(&pool, team, caller).await;
+        crate::test_support::assign_role(&pool, team, caller, role).await;
+
+        let saved = upsert_object(
+            State(pool.clone()),
+            Extension(AuthUser(caller)),
+            Extension(SyncNotifier::new()),
+            Extension(MinClientVersion(None)),
+            rule_set_client_headers(),
+            Path(team),
+            Json(UpsertTeamObjectRequest {
+                object_id: object_id.clone(),
+                object_type: TeamObjectType::Connection,
+                name: Some("box".to_string()),
+                folder_id: None,
+                metadata: serde_json::json!({}),
+                rule_set_id: None,
+                rules_from_folder: None,
+            }),
+        )
+        .await;
+        assert_eq!(saved.unwrap_err(), StatusCode::FORBIDDEN);
+
+        let secret = upsert_secret_body(&pool, team, caller, secret_body(&object_id)).await;
+        assert_eq!(secret.unwrap_err(), StatusCode::FORBIDDEN);
+
+        let deleted = delete_object(
+            State(pool.clone()),
+            Extension(AuthUser(caller)),
+            Extension(SyncNotifier::new()),
+            Extension(MinClientVersion(None)),
+            rule_set_client_headers(),
+            Path((team, object_id)),
+        )
+        .await;
+        assert_eq!(deleted.unwrap_err(), StatusCode::FORBIDDEN);
     }
 
     #[test]
