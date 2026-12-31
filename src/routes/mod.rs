@@ -9,6 +9,7 @@ pub mod billing;
 pub mod billing_downgrade;
 pub mod billing_upgrade;
 pub mod client_version;
+pub mod external_auth;
 pub mod health;
 pub mod invitations;
 pub mod member_identity_picks;

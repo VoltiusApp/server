@@ -7,7 +7,7 @@
 use axum::{Extension, Json};
 use serde::Serialize;
 
-use crate::{features::Features, passkeys::Passkeys, routes::team_objects, self_host, two_factor::SeedCipher};
+use crate::{external_auth::ExternalAuth, features::Features, passkeys::Passkeys, routes::team_objects, self_host, two_factor::SeedCipher};
 
 #[derive(Serialize)]
 pub struct MetaResponse {
@@ -30,17 +30,26 @@ pub struct MetaResponse {
     pub permission_preview: bool,
     /// The server can send email; without it registration auto-verifies and enrolment tokens must require approval.
     pub email_delivery: bool,
+    /// Providers people can sign in with here, in display order; absent on servers that predate it.
+    pub external_sign_in: Vec<&'static str>,
 }
 
 pub async fn get_meta(
     Extension(features): Extension<Features>,
     Extension(cipher): Extension<SeedCipher>,
     Extension(passkeys): Extension<Passkeys>,
+    Extension(external): Extension<ExternalAuth>,
 ) -> Json<MetaResponse> {
-    Json(meta_response(&features, &cipher, &passkeys, crate::email::delivery_configured()))
+    Json(meta_response(&features, &cipher, &passkeys, &external, crate::email::delivery_configured()))
 }
 
-fn meta_response(features: &Features, cipher: &SeedCipher, passkeys: &Passkeys, email_delivery: bool) -> MetaResponse {
+fn meta_response(
+    features: &Features,
+    cipher: &SeedCipher,
+    passkeys: &Passkeys,
+    external: &ExternalAuth,
+    email_delivery: bool,
+) -> MetaResponse {
     let self_hosted = self_host::is_self_hosted();
     MetaResponse {
         self_hosted,
@@ -56,6 +65,7 @@ fn meta_response(features: &Features, cipher: &SeedCipher, passkeys: &Passkeys, 
         multi_owner: true,
         permission_preview: true,
         email_delivery,
+        external_sign_in: external.offered(),
     }
 }
 
@@ -65,14 +75,14 @@ mod tests {
 
     #[tokio::test]
     async fn meta_advertises_identity_picks() {
-        let Json(meta) = get_meta(Extension(Features::open()), Extension(SeedCipher::for_tests()), Extension(Passkeys::for_tests())).await;
+        let Json(meta) = get_meta(Extension(Features::open()), Extension(SeedCipher::for_tests()), Extension(Passkeys::for_tests()), Extension(ExternalAuth::absent())).await;
         let body = serde_json::to_value(&meta).unwrap();
         assert_eq!(body["identity_picks"], serde_json::json!(true));
     }
 
     #[tokio::test]
     async fn meta_advertises_the_team_secret_types_it_accepts() {
-        let Json(meta) = get_meta(Extension(Features::open()), Extension(SeedCipher::for_tests()), Extension(Passkeys::for_tests())).await;
+        let Json(meta) = get_meta(Extension(Features::open()), Extension(SeedCipher::for_tests()), Extension(Passkeys::for_tests()), Extension(ExternalAuth::absent())).await;
         let body = serde_json::to_value(&meta).unwrap();
         let types = body["team_secret_types"].as_array().unwrap();
         assert!(types.contains(&serde_json::json!("connection_knock_sequence")));
@@ -81,14 +91,14 @@ mod tests {
 
     #[tokio::test]
     async fn meta_reports_the_handle_switch() {
-        let Json(meta) = get_meta(Extension(Features { handles_from_email: true, ..Features::open() }), Extension(SeedCipher::for_tests()), Extension(Passkeys::for_tests())).await;
+        let Json(meta) = get_meta(Extension(Features { handles_from_email: true, ..Features::open() }), Extension(SeedCipher::for_tests()), Extension(Passkeys::for_tests()), Extension(ExternalAuth::absent())).await;
         assert_eq!(serde_json::to_value(&meta).unwrap()["handles_from_email"], serde_json::json!(true));
     }
 
     #[tokio::test]
     async fn meta_offers_two_factor_only_with_a_seed_key() {
         for (cipher, offered) in [(SeedCipher::for_tests(), true), (SeedCipher::absent(), false)] {
-            let Json(meta) = get_meta(Extension(Features::open()), Extension(cipher), Extension(Passkeys::absent())).await;
+            let Json(meta) = get_meta(Extension(Features::open()), Extension(cipher), Extension(Passkeys::absent()), Extension(ExternalAuth::absent())).await;
             let body = serde_json::to_value(&meta).unwrap();
             assert_eq!(body["two_factor"], serde_json::json!(offered));
             assert_eq!(body["passkeys"], serde_json::json!(false));
@@ -98,33 +108,42 @@ mod tests {
     #[tokio::test]
     async fn meta_offers_passkeys_only_with_a_relying_party() {
         let Json(meta) =
-            get_meta(Extension(Features::open()), Extension(SeedCipher::absent()), Extension(Passkeys::for_tests())).await;
+            get_meta(Extension(Features::open()), Extension(SeedCipher::absent()), Extension(Passkeys::for_tests()), Extension(ExternalAuth::absent())).await;
         assert_eq!(serde_json::to_value(&meta).unwrap()["passkeys"], serde_json::json!(true));
     }
 
     #[tokio::test]
+    async fn meta_lists_the_sign_in_providers() {
+        for (external, listed) in [(ExternalAuth::absent(), vec![]), (ExternalAuth::for_tests("http://unused"), vec!["google", "github"])] {
+            let Json(meta) =
+                get_meta(Extension(Features::open()), Extension(SeedCipher::absent()), Extension(Passkeys::absent()), Extension(external)).await;
+            assert_eq!(serde_json::to_value(&meta).unwrap()["external_sign_in"], serde_json::json!(listed));
+        }
+    }
+
+    #[tokio::test]
     async fn meta_advertises_wrapped_secrets_cas() {
-        let Json(meta) = get_meta(Extension(Features::open()), Extension(SeedCipher::for_tests()), Extension(Passkeys::for_tests())).await;
+        let Json(meta) = get_meta(Extension(Features::open()), Extension(SeedCipher::for_tests()), Extension(Passkeys::for_tests()), Extension(ExternalAuth::absent())).await;
         assert_eq!(serde_json::to_value(&meta).unwrap()["wrapped_secrets_cas"], serde_json::json!(true));
     }
 
     #[test]
     fn meta_reports_email_delivery() {
         for configured in [true, false] {
-            let meta = meta_response(&Features::open(), &SeedCipher::for_tests(), &Passkeys::for_tests(), configured);
+            let meta = meta_response(&Features::open(), &SeedCipher::for_tests(), &Passkeys::for_tests(), &ExternalAuth::absent(), configured);
             assert_eq!(serde_json::to_value(&meta).unwrap()["email_delivery"], serde_json::json!(configured));
         }
     }
 
     #[tokio::test]
     async fn meta_advertises_multi_owner() {
-        let Json(meta) = get_meta(Extension(Features::open()), Extension(SeedCipher::for_tests()), Extension(Passkeys::for_tests())).await;
+        let Json(meta) = get_meta(Extension(Features::open()), Extension(SeedCipher::for_tests()), Extension(Passkeys::for_tests()), Extension(ExternalAuth::absent())).await;
         assert_eq!(serde_json::to_value(&meta).unwrap()["multi_owner"], serde_json::json!(true));
     }
 
     #[tokio::test]
     async fn meta_advertises_permission_preview() {
-        let Json(meta) = get_meta(Extension(Features::open()), Extension(SeedCipher::for_tests()), Extension(Passkeys::for_tests())).await;
+        let Json(meta) = get_meta(Extension(Features::open()), Extension(SeedCipher::for_tests()), Extension(Passkeys::for_tests()), Extension(ExternalAuth::absent())).await;
         assert_eq!(serde_json::to_value(&meta).unwrap()["permission_preview"], serde_json::json!(true));
     }
 }

@@ -6,6 +6,7 @@ mod db;
 mod email;
 mod enrollment;
 mod entitlement;
+mod external_auth;
 mod features;
 mod handles;
 mod last_seen;
@@ -63,7 +64,7 @@ use terminal_manager::TerminalManager;
 
 use axum::http::{header, HeaderValue};
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
-use tower_http::trace::{DefaultMakeSpan, DefaultOnFailure, DefaultOnResponse, TraceLayer};
+use tower_http::trace::{DefaultOnFailure, DefaultOnResponse, TraceLayer};
 use tracing::Level;
 use tracing_subscriber::EnvFilter;
 
@@ -424,6 +425,8 @@ async fn main() {
     );
     let seed_cipher = two_factor::SeedCipher::from_env();
     let passkeys = passkeys::Passkeys::from_env();
+    let external_auth = external_auth::ExternalAuth::from_env();
+    tracing::info!(providers = ?external_auth.offered(), "Configured sign-in providers");
     tracing::info!(
         totp = seed_cipher.available(),
         passkeys = passkeys.available(),
@@ -469,6 +472,12 @@ async fn main() {
         .route("/v1/auth/passkey/finish", post(routes::passkeys::finish))
         .layer(middleware::from_fn(rate_limit::auth_rate_limit))
         .layer(Extension(beside_sign_in("auth_passkey")));
+    let external_sign_in = Router::new()
+        .route("/v1/auth/external/start", post(routes::external_auth::start))
+        .route("/v1/auth/external/callback", get(routes::external_auth::callback))
+        .route("/v1/auth/external/finish", post(routes::external_auth::finish))
+        .layer(middleware::from_fn(rate_limit::auth_rate_limit))
+        .layer(Extension(beside_sign_in("auth_external")));
 
     let waitlist = Router::new()
         .route(
@@ -528,6 +537,9 @@ async fn main() {
         .route("/v1/auth/sessions/revoke-others", post(routes::auth::logout_all))
         .route("/v1/auth/sessions/revoke-all", post(routes::auth::logout_everywhere))
         .route("/v1/auth/sessions/{id}", delete(routes::auth::end_session))
+        .route("/v1/auth/external", get(routes::external_auth::list))
+        .route("/v1/auth/external/link", post(routes::external_auth::link))
+        .route("/v1/auth/external/{provider}/unlink", post(routes::external_auth::unlink))
         .route("/v1/auth/2fa/setup", post(routes::two_factor::setup))
         .route("/v1/auth/2fa/enable", post(routes::two_factor::enable))
         .route("/v1/auth/2fa/disable", post(routes::two_factor::disable))
@@ -1034,6 +1046,7 @@ async fn main() {
         .merge(public)
         .merge(refresh_route)
         .merge(passkey_ceremony)
+        .merge(external_sign_in)
         .merge(waitlist)
         .merge(register_route)
         .merge(webhooks)
@@ -1073,13 +1086,17 @@ async fn main() {
         })
         .layer(
             TraceLayer::new_for_http()
-                .make_span_with(DefaultMakeSpan::new().level(Level::INFO))
+                .make_span_with(|request: &axum::extract::Request| {
+                    // Path only: query strings carry sign-in codes and email addresses.
+                    tracing::info_span!("request", method = %request.method(), uri = %request.uri().path(), version = ?request.version())
+                })
                 .on_response(DefaultOnResponse::new().level(Level::INFO))
                 .on_failure(DefaultOnFailure::new().level(Level::ERROR)),
         )
         .layer(middleware::from_fn(observability::track_requests))
         .layer(Extension(seed_cipher))
         .layer(Extension(passkeys))
+        .layer(Extension(external_auth))
         .with_state(pool);
 
     let port = settings::get(Setting::Port).unwrap_or_else(|| "8080".to_string());

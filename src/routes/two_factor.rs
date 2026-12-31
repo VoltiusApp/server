@@ -639,6 +639,7 @@ pub(crate) mod tests {
                     old_auth_key: AUTH_KEY.to_string(),
                     new_auth_key: "new-auth-key".to_string(),
                     new_wrapped_user_secrets: "wrapped".to_string(),
+                    uses_recovery_key: false,
                     proof,
                 }),
             )

@@ -319,6 +319,23 @@ pub struct RegisterRequest {
     pub invitation: Option<String>,
     #[serde(default)]
     pub device: Device,
+    /// A finished Google or GitHub sign-in: it decides the email address.
+    #[serde(default)]
+    pub external: Option<ExternalSignup>,
+}
+
+#[derive(Deserialize)]
+pub struct ExternalSignup {
+    pub ticket: String,
+    /// The password is a key the app generated, so nobody should be asked for a "master password".
+    #[serde(default)]
+    pub uses_recovery_key: bool,
+    /// Takes the address back from an account that never proved it.
+    #[serde(default)]
+    pub release_unverified_email: bool,
+    /// Read from the ticket, never from the request.
+    #[serde(skip)]
+    pub owns_email: bool,
 }
 
 #[derive(Serialize)]
@@ -372,7 +389,7 @@ fn is_handle_taken(err: &sqlx::Error) -> bool {
 }
 
 async fn insert_user(
-    pool: &PgPool,
+    conn: &mut sqlx::PgConnection,
     u: &NewUser<'_>,
     handle: &str,
     handle_is_custom: bool,
@@ -392,8 +409,38 @@ async fn insert_user(
     .bind(handle_is_custom)
     .bind(u.pro_trial_available)
     .bind(u.teams_trial_available)
-    .fetch_one(pool)
+    .fetch_one(conn)
     .await
+}
+
+/// Inserts the account and, for a provider sign-up, spends its ticket: both happen or neither does.
+async fn create_user(
+    pool: &PgPool,
+    u: &NewUser<'_>,
+    handle: &str,
+    handle_is_custom: bool,
+    external: Option<&ExternalSignup>,
+) -> Result<Uuid, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    if external.is_some_and(|e| e.release_unverified_email && e.owns_email) {
+        crate::user_purge::release_unverified_email(&mut tx, u.email).await?;
+    }
+    let user_id = insert_user(&mut tx, u, handle, handle_is_custom).await?;
+    if let Some(external) = external {
+        crate::external_auth::attach(&mut tx, &external.ticket, user_id).await?;
+        sqlx::query(
+            "UPDATE users SET uses_recovery_key = $2, email_verified = $3,
+                 email_verified_at = CASE WHEN $3 THEN now() END, email_proven_at = CASE WHEN $3 THEN now() END
+             WHERE id = $1",
+        )
+        .bind(user_id)
+        .bind(external.uses_recovery_key)
+        .bind(external.owns_email)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(user_id)
 }
 
 async fn insert_user_with_handle_fallback(
@@ -401,11 +448,12 @@ async fn insert_user_with_handle_fallback(
     u: &NewUser<'_>,
     handle: &str,
     handle_is_custom: bool,
+    external: Option<&ExternalSignup>,
 ) -> Result<Uuid, sqlx::Error> {
-    match insert_user(pool, u, handle, handle_is_custom).await {
+    match create_user(pool, u, handle, handle_is_custom, external).await {
         Err(e) if is_handle_taken(&e) => {
             let generated = crate::handles::generate_unique_handle(pool).await?;
-            insert_user(pool, u, &generated, false).await
+            create_user(pool, u, &generated, false, external).await
         }
         other => other,
     }
@@ -442,13 +490,25 @@ pub async fn register(
     axum::Extension(EnrollmentRegisterLimiter(token_limiter)): axum::Extension<EnrollmentRegisterLimiter>,
     body: Result<Json<RegisterRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<RegisterResponse>), ApiError> {
-    let Json(body) = match body {
+    let Json(mut body) = match body {
         Ok(body) => body,
         Err(rejection) => {
             charge_untokened_gates(&features, &auth_limiter, &register_limiter, ip).await?;
             return Err(rejection.status().into());
         }
     };
+    if let Some(external) = &mut body.external {
+        match crate::external_auth::read_ticket(&pool, &external.ticket).await {
+            Ok(identity) => {
+                external.owns_email = identity.owns_email;
+                body.email = identity.email;
+            }
+            Err(err) => {
+                charge_ip_gates(&auth_limiter, &register_limiter, ip).await?;
+                return Err(err);
+            }
+        }
+    }
     let credential = body.enrollment.as_ref().filter(|_| features.team_invites);
     let token = match credential {
         Some(credential) => match load_live_token(&pool, credential).await {
@@ -533,8 +593,10 @@ async fn register_with(
     // Self-hosted: everyone gets business tier with no trial countdown.
     let plan = crate::trials::initial_plan(self_hosted, trial_blocked, body.supports_trial_activation, Utc::now());
 
+    let proven_by_provider = body.external.as_ref().is_some_and(|e| e.owns_email);
+    let email_needs_proof = delivery_configured && !proven_by_provider;
     let (handle, handle_is_custom) =
-        crate::handles::registration_handle(&pool, &email, features.handles_from_email && !delivery_configured)
+        crate::handles::registration_handle(&pool, &email, features.handles_from_email && !email_needs_proof)
             .await
             .map_err(|e| {
                 error!(error = %e, "Failed to choose a handle for registration");
@@ -552,9 +614,13 @@ async fn register_with(
         pro_trial_available: plan.pro_trial_available,
         teams_trial_available: plan.teams_trial_available,
     };
-    let user_id = insert_user_with_handle_fallback(&pool, &new_user, &handle, handle_is_custom)
+    let user_id = insert_user_with_handle_fallback(&pool, &new_user, &handle, handle_is_custom, body.external.as_ref())
         .await
         .map_err(|e| {
+            if matches!(e, sqlx::Error::RowNotFound) {
+                warn!("Registration with a sign-in that was already used");
+                return StatusCode::GONE;
+            }
             if is_email_taken(&e) {
                 warn!("Registration conflict for existing account");
                 return StatusCode::CONFLICT;
@@ -578,7 +644,9 @@ async fn register_with(
         }
     }
 
-    if !delivery_configured {
+    if proven_by_provider {
+        info!(user_id = %user_id, "Email proven by a sign-in provider");
+    } else if !delivery_configured {
         sqlx::query(
             "UPDATE users SET email_verified = TRUE, email_verified_at = now() WHERE id = $1",
         )
@@ -1048,6 +1116,7 @@ pub struct MeResponse {
     pub allow_stranger_invites: bool,
     pub handle_managed: bool,
     pub two_factor_enabled: bool,
+    pub uses_recovery_key: bool,
 }
 
 pub(crate) async fn fetch_me_inner(
@@ -1055,8 +1124,8 @@ pub(crate) async fn fetch_me_inner(
     user_id: Uuid,
     handle_managed: bool,
 ) -> Result<MeResponse, StatusCode> {
-    let row = sqlx::query_as::<_, (String, String, Uuid, Option<String>, String, bool, bool, bool, bool)>(
-        &format!("SELECT email, handle AS display_name, account_id, wrapped_user_secrets, handle, handle_is_custom, allow_stranger_invites, email_undeliverable_at IS NOT NULL, {} FROM users WHERE id = $1", two_factor::ENABLED_SQL),
+    let row = sqlx::query_as::<_, (String, String, Uuid, Option<String>, String, bool, bool, bool, bool, bool)>(
+        &format!("SELECT email, handle AS display_name, account_id, wrapped_user_secrets, handle, handle_is_custom, allow_stranger_invites, email_undeliverable_at IS NOT NULL, {}, uses_recovery_key FROM users WHERE id = $1", two_factor::ENABLED_SQL),
     )
     .bind(user_id)
     .fetch_one(pool)
@@ -1084,6 +1153,7 @@ pub(crate) async fn fetch_me_inner(
         allow_stranger_invites: row.6,
         handle_managed,
         two_factor_enabled: row.8,
+        uses_recovery_key: row.9,
     })
 }
 
@@ -1155,6 +1225,9 @@ pub struct UpdatePasswordRequest {
     pub old_auth_key: String,
     pub new_auth_key: String,
     pub new_wrapped_user_secrets: String,
+    /// The new password is a recovery key too; otherwise the user chose one.
+    #[serde(default)]
+    pub uses_recovery_key: bool,
     #[serde(flatten)]
     pub proof: SecondFactorProof,
 }
@@ -1177,11 +1250,12 @@ pub async fn update_password(
 
     let mut tx = pool.begin().await.map_err(session_db_failure(auth.0))?;
     let (email, undeliverable) = sqlx::query_as::<_, (String, bool)>(
-        "UPDATE users SET auth_hash = $1, wrapped_user_secrets = $2, token_version = token_version + 1, updated_at = now() WHERE id = $3 RETURNING email, email_undeliverable_at IS NOT NULL",
+        "UPDATE users SET auth_hash = $1, wrapped_user_secrets = $2, uses_recovery_key = $4, token_version = token_version + 1, updated_at = now() WHERE id = $3 RETURNING email, email_undeliverable_at IS NOT NULL",
     )
     .bind(&new_auth_hash)
     .bind(&body.new_wrapped_user_secrets)
     .bind(auth.0)
+    .bind(body.uses_recovery_key)
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| {
@@ -1375,6 +1449,7 @@ mod handler_tests {
             enrollment: None,
             invitation: None,
             device: Device::default(),
+            external: None,
         }
     }
 
@@ -2179,6 +2254,7 @@ mod handler_tests {
         let _env = EnvGuard::new(true);
         let pool = test_pool_or_skip!();
         let (uid, here, elsewhere) = signed_in_twice(&pool).await;
+        sqlx::query("UPDATE users SET uses_recovery_key = TRUE WHERE id = $1").bind(uid).execute(&pool).await.unwrap();
 
         let Json(changed) = update_password(
             State(pool.clone()),
@@ -2190,12 +2266,14 @@ mod handler_tests {
                 old_auth_key: "auth-key-secret".to_string(),
                 new_auth_key: "new-auth-key".to_string(),
                 new_wrapped_user_secrets: "wrapped".to_string(),
+                uses_recovery_key: false,
                 proof: SecondFactorProof::default(),
             }),
         )
         .await
         .expect("password change ok");
 
+        assert!(!fetch_me_inner(&pool, uid, false).await.unwrap().uses_recovery_key);
         assert_dead(&pool, &elsewhere).await;
         assert_live(&pool, &here).await;
         assert_live(&pool, &changed).await;
@@ -2493,7 +2571,7 @@ mod handler_tests {
             .unwrap();
         let email = format!("{}@race.test", Uuid::new_v4());
         let new_user = test_new_user(&email);
-        let id = insert_user_with_handle_fallback(&pool, &new_user, &taken.to_uppercase(), true)
+        let id = insert_user_with_handle_fallback(&pool, &new_user, &taken.to_uppercase(), true, None)
             .await
             .unwrap();
         let (handle, custom) = handle_row(&pool, id).await;
@@ -2511,7 +2589,7 @@ mod handler_tests {
             .await
             .unwrap();
         let new_user = test_new_user(&email);
-        let err = insert_user_with_handle_fallback(&pool, &new_user, "fresh-handle-xyz", false)
+        let err = insert_user_with_handle_fallback(&pool, &new_user, "fresh-handle-xyz", false, None)
             .await
             .unwrap_err();
         assert!(is_email_taken(&err));

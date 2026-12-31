@@ -1,0 +1,499 @@
+use axum::{
+    extract::{Path, Query, State},
+    http::{header, StatusCode},
+    response::{Html, IntoResponse, Redirect, Response},
+    Extension, Json,
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+use tracing::info;
+use uuid::Uuid;
+
+use crate::auth::AuthUser;
+use crate::external_auth::{self, db_failure, Callback, ExternalAuth};
+use crate::passkeys::ReturnTo;
+use crate::routes::auth::require_auth_key;
+use crate::routes::two_factor::StepUpRequest;
+use crate::routes::ApiError;
+use crate::two_factor::{self, Refusal, SeedCipher};
+
+#[derive(Deserialize)]
+pub struct StartRequest {
+    pub provider: String,
+    /// SHA-256 of a secret the app keeps; `finish` takes the secret itself.
+    pub app_secret_hash: String,
+    pub return_to: ReturnTo,
+}
+
+#[derive(Serialize)]
+pub struct Started {
+    pub url: String,
+}
+
+pub async fn start(
+    State(pool): State<PgPool>,
+    Extension(external): Extension<ExternalAuth>,
+    Json(body): Json<StartRequest>,
+) -> Result<Json<Started>, ApiError> {
+    let url = external.start(&pool, &body.provider, &body.app_secret_hash, body.return_to).await?;
+    Ok(Json(Started { url }))
+}
+
+pub async fn callback(
+    State(pool): State<PgPool>,
+    Extension(external): Extension<ExternalAuth>,
+    Query(answer): Query<Callback>,
+) -> Response {
+    let page = match external.callback(&pool, answer).await {
+        Ok(target) if target.starts_with("http://127.0.0.1:") => Redirect::to(&target).into_response(),
+        Ok(target) => Html(open_app_page(&target)).into_response(),
+        Err(ApiError(status, _)) => {
+            (status, Html(page("This sign-in has expired. Go back to Voltius and try again."))).into_response()
+        }
+    };
+    ([(header::CACHE_CONTROL, "no-store"), (header::REFERRER_POLICY, "no-referrer")], page).into_response()
+}
+
+fn page(body: &str) -> String {
+    format!(
+        "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\">\
+         <title>Voltius</title><body style=\"font-family:system-ui;text-align:center;padding:20vh 16px\"><p>{body}</p></body></html>"
+    )
+}
+
+// A redirect to an app link is dropped by some phone browsers without a tap, so the page has a link too.
+fn open_app_page(target: &str) -> String {
+    let target = target.replace('&', "&amp;");
+    page(&format!("<meta http-equiv=\"refresh\" content=\"0;url={target}\"><a href=\"{target}\">Open Voltius</a>"))
+}
+
+#[derive(Deserialize)]
+pub struct FinishRequest {
+    pub code: String,
+    pub app_secret: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum Finished {
+    /// The provider account is linked: signing in still takes the password, the recovery key or an approval.
+    Known { email: String, account_id: Uuid },
+    New { email: String, ticket: String },
+    /// `can_release`: nobody ever proved the address there and the provider just did, so registering may take it back.
+    EmailTaken { email: String, account_id: Uuid, can_release: bool, ticket: String },
+    RecentlyDeleted,
+}
+
+pub async fn finish(State(pool): State<PgPool>, Json(body): Json<FinishRequest>) -> Result<Json<Finished>, ApiError> {
+    let mut tx = pool.begin().await.map_err(db_failure)?;
+    let (identity, ticket) = external_auth::redeem(&mut tx, &body.code, &body.app_secret).await?;
+    let found: Option<(String, Uuid, bool, bool, bool, bool)> = sqlx::query_as(
+        "SELECT u.email, u.account_id, u.is_banned, u.deleted_at IS NOT NULL,
+                u.email_verified OR u.email_proven_at IS NOT NULL, i.id IS NOT NULL
+         FROM users u
+         LEFT JOIN user_external_identities i ON i.user_id = u.id AND i.provider = $1 AND i.subject = $2
+         WHERE i.id IS NOT NULL OR u.email = $3
+         ORDER BY i.id IS NULL
+         LIMIT 1",
+    )
+    .bind(&identity.provider)
+    .bind(&identity.subject)
+    .bind(&identity.email)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db_failure)?;
+
+    let finished = match found {
+        None => Finished::New { email: identity.email, ticket },
+        Some((_, _, true, _, _, _)) => return Err(StatusCode::FORBIDDEN.into()),
+        Some((_, _, _, true, _, _)) => Finished::RecentlyDeleted,
+        Some((email, account_id, _, _, _, true)) => {
+            sqlx::query(
+                "UPDATE user_external_identities SET last_used_at = now() WHERE provider = $1 AND subject = $2",
+            )
+            .bind(&identity.provider)
+            .bind(&identity.subject)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_failure)?;
+            Finished::Known { email, account_id }
+        }
+        Some((email, account_id, _, _, verified, false)) => {
+            Finished::EmailTaken { email, account_id, can_release: identity.owns_email && !verified, ticket }
+        }
+    };
+    tx.commit().await.map_err(db_failure)?;
+    Ok(Json(finished))
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct Linked {
+    pub provider: String,
+    pub email: String,
+    pub created_at: DateTime<Utc>,
+    pub last_used_at: Option<DateTime<Utc>>,
+}
+
+pub async fn list(
+    State(pool): State<PgPool>,
+    Extension(auth): Extension<AuthUser>,
+) -> Result<Json<Vec<Linked>>, ApiError> {
+    sqlx::query_as(
+        "SELECT provider, email, created_at, last_used_at FROM user_external_identities
+         WHERE user_id = $1 ORDER BY created_at",
+    )
+    .bind(auth.0)
+    .fetch_all(&pool)
+    .await
+    .map(Json)
+    .map_err(db_failure)
+}
+
+#[derive(Deserialize)]
+pub struct LinkRequest {
+    #[serde(flatten)]
+    pub step_up: StepUpRequest,
+    pub ticket: String,
+}
+
+async fn step_up(pool: &PgPool, cipher: &SeedCipher, user_id: Uuid, request: &StepUpRequest) -> Result<(), Refusal> {
+    require_auth_key(pool, user_id, &request.auth_key).await?;
+    two_factor::verify_if_enabled(pool, cipher, user_id, &request.proof).await
+}
+
+pub async fn link(
+    State(pool): State<PgPool>,
+    Extension(auth): Extension<AuthUser>,
+    Extension(cipher): Extension<SeedCipher>,
+    Json(body): Json<LinkRequest>,
+) -> Result<StatusCode, Response> {
+    step_up(&pool, &cipher, auth.0, &body.step_up).await.map_err(IntoResponse::into_response)?;
+    let failed = |err: sqlx::Error| match err {
+        sqlx::Error::RowNotFound => external_auth::expired(),
+        sqlx::Error::Database(e) if e.is_unique_violation() => {
+            let already_linked = e.constraint() == Some("user_external_identities_user_id_provider_key");
+            ApiError::coded(
+                StatusCode::CONFLICT,
+                if already_linked { "EXTERNAL_PROVIDER_ALREADY_LINKED" } else { "EXTERNAL_ACCOUNT_IN_USE" },
+            )
+        }
+        other => db_failure(other),
+    };
+    let mut tx = pool.begin().await.map_err(|e| db_failure(e).into_response())?;
+    external_auth::attach(&mut tx, &body.ticket, auth.0).await.map_err(|e| failed(e).into_response())?;
+    tx.commit().await.map_err(|e| db_failure(e).into_response())?;
+    info!(user_id = %auth.0, "Linked a sign-in provider");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn unlink(
+    State(pool): State<PgPool>,
+    Extension(auth): Extension<AuthUser>,
+    Extension(cipher): Extension<SeedCipher>,
+    Path(provider): Path<String>,
+    Json(body): Json<StepUpRequest>,
+) -> Result<StatusCode, Response> {
+    step_up(&pool, &cipher, auth.0, &body).await.map_err(IntoResponse::into_response)?;
+    let removed = sqlx::query("DELETE FROM user_external_identities WHERE user_id = $1 AND provider = $2")
+        .bind(auth.0)
+        .bind(&provider)
+        .execute(&pool)
+        .await
+        .map_err(|e| db_failure(e).into_response())?;
+    if removed.rows_affected() == 0 {
+        return Err(StatusCode::NOT_FOUND.into_response());
+    }
+    info!(user_id = %auth.0, provider, "Unlinked a sign-in provider");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::password::hash_auth_key;
+    use crate::passkeys::digest;
+    use crate::test_pool_or_skip;
+    use crate::test_support::{seed_user, seed_user_with_credentials};
+    use crate::routes::two_factor::tests::{code, enrol, jwt_env, step_up_request, unused_code, AUTH_KEY};
+    use crate::two_factor::SecondFactorProof;
+    use axum::routing::{get, post};
+    use axum::{http::HeaderMap, Form, Router};
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine};
+    use serde_json::{json, Value};
+    use std::collections::HashMap;
+    use url::Url;
+
+    const APP_SECRET: &str = "kept by the app";
+
+    /// Stands in for both providers. The browser's code is the answer: GitHub's is "id email verified".
+    async fn fake_provider() -> ExternalAuth {
+        fn granted(headers: &HeaderMap) -> Vec<String> {
+            let token = headers["authorization"].to_str().unwrap().trim_start_matches("Bearer ");
+            String::from_utf8(B64URL.decode(token).unwrap()).unwrap().split(' ').map(str::to_string).collect()
+        }
+        async fn token(Form(form): Form<HashMap<String, String>>) -> Json<Value> {
+            assert_eq!(form["client_secret"], "secret");
+            assert!(!form["code_verifier"].is_empty());
+            Json(json!({ "id_token": form["code"], "access_token": form["code"] }))
+        }
+        let app = Router::new()
+            .route("/google/token", post(token))
+            .route("/github/token", post(token))
+            .route("/user", get(|h: HeaderMap| async move { Json(json!({ "id": granted(&h)[0].parse::<u64>().unwrap() })) }))
+            .route(
+                "/user/emails",
+                get(|h: HeaderMap| async move {
+                    let parts = granted(&h);
+                    Json(json!([{ "email": parts[1], "primary": true, "verified": parts[2] == "true" }]))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        ExternalAuth::for_tests(&base)
+    }
+
+    struct Person {
+        id: u64,
+        email: String,
+    }
+
+    fn person() -> Person {
+        let id = Uuid::new_v4().as_u128() as u32 as u64;
+        Person { id, email: format!("{}@ext.test", Uuid::new_v4()) }
+    }
+
+    async fn open(pool: &PgPool, external: &ExternalAuth, provider: &str) -> HashMap<String, String> {
+        let url = external
+            .start(pool, provider, &digest(APP_SECRET), ReturnTo::Loopback { port: 49152, state: "mine".into() })
+            .await
+            .expect("start");
+        Url::parse(&url).unwrap().query_pairs().into_owned().collect()
+    }
+
+    async fn answer(pool: &PgPool, external: &ExternalAuth, state: &str, code: Option<String>, error: Option<&str>) -> Result<HashMap<String, String>, ApiError> {
+        let callback = Callback { state: state.to_string(), code, error: error.map(str::to_string) };
+        let target = Url::parse(&external.callback(pool, callback).await?).unwrap();
+        assert_eq!((target.port(), target.path()), (Some(49152), "/external"));
+        Ok(target.query_pairs().into_owned().collect())
+    }
+
+    async fn github_code(pool: &PgPool, external: &ExternalAuth, who: &Person, verified: bool) -> HashMap<String, String> {
+        let opened = open(pool, external, "github").await;
+        let code = B64URL.encode(format!("{} {} {verified}", who.id, who.email));
+        answer(pool, external, &opened["state"], Some(code), None).await.expect("callback")
+    }
+
+    fn google_token(nonce: &str, email: &str) -> String {
+        let claims = json!({
+            "iss": "https://accounts.google.com", "aud": "client", "sub": Uuid::new_v4(), "nonce": nonce,
+            "email": email, "email_verified": true, "exp": Utc::now().timestamp() + 60,
+        });
+        format!("h.{}.s", B64URL.encode(claims.to_string()))
+    }
+
+    async fn finish_code(pool: &PgPool, code: &str) -> Finished {
+        finish(State(pool.clone()), Json(FinishRequest { code: code.into(), app_secret: APP_SECRET.into() })).await.expect("finish").0
+    }
+
+    async fn finished(pool: &PgPool, external: &ExternalAuth, who: &Person) -> Finished {
+        finish_code(pool, &github_code(pool, external, who, true).await["c"]).await
+    }
+
+    fn ticket(finished: Finished) -> String {
+        match finished {
+            Finished::New { ticket, .. } | Finished::EmailTaken { ticket, .. } => ticket,
+            other => panic!("no ticket in {other:?}"),
+        }
+    }
+
+    async fn link_to(pool: &PgPool, user_id: Uuid, auth_key: &str, ticket: String) -> StatusCode {
+        link_with(pool, user_id, step_up_request(auth_key, SecondFactorProof::default()), ticket).await
+    }
+
+    async fn link_with(pool: &PgPool, user_id: Uuid, step_up: StepUpRequest, ticket: String) -> StatusCode {
+        link(State(pool.clone()), Extension(AuthUser(user_id)), Extension(SeedCipher::for_tests()), Json(LinkRequest { step_up, ticket }))
+            .await
+            .unwrap_or_else(|refused| refused.status())
+    }
+
+    #[tokio::test]
+    async fn a_new_person_gets_a_ticket_and_the_code_works_once_with_the_apps_secret() {
+        let pool = test_pool_or_skip!();
+        let external = fake_provider().await;
+        let who = person();
+        let back = github_code(&pool, &external, &who, true).await;
+        assert_eq!(back["s"], "mine");
+        let finish = |secret: &str| {
+            finish(State(pool.clone()), Json(FinishRequest { code: back["c"].clone(), app_secret: secret.into() }))
+        };
+        assert_eq!(finish("another app").await.unwrap_err().0, StatusCode::GONE);
+        assert!(matches!(finish(APP_SECRET).await.unwrap().0, Finished::New { email, .. } if email == who.email));
+        assert_eq!(finish(APP_SECRET).await.unwrap_err().0, StatusCode::GONE);
+    }
+
+    #[tokio::test]
+    async fn google_vouches_only_for_the_sign_in_that_was_opened() {
+        let pool = test_pool_or_skip!();
+        let external = fake_provider().await;
+        let token = |nonce: &str| google_token(nonce, "new@ext.test");
+        let opened = open(&pool, &external, "google").await;
+        assert_eq!(opened["code_challenge_method"], "S256");
+        let back = answer(&pool, &external, &opened["state"], Some(token(&opened["nonce"])), None).await.unwrap();
+        assert!(back.contains_key("c"));
+        let replayed = answer(&pool, &external, &opened["state"], Some(token(&opened["nonce"])), None).await;
+        assert_eq!(replayed.unwrap_err().0, StatusCode::GONE);
+
+        let opened = open(&pool, &external, "google").await;
+        let back = answer(&pool, &external, &opened["state"], Some(token(&crate::passkeys::digest(&opened["nonce"]))), None).await.unwrap();
+        assert_eq!(back["e"], "failed");
+    }
+
+    #[tokio::test]
+    async fn a_refusal_goes_back_to_the_app_with_its_reason() {
+        let pool = test_pool_or_skip!();
+        let external = fake_provider().await;
+        let opened = open(&pool, &external, "github").await;
+        let back = answer(&pool, &external, &opened["state"], None, Some("access_denied")).await.unwrap();
+        assert_eq!((back["e"].as_str(), back["s"].as_str()), ("cancelled", "mine"));
+        assert_eq!(github_code(&pool, &external, &person(), false).await["e"], "email_unverified");
+    }
+
+    #[tokio::test]
+    async fn a_linked_provider_finds_its_account_whatever_the_email() {
+        let pool = test_pool_or_skip!();
+        let external = fake_provider().await;
+        let account_id = Uuid::new_v4();
+        let user_id = seed_user_with_credentials(&pool, account_id, "key").await;
+        let who = person();
+
+        let first = ticket(finished(&pool, &external, &who).await);
+        assert_eq!(link_to(&pool, user_id, "wrong", first.clone()).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(link_to(&pool, user_id, "key", first.clone()).await, StatusCode::NO_CONTENT);
+        assert_eq!(link_to(&pool, user_id, "key", first).await, StatusCode::GONE);
+        assert!(matches!(finished(&pool, &external, &who).await, Finished::Known { account_id: found, .. } if found == account_id));
+
+        let step_up = || Json(step_up_request("key", SecondFactorProof::default()));
+        let unlink = || {
+            unlink(State(pool.clone()), Extension(AuthUser(user_id)), Extension(SeedCipher::for_tests()), Path("github".into()), step_up())
+        };
+        assert_eq!(unlink().await.unwrap(), StatusCode::NO_CONTENT);
+        assert_eq!(unlink().await.unwrap_err().status(), StatusCode::NOT_FOUND);
+        assert!(matches!(finished(&pool, &external, &who).await, Finished::New { .. }));
+    }
+
+    #[tokio::test]
+    async fn one_provider_account_cannot_be_on_two_accounts() {
+        let pool = test_pool_or_skip!();
+        let external = fake_provider().await;
+        let who = person();
+        let (one, two) = (ticket(finished(&pool, &external, &who).await), ticket(finished(&pool, &external, &who).await));
+        for (ticket, expected) in [(one, StatusCode::NO_CONTENT), (two, StatusCode::CONFLICT)] {
+            let user_id = seed_user(&pool).await;
+            sqlx::query("UPDATE users SET auth_hash = $2 WHERE id = $1")
+                .bind(user_id)
+                .bind(hash_auth_key("key").unwrap())
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert_eq!(link_to(&pool, user_id, "key", ticket).await, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_known_email_is_never_joined_on_its_own() {
+        let pool = test_pool_or_skip!();
+        let external = fake_provider().await;
+        let user_id = seed_user(&pool).await;
+        let who = Person { email: format!("{user_id}@test.local"), ..person() };
+        let set = |sql: &'static str| sqlx::query(sql).bind(user_id).execute(&pool);
+
+        set("UPDATE users SET email_verified = FALSE WHERE id = $1").await.unwrap();
+        assert!(matches!(finished(&pool, &external, &who).await, Finished::EmailTaken { can_release: false, .. }));
+        set("UPDATE users SET deleted_at = now() WHERE id = $1").await.unwrap();
+        assert_eq!(finished(&pool, &external, &who).await, Finished::RecentlyDeleted);
+    }
+
+    #[tokio::test]
+    async fn only_the_mailbox_provider_can_offer_an_unproven_address_back() {
+        let pool = test_pool_or_skip!();
+        let external = fake_provider().await;
+        let user_id = seed_user(&pool).await;
+        let email = format!("{user_id}@gmail.com");
+        for verified in [false, true] {
+            sqlx::query("UPDATE users SET email = $2, email_verified = $3 WHERE id = $1")
+                .bind(user_id)
+                .bind(&email)
+                .bind(verified)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let opened = open(&pool, &external, "google").await;
+            let token = google_token(&opened["nonce"], &email);
+            let back = answer(&pool, &external, &opened["state"], Some(token), None).await.unwrap();
+            let outcome = finish_code(&pool, &back["c"]).await;
+            assert!(matches!(outcome, Finished::EmailTaken { can_release, .. } if can_release != verified));
+        }
+    }
+
+    #[tokio::test]
+    async fn linking_and_unlinking_need_the_second_factor() {
+        let _env = jwt_env();
+        let pool = test_pool_or_skip!();
+        let external = fake_provider().await;
+        let user = enrol(&pool).await;
+        let ticket = ticket(finished(&pool, &external, &person()).await);
+        assert_ne!(link_to(&pool, user.uid, AUTH_KEY, ticket.clone()).await, StatusCode::NO_CONTENT);
+        let proven = step_up_request(AUTH_KEY, code(&unused_code(&pool, &user).await));
+        assert_eq!(link_with(&pool, user.uid, proven, ticket).await, StatusCode::NO_CONTENT);
+
+        let unlink = |proof| {
+            unlink(
+                State(pool.clone()),
+                Extension(AuthUser(user.uid)),
+                Extension(SeedCipher::for_tests()),
+                Path("github".into()),
+                Json(step_up_request(AUTH_KEY, proof)),
+            )
+        };
+        assert!(unlink(SecondFactorProof::default()).await.is_err());
+        assert_eq!(unlink(code(&unused_code(&pool, &user).await)).await.unwrap(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn a_second_account_of_the_same_provider_says_so() {
+        let pool = test_pool_or_skip!();
+        let external = fake_provider().await;
+        let user_id = seed_user_with_credentials(&pool, Uuid::new_v4(), "key").await;
+        let first = ticket(finished(&pool, &external, &person()).await);
+        assert_eq!(link_to(&pool, user_id, "key", first).await, StatusCode::NO_CONTENT);
+        let second = ticket(finished(&pool, &external, &person()).await);
+        let refused = link(
+            State(pool.clone()),
+            Extension(AuthUser(user_id)),
+            Extension(SeedCipher::for_tests()),
+            Json(LinkRequest { step_up: step_up_request("key", SecondFactorProof::default()), ticket: second }),
+        )
+        .await
+        .unwrap_err();
+        let body = axum::body::to_bytes(refused.into_body(), usize::MAX).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("EXTERNAL_PROVIDER_ALREADY_LINKED"));
+    }
+
+    #[tokio::test]
+    async fn the_callback_goes_back_to_the_app_and_is_never_cached() {
+        let pool = test_pool_or_skip!();
+        let external = fake_provider().await;
+        let opened = open(&pool, &external, "github").await;
+        let visit = || {
+            let answer = Callback { state: opened["state"].clone(), code: None, error: Some("access_denied".into()) };
+            callback(State(pool.clone()), Extension(external.clone()), Query(answer))
+        };
+        let back = visit().await;
+        assert!(back.status().is_redirection());
+        assert!(back.headers()["location"].to_str().unwrap().starts_with("http://127.0.0.1:49152/external?"));
+        assert_eq!((&back.headers()["cache-control"], &back.headers()["referrer-policy"]), (&"no-store".parse().unwrap(), &"no-referrer".parse().unwrap()));
+        assert_eq!(visit().await.status(), StatusCode::GONE);
+    }
+}
