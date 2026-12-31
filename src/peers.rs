@@ -18,8 +18,8 @@ use sqlx::PgPool;
 use tracing::warn;
 use uuid::Uuid;
 
+use crate::billing::metrics::{BillingCache, BillingFreshness, BillingSummaryResponse};
 use crate::instances::{Instance, Registered};
-use crate::lemonsqueezy::{LsCache, LsFreshness, LsSummaryResponse};
 use crate::observability::Build;
 
 pub const PEER_HEADER: &str = "x-voltius-peer";
@@ -28,8 +28,8 @@ const STATS_VALID_FOR_SECS: i64 = 30;
 const FETCH_WITHIN: Duration = Duration::from_secs(2);
 const MAX_ANSWER_BYTES: usize = 8 * 1024 * 1024;
 const STATS_PATH: &str = "/internal/stats";
-const LS_FRESHNESS_PATH: &str = "/internal/lemonsqueezy/freshness";
-const LS_SUMMARY_PATH: &str = "/internal/lemonsqueezy";
+const BILLING_FRESHNESS_PATH: &str = "/internal/billing/freshness";
+const BILLING_SUMMARY_PATH: &str = "/internal/billing";
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Sealed<T> {
@@ -92,21 +92,21 @@ pub struct InstanceReport {
 #[derive(Clone)]
 pub struct Peers {
     pub instance: Arc<Instance>,
-    pub ls: LsCache,
+    pub billing: BillingCache,
     metrics: PrometheusHandle,
     build: Build,
     client: reqwest::Client,
 }
 
 impl Peers {
-    pub fn new(instance: Arc<Instance>, metrics: PrometheusHandle, ls: LsCache, build: Build) -> Self {
+    pub fn new(instance: Arc<Instance>, metrics: PrometheusHandle, billing: BillingCache, build: Build) -> Self {
         let client = reqwest::Client::builder()
             .timeout(FETCH_WITHIN)
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .build()
             .expect("build the peer HTTP client");
-        Self { instance, ls, metrics, build, client }
+        Self { instance, billing, metrics, build, client }
     }
 
     pub fn stats(&self, pool: &PgPool) -> Stats {
@@ -161,18 +161,18 @@ impl Peers {
         .await)
     }
 
-    /// Copies a peer's newer Lemon Squeezy cache, or calls Lemon Squeezy when no instance has tried for 5 minutes.
-    pub async fn sync_ls(&self, pool: &PgPool) {
-        let own = self.ls.freshness().await;
+    /// Copies a peer's newer billing cache, or calls Stripe when no instance has tried for 5 minutes.
+    pub async fn sync_billing(&self, pool: &PgPool) {
+        let own = self.billing.freshness().await;
         let others: Vec<Registered> = match crate::instances::live(pool).await {
             Ok(live) => live.into_iter().filter(|i| i.id != self.instance.id()).collect(),
             Err(e) => {
-                warn!(error = %e, "Could not list instances; Lemon Squeezy cache compared with none");
+                warn!(error = %e, "Could not list instances; billing cache compared with none");
                 Vec::new()
             }
         };
-        let seen: Vec<(String, LsFreshness)> = futures_util::future::join_all(others.into_iter().map(|peer| async move {
-            let freshness = self.fetch::<LsFreshness>(&peer.internal_url, LS_FRESHNESS_PATH).await.ok()?;
+        let seen: Vec<(String, BillingFreshness)> = futures_util::future::join_all(others.into_iter().map(|peer| async move {
+            let freshness = self.fetch::<BillingFreshness>(&peer.internal_url, BILLING_FRESHNESS_PATH).await.ok()?;
             Some((peer.internal_url, freshness))
         }))
         .await
@@ -182,13 +182,13 @@ impl Peers {
 
         let latest = seen.iter().fold(own, |latest, (_, freshness)| latest.latest(*freshness));
         if latest.refresh_due(chrono::Utc::now()) {
-            let _ = self.ls.refresh().await;
+            let _ = self.billing.refresh(pool).await;
             return;
         }
         for (internal_url, _) in seen.iter().filter(|(_, freshness)| freshness.newer_than(&own)) {
-            match self.fetch::<LsSummaryResponse>(internal_url, LS_SUMMARY_PATH).await {
-                Ok(summary) => self.ls.adopt(summary).await,
-                Err(error) => warn!(%internal_url, %error, "Could not copy a peer's Lemon Squeezy cache"),
+            match self.fetch::<BillingSummaryResponse>(internal_url, BILLING_SUMMARY_PATH).await {
+                Ok(summary) => self.billing.adopt(summary).await,
+                Err(error) => warn!(%internal_url, %error, "Could not copy a peer's billing cache"),
             }
         }
     }
@@ -211,12 +211,12 @@ async fn stats_handler(State(pool): State<PgPool>, Extension(peers): Extension<P
     Json(peers.stats(&pool))
 }
 
-async fn ls_freshness_handler(Extension(peers): Extension<Peers>) -> Json<LsFreshness> {
-    Json(peers.ls.freshness().await)
+async fn billing_freshness_handler(Extension(peers): Extension<Peers>) -> Json<BillingFreshness> {
+    Json(peers.billing.freshness().await)
 }
 
-async fn ls_summary_handler(Extension(peers): Extension<Peers>) -> Json<LsSummaryResponse> {
-    Json(peers.ls.summary().await)
+async fn billing_summary_handler(Extension(peers): Extension<Peers>) -> Json<BillingSummaryResponse> {
+    Json(peers.billing.summary().await)
 }
 
 async fn require_peer(request: Request, next: Next) -> Response {
@@ -231,8 +231,8 @@ async fn require_peer(request: Request, next: Next) -> Response {
 pub fn internal_routes(peers: Peers) -> Router<PgPool> {
     Router::new()
         .route(STATS_PATH, get(stats_handler))
-        .route(LS_FRESHNESS_PATH, get(ls_freshness_handler))
-        .route(LS_SUMMARY_PATH, get(ls_summary_handler))
+        .route(BILLING_FRESHNESS_PATH, get(billing_freshness_handler))
+        .route(BILLING_SUMMARY_PATH, get(billing_summary_handler))
         .route_layer(from_fn(require_peer))
         .layer(Extension(peers))
 }
@@ -240,7 +240,7 @@ pub fn internal_routes(peers: Peers) -> Router<PgPool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lemonsqueezy::LsMetrics;
+    use crate::billing::metrics::BillingMetrics;
     use crate::test_support::keyed;
     use chrono::{DateTime, Utc};
     use metrics_exporter_prometheus::PrometheusBuilder;
@@ -274,7 +274,7 @@ mod tests {
             }
         });
         let build = Build { version: version.into(), sha: "test".into() };
-        let peers = Peers::new(instance, recorder.handle(), LsCache::default(), build);
+        let peers = Peers::new(instance, recorder.handle(), BillingCache::default(), build);
         let app = internal_routes(peers.clone()).with_state(pool.clone());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Served { peers, addr }
@@ -310,7 +310,7 @@ mod tests {
         assert_eq!((from_a["serving"].as_bool(), from_b["serving"].as_bool()), (Some(true), Some(false)));
         assert!(from_b["metrics"].as_str().unwrap().contains(&format!("server_instance=\"{}\"", b.peers.instance.id())));
         assert!(from_b["error"].is_null());
-        assert!(from_b.get("lemonsqueezy").is_none());
+        assert!(from_b.get("billing").is_none());
 
         a.peers.instance.deregister(&pool).await;
         b.peers.instance.deregister(&pool).await;
@@ -333,9 +333,9 @@ mod tests {
         dead.deregister(&pool).await;
     }
 
-    fn refreshed(mrr_cents: i64, at: DateTime<Utc>) -> LsSummaryResponse {
-        LsSummaryResponse {
-            metrics: Some(LsMetrics { mrr_cents, ..Default::default() }),
+    fn refreshed(mrr_cents: i64, at: DateTime<Utc>) -> BillingSummaryResponse {
+        BillingSummaryResponse {
+            metrics: Some(BillingMetrics { mrr_cents, ..Default::default() }),
             refreshed_at: Some(at),
             attempted_at: Some(at),
             ..Default::default()
@@ -343,24 +343,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn every_instance_copies_the_newest_lemon_squeezy_cache_without_calling_lemon_squeezy() {
+    async fn every_instance_copies_the_newest_billing_cache_without_calling_stripe() {
         let _env = keyed();
         let pool = crate::test_pool_or_skip!();
         let a = serve(&pool, "1.0.0", &[]).await;
         let b = serve(&pool, "1.0.0", &[]).await;
         let fresh = serve(&pool, "1.0.0", &[]).await;
         let now = Utc::now();
-        a.peers.ls.adopt(refreshed(100, now - chrono::Duration::minutes(4))).await;
-        b.peers.ls.adopt(refreshed(200, now - chrono::Duration::minutes(1))).await;
+        a.peers.billing.adopt(refreshed(100, now - chrono::Duration::minutes(4))).await;
+        b.peers.billing.adopt(refreshed(200, now - chrono::Duration::minutes(1))).await;
 
         for served in [&a, &b, &fresh] {
-            served.peers.sync_ls(&pool).await;
+            served.peers.sync_billing(&pool).await;
         }
         for served in [&a, &b, &fresh] {
-            let summary = served.peers.ls.summary().await;
+            let summary = served.peers.billing.summary().await;
             assert_eq!(summary.metrics.as_ref().map(|m| m.mrr_cents), Some(200));
-            assert_eq!(summary.freshness(), b.peers.ls.freshness().await);
-            assert_eq!(summary.last_error, None, "Lemon Squeezy was called");
+            assert_eq!(summary.freshness(), b.peers.billing.freshness().await);
+            assert_eq!(summary.last_error, None, "Stripe was called");
         }
 
         for served in [a, b, fresh] {
@@ -377,7 +377,7 @@ mod tests {
         let status = |request: reqwest::RequestBuilder| async move { request.send().await.unwrap().status() };
         let now = Utc::now().timestamp();
 
-        for path in [STATS_PATH, LS_FRESHNESS_PATH, LS_SUMMARY_PATH] {
+        for path in [STATS_PATH, BILLING_FRESHNESS_PATH, BILLING_SUMMARY_PATH] {
             let url = format!("http://{}{path}", a.addr);
             assert_eq!(status(client.get(&url)).await, StatusCode::UNAUTHORIZED);
             assert_eq!(status(client.get(&url).header(PEER_HEADER, "forged.token")).await, StatusCode::UNAUTHORIZED);

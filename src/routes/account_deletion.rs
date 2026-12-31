@@ -15,11 +15,13 @@
 //! 3. Their public key is kept if a teammate's copy of a team key was wrapped by
 //!    them (migration 061 explains why), then the user row is deleted. Every
 //!    other reference cascades or goes NULL.
-//! 4. A subscription that would still renew is cancelled at Lemon Squeezy
-//!    *before* the commit. If that fails nothing is deleted
+//! 4. A subscription that would still renew is stopped at Stripe
+//!    (`cancel_at_period_end`) *before* the commit. If that fails nothing is deleted
 //!    (`502 SUBSCRIPTION_CANCEL_FAILED`): a deleted account must never keep
 //!    being billed. The reverse failure (cancelled, then the commit fails) only
 //!    leaves an existing account whose plan runs to the end of the period.
+//!    A row still billed through the legacy provider refuses the deletion with
+//!    `409 BILLING_MIGRATION_PENDING` before anything is touched.
 
 use std::future::Future;
 use std::time::Duration;
@@ -41,7 +43,7 @@ use crate::self_host;
 use crate::team_plan::after_billing_owner_change;
 use crate::sync_notifier::SyncNotifier;
 
-const LS_CANCEL_TIMEOUT: Duration = Duration::from_secs(20);
+const BILLING_CANCEL_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct BlockingTeam {
@@ -55,6 +57,8 @@ pub(crate) enum DeleteAccountError {
     NotFound,
     OwnsTeamWithMembers(Vec<BlockingTeam>),
     SubscriptionCancelFailed,
+    BillingMigrationPending,
+    PaymentPending,
     Internal,
 }
 
@@ -74,6 +78,12 @@ impl IntoResponse for DeleteAccountError {
                 StatusCode::BAD_GATEWAY,
                 serde_json::json!({ "error": "SUBSCRIPTION_CANCEL_FAILED" }),
             ),
+            Self::BillingMigrationPending => {
+                return crate::routes::coded_error(StatusCode::CONFLICT, "BILLING_MIGRATION_PENDING");
+            }
+            Self::PaymentPending => {
+                return crate::routes::coded_error(StatusCode::CONFLICT, "PAYMENT_PENDING");
+            }
             Self::Internal => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 serde_json::json!({ "error": "ACCOUNT_DELETE_FAILED" }),
@@ -100,7 +110,7 @@ fn db_err(e: sqlx::Error, what: &'static str, user_id: Uuid) -> DeleteAccountErr
     DeleteAccountError::Internal
 }
 
-/// The deletion itself, with the Lemon Squeezy call injected so tests can drive
+/// The deletion itself, with the billing-provider call injected so tests can drive
 /// both outcomes without the network. `cancel` receives the subscription id and
 /// is only called for a subscription that would still renew.
 pub(crate) async fn delete_account_inner<F, Fut>(
@@ -115,11 +125,14 @@ where
     let mut tx = pool.begin().await.map_err(|e| db_err(e, "begin", user_id))?;
 
     // Locks the row so a concurrent subscription webhook or second delete waits.
-    let renewing_subscription: Option<String> = sqlx::query_scalar::<_, Option<String>>(
-        "SELECT CASE WHEN ls_subscription_id IS NOT NULL
+    let (migration_pending, payment_pending, renewing_subscription): (bool, bool, Option<String>) = sqlx::query_as(
+        "SELECT billing_provider IS NOT DISTINCT FROM 'lemonsqueezy' AND billing_subscription_id IS NOT NULL,
+                billing_provider IS NOT DISTINCT FROM 'stripe'
+                  AND billing_subscription_status IS NOT DISTINCT FROM 'incomplete',
+                CASE WHEN billing_subscription_id IS NOT NULL
                        AND NOT subscription_cancelled
-                       AND COALESCE(ls_subscription_status, '') NOT IN ('cancelled', 'expired')
-                     THEN ls_subscription_id END
+                       AND COALESCE(billing_subscription_status, '') NOT IN ('cancelled', 'expired')
+                     THEN billing_subscription_id END
            FROM users WHERE id = $1 FOR UPDATE",
     )
     .bind(user_id)
@@ -127,6 +140,16 @@ where
     .await
     .map_err(|e| db_err(e, "lock user", user_id))?
     .ok_or(DeleteAccountError::NotFound)?;
+
+    if migration_pending {
+        info!(user_id = %user_id, "Account deletion refused: billing migration pending");
+        return Err(DeleteAccountError::BillingMigrationPending);
+    }
+
+    if payment_pending {
+        info!(user_id = %user_id, "Account deletion refused: first payment pending");
+        return Err(DeleteAccountError::PaymentPending);
+    }
 
     // FOR UPDATE on the team rows: a concurrent join takes a KEY SHARE lock on
     // the team it references, so it waits for this and then fails on the
@@ -235,16 +258,16 @@ where
     Ok(DeletedAccount { left_teams, deleted_teams, handed_over, cancelled_subscription: renewing_subscription })
 }
 
-/// Lemon Squeezy cancellation for the live server: stop renewal. Self-hosted
+/// Stripe renewal stop for the live server. Self-hosted
 /// servers have no billing, so nothing can renew there.
 async fn cancel_renewal(subscription_id: String) -> Result<(), StatusCode> {
     if self_host::is_self_hosted() {
-        warn!(subscription_id = %subscription_id, "Self-hosted: not calling Lemon Squeezy");
+        warn!(subscription_id = %subscription_id, "Self-hosted: not calling the billing provider");
         return Ok(());
     }
     match tokio::time::timeout(
-        LS_CANCEL_TIMEOUT,
-        crate::routes::billing::cancel_ls_subscription(&subscription_id),
+        BILLING_CANCEL_TIMEOUT,
+        crate::routes::billing::stop_renewal(&subscription_id),
     )
     .await
     {
@@ -303,7 +326,7 @@ mod tests {
     use std::sync::Arc;
 
     async fn no_ls(_: String) -> Result<(), StatusCode> {
-        panic!("Lemon Squeezy must not be called");
+        panic!("billing provider must not be called");
     }
 
     async fn user_exists(pool: &PgPool, id: Uuid) -> bool {
@@ -323,10 +346,10 @@ mod tests {
     }
 
     async fn set_subscription(pool: &PgPool, user: Uuid, status: &str, cancelled: bool) -> String {
-        let sub = format!("sub-{}", Uuid::new_v4());
+        let sub = format!("sub_{}", Uuid::new_v4().simple());
         sqlx::query(
-            "UPDATE users SET ls_subscription_id = $2, ls_subscription_status = $3,
-                    subscription_cancelled = $4 WHERE id = $1",
+            "UPDATE users SET billing_subscription_id = $2, billing_subscription_status = $3,
+                    subscription_cancelled = $4, billing_provider = 'stripe' WHERE id = $1",
         )
         .bind(user)
         .bind(&sub)
@@ -395,7 +418,7 @@ mod tests {
         assert!(team_exists(&pool, lonely).await, "rolled back, not half-deleted");
         assert!(team_exists(&pool, shared).await);
         let still: Option<String> =
-            sqlx::query_scalar("SELECT ls_subscription_id FROM users WHERE id = $1")
+            sqlx::query_scalar("SELECT billing_subscription_id FROM users WHERE id = $1")
                 .bind(me)
                 .fetch_one(&pool)
                 .await
@@ -554,10 +577,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deletion_stops_stripe_renewal_before_commit() {
+        let pool = test_pool_or_skip!();
+        let me = seed_user(&pool).await;
+        let sub = set_subscription(&pool, me, "active", false).await;
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let seen2 = seen.clone();
+        let pool2 = pool.clone();
+
+        delete_account_inner(&pool, me, move |id| async move {
+            assert!(user_exists(&pool2, me).await, "cancel runs before the commit");
+            *seen2.lock().unwrap() = Some(id);
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let id = seen.lock().unwrap().clone().unwrap();
+        assert_eq!(id, sub);
+        assert!(id.starts_with("sub_"));
+        assert!(!user_exists(&pool, me).await);
+    }
+
+    #[tokio::test]
+    async fn deletion_of_lemonsqueezy_row_is_409_migration_pending() {
+        let pool = test_pool_or_skip!();
+        let me = seed_user(&pool).await;
+        set_subscription(&pool, me, "active", false).await;
+        sqlx::query("UPDATE users SET billing_provider = 'lemonsqueezy' WHERE id = $1")
+            .bind(me)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let team = seed_team_with_roles(&pool, me).await;
+
+        let err = delete_account_inner(&pool, me, no_ls).await.unwrap_err();
+
+        assert_eq!(err, DeleteAccountError::BillingMigrationPending);
+        assert_eq!(err.into_response().status(), StatusCode::CONFLICT);
+        assert!(user_exists(&pool, me).await);
+        assert!(team_exists(&pool, team).await);
+    }
+
+    #[tokio::test]
+    async fn deletion_with_pending_first_payment_is_409() {
+        let pool = test_pool_or_skip!();
+        let me = seed_user(&pool).await;
+        set_subscription(&pool, me, "incomplete", false).await;
+
+        let err = delete_account_inner(&pool, me, no_ls).await.unwrap_err();
+
+        assert_eq!(err, DeleteAccountError::PaymentPending);
+        let res = err.into_response();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json, serde_json::json!({"error": "PAYMENT_PENDING"}));
+        assert!(user_exists(&pool, me).await);
+    }
+
+    #[tokio::test]
+    async fn a_lemonsqueezy_row_without_subscription_is_deleted() {
+        let pool = test_pool_or_skip!();
+        let me = seed_user(&pool).await;
+        sqlx::query(
+            "UPDATE users SET billing_provider = 'lemonsqueezy', billing_customer_id = 'ls_cus_1'
+              WHERE id = $1",
+        )
+        .bind(me)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let out = delete_account_inner(&pool, me, no_ls).await.unwrap();
+
+        assert_eq!(out.cancelled_subscription, None);
+        assert!(!user_exists(&pool, me).await);
+    }
+
+    #[tokio::test]
     async fn a_failed_cancellation_keeps_the_account() {
         let pool = test_pool_or_skip!();
         let me = seed_user(&pool).await;
-        set_subscription(&pool, me, "on_trial", false).await;
+        set_subscription(&pool, me, "trialing", false).await;
         let team = seed_team_with_roles(&pool, me).await;
 
         let err = delete_account_inner(&pool, me, |_| async { Err(StatusCode::BAD_GATEWAY) })

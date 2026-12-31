@@ -60,7 +60,7 @@ struct TeamPlanRow {
     subscription_tier: String,
     trial_ends_at: Option<chrono::DateTime<chrono::Utc>>,
     admin_override: bool,
-    ls_subscription_id: Option<String>,
+    billing_subscription_id: Option<String>,
 }
 
 impl TeamPlanRow {
@@ -69,7 +69,7 @@ impl TeamPlanRow {
             self.subscription_tier.clone(),
             self.trial_ends_at,
             self.admin_override,
-            self.ls_subscription_id.clone(),
+            self.billing_subscription_id.clone(),
         )
     }
 

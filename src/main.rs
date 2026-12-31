@@ -1,5 +1,6 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods))] // tests set up and restore the environment directly
 mod auth;
+mod billing;
 mod body_drain;
 mod db;
 mod email;
@@ -8,7 +9,6 @@ mod entitlement;
 mod features;
 mod handles;
 mod last_seen;
-mod lemonsqueezy;
 mod login_sessions;
 mod models;
 mod object_authz;
@@ -200,6 +200,11 @@ async fn main() {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
 
+    if let Some(msg) = billing::startup_misconfiguration() {
+        tracing::error!("{msg}");
+        std::process::exit(1);
+    }
+
     let mut args = std::env::args().skip(1);
     if args.next().as_deref() == Some("send-test-email") {
         let Some(to) = args.next() else {
@@ -389,14 +394,14 @@ async fn main() {
     let peers = peers::Peers::new(
         instance.clone(),
         metrics_handle.clone(),
-        lemonsqueezy::LsCache::default(),
+        billing::metrics::BillingCache::default(),
         observability::Build::current(),
     );
     {
         let peers = peers.clone();
-        jobs::spawn_every(pool.clone(), jobs::Job::LemonSqueezy, lemonsqueezy::SYNC_EVERY, move |pool| {
+        jobs::spawn_every(pool.clone(), jobs::Job::Billing, billing::metrics::SYNC_EVERY, move |pool| {
             let peers = peers.clone();
-            async move { peers.sync_ls(&pool).await }
+            async move { peers.sync_billing(&pool).await }
         });
     }
     tracing::info!(
@@ -473,13 +478,10 @@ async fn main() {
         .layer(middleware::from_fn(rate_limit::waitlist_rate_limit))
         .layer(Extension(waitlist_limiter));
 
-    // Webhooks — public, signature-verified internally. Lemon Squeezy is disabled in self-hosted
+    // Webhooks — public, signature-verified internally. Stripe is disabled in self-hosted
     // mode; Resend is routed after the layers so self-hosters keep bounce tracking.
     let webhooks = Router::new()
-        .route(
-            "/v1/webhooks/lemonsqueezy",
-            post(routes::webhooks::lemonsqueezy_webhook),
-        )
+        .route("/v1/webhooks/stripe", post(routes::webhooks::stripe_webhook))
         .layer(middleware::from_fn(self_host::block_when_self_hosted))
         .layer(Extension(notifier.clone()))
         .route("/v1/webhooks/resend", post(routes::resend_webhook::resend_webhook));
@@ -879,6 +881,19 @@ async fn main() {
         .route("/v1/billing/portal", post(routes::billing::get_portal))
         .route("/v1/billing/seats", post(routes::billing::update_seats))
         .route(
+            "/v1/billing/upgrade/preview",
+            post(routes::billing_upgrade::preview_upgrade),
+        )
+        .route(
+            "/v1/billing/upgrade",
+            post(routes::billing_upgrade::apply_upgrade),
+        )
+        .route(
+            "/v1/billing/downgrade",
+            post(routes::billing_downgrade::schedule_downgrade)
+                .delete(routes::billing_downgrade::cancel_downgrade),
+        )
+        .route(
             "/v1/billing/subscription",
             get(routes::billing::get_subscription),
         )
@@ -911,8 +926,12 @@ async fn main() {
     let admin_routes = Router::new()
         .route("/v1/admin/overview", get(routes::admin::get_overview))
         .route(
+            "/v1/admin/billing/summary",
+            get(routes::admin::get_billing_summary),
+        )
+        .route(
             "/v1/admin/lemonsqueezy/summary",
-            get(routes::admin::get_lemonsqueezy_summary),
+            get(routes::admin::get_billing_summary),
         )
         .route(
             "/v1/admin/users/export",

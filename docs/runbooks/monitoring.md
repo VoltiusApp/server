@@ -89,25 +89,25 @@ relay to an unreachable owner below apply (`INTERNAL_URL`, port 8081, equal `JWT
 During a rolling deploy an instance still on a release without `/internal/stats` answers
 `404 Not Found`.
 
-`/internal/stats`, `/internal/lemonsqueezy/freshness` and `/internal/lemonsqueezy` take a token in
+`/internal/stats`, `/internal/billing/freshness` and `/internal/billing` take a token in
 `x-voltius-peer`, signed with a key derived from `JWT_SECRET` like the relay identity and valid for
 30 s; without one they answer 401. They are only for peers: the admin dashboard reads
 `/v1/admin/instances`. A peer answer over 8 MiB is refused.
 
-## Lemon Squeezy summary
+## Billing summary
 
-Each instance keeps the Lemon Squeezy numbers in memory. Every 30 s one instance at a time
-(`jobs::Job::LemonSqueezy`) asks each peer only when it last refreshed and last tried
-(`/internal/lemonsqueezy/freshness`). If nobody has tried Lemon Squeezy in the last 5 minutes it
-calls Lemon Squeezy itself; otherwise it copies the cache (`/internal/lemonsqueezy`) of each peer
+Each instance keeps the billing numbers in memory. Every 30 s one instance at a time
+(`jobs::Job::Billing`) asks each peer only when it last refreshed and last tried
+(`/internal/billing/freshness`). If nobody has tried Stripe in the last 5 minutes it
+calls Stripe itself; otherwise it copies the cache (`/internal/billing`) of each peer
 that is newer than its own, keeping the numbers from the newest successful refresh and the error
-from the latest attempt. So Lemon Squeezy is called about once every 5 minutes whatever the number
+from the latest attempt. So Stripe is called about once every 5 minutes whatever the number
 of instances, and the cache with its customer emails crosses the internal network only when it
 changed.
 
-`GET /v1/admin/lemonsqueezy/summary` answers from the answering instance's own cache, at most about
+`GET /v1/admin/billing/summary` answers from the answering instance's own cache, at most about
 30 s behind the newest; a new instance has a peer's numbers after its first job run.
-`?refresh=true` calls Lemon Squeezy on the answering instance first.
+`?refresh=true` calls Stripe on the answering instance first.
 
 ## `/health` versus `/health/deep`
 

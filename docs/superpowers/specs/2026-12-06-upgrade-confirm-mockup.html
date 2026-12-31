@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8"><title>Upgrade — maquette</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0a0a0f;color:#e4e4e7;font:14px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}
+.note{max-width:1100px;margin:18px auto 0;padding:10px 14px;border:1px dashed #3f3f46;border-radius:10px;color:#a1a1aa;font-size:13px}
+.note b{color:#e4e4e7}
+.stage{position:relative;max-width:1100px;margin:16px auto 40px;border:1px solid #1e1e2e;border-radius:16px;overflow:hidden}
+header{height:56px;border-bottom:1px solid #1e1e2e;display:flex;align-items:center;justify-content:space-between;padding:0 24px;font-weight:600;color:#fff}
+.out{font-size:12px;color:#71717a;border:1px solid #1e1e2e;padding:6px 12px;border-radius:8px;font-weight:400}
+main{padding:40px 24px 60px}
+.mono{font-family:ui-monospace,monospace;font-size:12px;color:#22d3ee;margin:0 0 12px}
+.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:20px}
+.card{border:1px solid #1e1e2e;background:#111118;border-radius:16px;padding:24px;position:relative;min-height:230px}
+.card.act{border-color:rgba(6,182,212,.5);background:rgba(6,182,212,.05)}
+.badge{position:absolute;top:-12px;left:50%;transform:translateX(-50%);background:#06b6d4;color:#000;font-size:12px;font-weight:600;padding:3px 12px;border-radius:99px}
+.pn{color:#a1a1aa;font-size:13px}.pp{font-size:28px;font-weight:700;color:#fff}.pp small{font-size:13px;color:#71717a;font-weight:400}
+.btn{display:block;width:100%;margin-top:24px;padding:10px;border-radius:12px;font-weight:600;font-size:13px;text-align:center;border:1px solid #1e1e2e;color:#a1a1aa}
+.btn.cy{background:#06b6d4;color:#000;border-color:#06b6d4}
+.overlay{position:absolute;inset:0;background:rgba(0,0,0,.72);backdrop-filter:blur(3px);display:flex;align-items:center;justify-content:center}
+.modal{width:460px;border:1px solid #1e1e2e;background:#111118;border-radius:18px;padding:28px;box-shadow:0 20px 60px rgba(0,0,0,.6)}
+.modal h3{margin:0;color:#fff;font-size:20px}
+.sub{color:#71717a;font-size:13px;margin:4px 0 20px}
+.seats{display:flex;align-items:center;gap:10px;margin-bottom:18px;font-size:12px;color:#71717a}
+.sb{width:28px;height:28px;border-radius:8px;border:1px solid #1e1e2e;background:#0a0a0f;color:#a1a1aa;display:inline-flex;align-items:center;justify-content:center}
+.sv{color:#fff;font-weight:600;font-size:14px;width:28px;text-align:center}
+.rows{border-top:1px solid #1e1e2e;padding-top:14px}
+.r{display:flex;justify-content:space-between;font-size:13px;padding:5px 0;color:#a1a1aa}
+.r span:last-child{color:#e4e4e7;font-variant-numeric:tabular-nums}
+.r.neg span:last-child{color:#22d3ee}
+.total{display:flex;justify-content:space-between;border-top:1px solid #1e1e2e;margin-top:10px;padding-top:12px;color:#fff;font-weight:700;font-size:16px}
+.then{font-size:12px;color:#71717a;margin:6px 0 18px}
+.pay{display:flex;align-items:center;gap:8px;font-size:12px;color:#a1a1aa;background:#0a0a0f;border:1px solid #1e1e2e;border-radius:10px;padding:8px 12px;margin-bottom:18px}
+.acts{display:flex;gap:10px}.acts .btn{margin:0}
+.fine{font-size:11px;color:#52525b;margin-top:12px;text-align:center}
+.pin{position:absolute;background:#f59e0b;color:#000;font-size:11px;font-weight:700;border-radius:99px;width:20px;height:20px;display:flex;align-items:center;justify-content:center}
+.legend{max-width:1100px;margin:0 auto 40px;color:#a1a1aa;font-size:13px}
+.legend li{margin:4px 0}.legend b{color:#f59e0b}
+</style></head><body>
+<div class="note"><b>Maquette — portail web, page Compte.</b> Un abonné Pro annuel clique sur « Upgrade to Teams ». Au lieu d'ouvrir le portail Stripe (qui ne sait pas changer de plan), le portail ouvre cette fenêtre. Les montants viennent d'un aperçu Stripe (exemple ci-dessous : upgrade le 1er mars 2027, abonnement Pro annuel renouvelé le 5 déc.). Le texte reste en anglais comme le reste du portail.</div>
+
+<div class="stage">
+  <header><span>⚡ Voltius</span><span class="out">Sign out</span></header>
+  <main>
+    <p class="mono">— plans</p>
+    <div class="grid">
+      <div class="card"><div class="pn">Free</div><div class="pp">$0</div><span class="btn">Cancel subscription</span></div>
+      <div class="card act"><span class="badge">Current plan</span><div class="pn">Pro</div><div class="pp">$7 <small>/ month</small></div><span class="btn">Current plan</span></div>
+      <div class="card"><div class="pn">Teams</div><div class="pp">$45 <small>/ month</small></div><span class="btn cy">Upgrade to Teams</span></div>
+      <div class="card"><div class="pn">Business</div><div class="pp">$75 <small>/ month</small></div><span class="btn cy">Upgrade to Business</span></div>
+    </div>
+  </main>
+
+  <div class="overlay">
+    <div class="modal" style="position:relative">
+      <h3>Upgrade to Teams</h3>
+      <p class="sub">Your Pro subscription becomes Teams. Same card, same renewal date.</p>
+
+      <div class="seats"><span>Seats</span><span class="sb">−</span><span class="sv">3</span><span class="sb">+</span><span>min. 3 · billed annually</span></div>
+
+      <div class="rows">
+        <div class="r"><span>Teams · 3 seats · Mar 1 – Dec 5, 2027</span><span>$412.77</span></div>
+        <div class="r neg"><span>Unused time on Pro</span><span>−$64.21</span></div>
+        <div class="r"><span>Tax</span><span>$69.71</span></div>
+      </div>
+      <div class="total"><span>Due today</span><span>$418.27</span></div>
+      <p class="then">Then $540.00 + tax per year, renewing Dec 5, 2027.</p>
+
+      <div class="pay">💳 <span>Charged to <b style="color:#e4e4e7">Visa •••• 4242</b></span></div>
+
+      <div class="acts">
+        <span class="btn">Cancel</span>
+        <span class="btn cy">Confirm and pay $418.27</span>
+      </div>
+      <p class="fine">Payments are processed by Stripe, our reseller and merchant of record.</p>
+
+      <span class="pin" style="top:94px;left:-10px">1</span>
+      <span class="pin" style="top:140px;left:-10px">2</span>
+      <span class="pin" style="top:236px;left:-10px">3</span>
+      <span class="pin" style="top:300px;left:-10px">4</span>
+    </div>
+  </div>
+</div>
+
+<ol class="legend">
+  <li><b>1</b> — Les sièges se choisissent ici (minimum 3). Changer le nombre recalcule l'aperçu.</li>
+  <li><b>2</b> — Le crédit pour la période Pro non utilisée est déduit automatiquement (prorata Stripe).</li>
+  <li><b>3</b> — Le montant affiché est exactement celui qui sera prélevé, taxe comprise. Le rythme reste celui de l'abonnement actuel (annuel ici) : le sélecteur Annual/Monthly de la page ne s'applique pas à un upgrade.</li>
+  <li><b>4</b> — La carte enregistrée est rappelée et il n'y a aucune redirection. En cas d'échec de paiement (carte refusée, 3-D Secure), on renvoie vers la facture Stripe à régler, comme pour un premier paiement en attente.</li>
+</ol>
+</body></html>

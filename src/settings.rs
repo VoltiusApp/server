@@ -94,16 +94,21 @@ settings! {
     CorsOrigins => "CORS_ORIGINS",
 
     // Billing (hosted service only)
+    StripeSecretKey => "STRIPE_SECRET_KEY",
+    StripeWebhookSecret => "STRIPE_WEBHOOK_SECRET",
+    StripeApiBase => "STRIPE_API_BASE",
+    BillingReturnUrl => "BILLING_RETURN_URL",
+    BillingPriceProMonthly => "BILLING_PRICE_PRO_MONTHLY",
+    BillingPriceProYearly => "BILLING_PRICE_PRO_YEARLY",
+    BillingPriceTeamsMonthly => "BILLING_PRICE_TEAMS_MONTHLY",
+    BillingPriceTeamsYearly => "BILLING_PRICE_TEAMS_YEARLY",
+    BillingPriceBusinessMonthly => "BILLING_PRICE_BUSINESS_MONTHLY",
+    BillingPriceBusinessYearly => "BILLING_PRICE_BUSINESS_YEARLY",
+    BillingProductPro => "BILLING_PRODUCT_PRO",
+    BillingProductTeams => "BILLING_PRODUCT_TEAMS",
+    BillingProductBusiness => "BILLING_PRODUCT_BUSINESS",
+    // Read only to refuse a start that would turn the hosted service into a self-hosted one.
     LemonsqueezyApiKey => "LEMONSQUEEZY_API_KEY",
-    LemonsqueezyStoreId => "LEMONSQUEEZY_STORE_ID",
-    LemonsqueezySigningSecret => "LEMONSQUEEZY_SIGNING_SECRET",
-    LsTestMode => "LS_TEST_MODE",
-    LsVariantProMonthly => "LS_VARIANT_PRO_MONTHLY",
-    LsVariantProYearly => "LS_VARIANT_PRO_YEARLY",
-    LsVariantTeamsMonthly => "LS_VARIANT_TEAMS_MONTHLY",
-    LsVariantTeamsYearly => "LS_VARIANT_TEAMS_YEARLY",
-    LsVariantBusinessMonthly => "LS_VARIANT_BUSINESS_MONTHLY",
-    LsVariantBusinessYearly => "LS_VARIANT_BUSINESS_YEARLY",
 }
 
 /// Settings an admin can change in the dashboard. Each one takes effect without a restart: the
