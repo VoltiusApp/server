@@ -151,9 +151,6 @@ async fn run_daily_retention(
     user_purge_grace_days: i64,
 ) {
     expire_and_purge(pool, user_purge_grace_days).await;
-    if let Err(e) = device_approvals::sweep(pool).await {
-        tracing::error!(error = %e, "Expired sign-in cleanup failed");
-    }
     match sqlx::query(
         r#"DELETE FROM audit_logs
            USING teams
@@ -307,6 +304,12 @@ async fn main() {
                 jobs::exclusive(&pool, jobs::Job::RateLimits, || async {
                     if let Err(e) = rate_limit::sweep_counters(&pool).await {
                         tracing::error!(error = %e, "Rate limit counter sweep failed");
+                    }
+                })
+                .await;
+                jobs::exclusive(&pool, jobs::Job::SignIns, || async {
+                    if let Err(e) = device_approvals::sweep(&pool).await {
+                        tracing::error!(error = %e, "Expired sign-in sweep failed");
                     }
                 })
                 .await;
@@ -487,7 +490,8 @@ async fn main() {
         .route("/v1/auth/external/approvals/{id}/cancel", post(routes::device_approvals::cancel))
         .layer(middleware::from_fn(rate_limit::auth_rate_limit))
         .layer(Extension(beside_sign_in("auth_external")))
-        .layer(Extension(device_approval_limiter));
+        .layer(Extension(device_approval_limiter))
+        .layer(Extension(drain.clone()));
 
     let waitlist = Router::new()
         .route(

@@ -6,9 +6,8 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
-use tokio::sync::broadcast::error::RecvError;
-use tokio::time::Instant;
+use sqlx::{PgConnection, PgPool};
+use tokio::sync::broadcast::{error::RecvError, Receiver};
 use uuid::Uuid;
 
 use crate::enrollment::mint_secret;
@@ -16,6 +15,7 @@ use crate::external_auth::{db_failure, Identity};
 use crate::login_sessions::{label, Device};
 use crate::passkeys::digest;
 use crate::routes::ApiError;
+use crate::shutdown::Drain;
 use crate::sync_notifier::{SyncEvent, SyncNotifier};
 
 const APPROVAL_MINUTES: i32 = 5;
@@ -60,6 +60,8 @@ pub struct Request {
     pub device_name: Option<String>,
     pub device_platform: Option<String>,
     pub commitment: String,
+    /// Tells a device whether the answer that got in was its own.
+    pub answer: Option<String>,
     pub opening: Option<String>,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
@@ -69,7 +71,7 @@ fn gone() -> ApiError {
     ApiError::coded(StatusCode::GONE, "DEVICE_APPROVAL_EXPIRED")
 }
 
-fn message(value: &str) -> Result<&str, ApiError> {
+pub fn message(value: &str) -> Result<&str, ApiError> {
     let fits = !value.is_empty() && value.len() <= MAX_MESSAGE && value.bytes().all(|b| b.is_ascii_graphic());
     fits.then_some(value).ok_or_else(|| StatusCode::BAD_REQUEST.into())
 }
@@ -144,59 +146,76 @@ async fn progress(pool: &PgPool, id: Uuid, secret: &str) -> Result<(Uuid, Progre
 pub async fn wait(
     pool: &PgPool,
     notifier: &SyncNotifier,
+    drain: &Drain,
     id: Uuid,
     secret: &str,
     seen: Stage,
 ) -> Result<Progress, ApiError> {
     let mut events = notifier.subscribe();
-    let deadline = Instant::now() + WAIT_FOR;
-    loop {
-        let (user_id, progress) = progress(pool, id, secret).await?;
-        if progress.state != seen {
-            return Ok(progress);
+    let give_up = async {
+        tokio::select! {
+            () = tokio::time::sleep(WAIT_FOR) => {}
+            () = drain.stopping() => {}
         }
-        loop {
-            match tokio::time::timeout_at(deadline, events.recv()).await {
-                Err(_) | Ok(Err(RecvError::Closed)) => return Ok(progress),
-                Ok(Ok(SyncEvent::ListenerLost) | Err(RecvError::Lagged(_))) => break,
-                Ok(Ok(event)) if event.is_device_approval_change(user_id) => break,
-                Ok(Ok(_)) => {}
-            }
+    };
+    tokio::pin!(give_up);
+    loop {
+        let (user_id, current) = progress(pool, id, secret).await?;
+        if current.state != seen {
+            return Ok(current);
+        }
+        tokio::select! {
+            () = &mut give_up => return Ok(progress(pool, id, secret).await?.1),
+            () = changed(&mut events, user_id) => {}
         }
     }
 }
 
-/// Who may take a step: any device of the account, or the new device that holds the request's secret.
-#[derive(Clone, Copy)]
-pub enum Party<'a> {
-    Account(Uuid),
-    NewDevice(&'a str),
+/// Resolves when this account's request may have changed, missed events included.
+async fn changed(events: &mut Receiver<SyncEvent>, user_id: Uuid) {
+    loop {
+        match events.recv().await {
+            Ok(SyncEvent::ListenerLost) | Err(RecvError::Lagged(_)) => return,
+            Ok(event) if event.is_device_approval_change(user_id) => return,
+            Ok(_) => {}
+            Err(RecvError::Closed) => std::future::pending().await,
+        }
+    }
 }
 
+/// `account` steps come from any signed-in device, `secret` ones from the new device that opened the request.
 pub enum Step<'a> {
-    Answer(&'a str),
-    Open(&'a str),
-    Approve(&'a str),
-    Refuse,
+    Answer { account: Uuid, answer: &'a str },
+    Approve { account: Uuid, sealed: &'a str },
+    Refuse { account: Uuid },
+    Open { secret: &'a str, opening: &'a str },
+    Cancel { secret: &'a str },
 }
 
-/// Steps only happen in order and once, so two devices answering at the same time can't both win.
-pub async fn advance(
-    pool: &PgPool,
-    notifier: &SyncNotifier,
-    id: Uuid,
-    party: Party<'_>,
-    step: Step<'_>,
-) -> Result<(), ApiError> {
-    let (owner, holder) = match party {
-        Party::Account(user_id) => ("user_id::text", user_id.to_string()),
-        Party::NewDevice(secret) => ("secret_hash", digest(secret)),
-    };
-    let (change, after, value) = match step {
-        Step::Answer(value) => ("answer = $3", "answer IS NULL", Some(value)),
-        Step::Open(value) => ("opening = $3", "answer IS NOT NULL AND opening IS NULL", Some(value)),
-        Step::Approve(value) => ("sealed = $3", "opening IS NOT NULL AND sealed IS NULL", Some(value)),
-        Step::Refuse => ("refused_at = now()", "sealed IS NULL", None),
+/// Steps only happen in order, and two devices answering at once can't both win.
+/// Repeating the same step succeeds, for a client whose response got lost.
+pub async fn advance(pool: &PgPool, notifier: &SyncNotifier, id: Uuid, step: Step<'_>) -> Result<(), ApiError> {
+    const OF_ACCOUNT: &str = "user_id::text";
+    const OF_NEW_DEVICE: &str = "secret_hash";
+    const REFUSE: (&str, &str) = ("refused_at = now()", "sealed IS NULL");
+    let (owner, holder, (change, after), value) = match step {
+        Step::Answer { account, answer } => {
+            (OF_ACCOUNT, account.to_string(), ("answer = $3", "(answer IS NULL OR answer = $3)"), Some(answer))
+        }
+        Step::Approve { account, sealed } => (
+            OF_ACCOUNT,
+            account.to_string(),
+            ("sealed = $3", "opening IS NOT NULL AND (sealed IS NULL OR sealed = $3)"),
+            Some(sealed),
+        ),
+        Step::Open { secret, opening } => (
+            OF_NEW_DEVICE,
+            digest(secret),
+            ("opening = $3", "answer IS NOT NULL AND (opening IS NULL OR opening = $3)"),
+            Some(opening),
+        ),
+        Step::Refuse { account } => (OF_ACCOUNT, account.to_string(), REFUSE, None),
+        Step::Cancel { secret } => (OF_NEW_DEVICE, digest(secret), REFUSE, None),
     };
     let sql = format!(
         "UPDATE device_approvals SET {change}
@@ -212,9 +231,15 @@ pub async fn advance(
     Ok(())
 }
 
+/// Drops the account's open request. The caller notifies once its transaction is committed.
+pub async fn withdraw(conn: &mut PgConnection, user_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM device_approvals WHERE user_id = $1").bind(user_id).execute(conn).await?;
+    Ok(())
+}
+
 pub async fn pending(pool: &PgPool, user_id: Uuid) -> Result<Option<Request>, ApiError> {
     sqlx::query_as(&format!(
-        "SELECT id, {STATE} AS state, device_name, device_platform, commitment, opening, created_at, expires_at
+        "SELECT id, {STATE} AS state, device_name, device_platform, commitment, answer, opening, created_at, expires_at
          FROM device_approvals
          WHERE user_id = $1 AND expires_at > now() AND refused_at IS NULL AND sealed IS NULL"
     ))

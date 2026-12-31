@@ -11,11 +11,13 @@ use tracing::info;
 use uuid::Uuid;
 
 use crate::auth::AuthUser;
+use crate::device_approvals;
 use crate::external_auth::{self, db_failure, Callback, ExternalAuth};
 use crate::passkeys::ReturnTo;
 use crate::routes::auth::require_auth_key;
 use crate::routes::two_factor::StepUpRequest;
 use crate::routes::ApiError;
+use crate::sync_notifier::SyncNotifier;
 use crate::two_factor::{self, Refusal, SeedCipher};
 
 #[derive(Deserialize)]
@@ -187,23 +189,32 @@ pub async fn link(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Also drops an open device approval: it may come from the provider account being removed.
+pub(crate) async fn remove(pool: &PgPool, user_id: Uuid, provider: &str) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let removed = sqlx::query("DELETE FROM user_external_identities WHERE user_id = $1 AND provider = $2")
+        .bind(user_id)
+        .bind(provider)
+        .execute(&mut *tx)
+        .await?;
+    device_approvals::withdraw(&mut tx, user_id).await?;
+    tx.commit().await?;
+    Ok(removed.rows_affected() == 1)
+}
+
 pub async fn unlink(
     State(pool): State<PgPool>,
     Extension(auth): Extension<AuthUser>,
+    Extension(notifier): Extension<SyncNotifier>,
     Extension(cipher): Extension<SeedCipher>,
     Path(provider): Path<String>,
     Json(body): Json<StepUpRequest>,
 ) -> Result<StatusCode, Response> {
     step_up(&pool, &cipher, auth.0, &body).await.map_err(IntoResponse::into_response)?;
-    let removed = sqlx::query("DELETE FROM user_external_identities WHERE user_id = $1 AND provider = $2")
-        .bind(auth.0)
-        .bind(&provider)
-        .execute(&pool)
-        .await
-        .map_err(|e| db_failure(e).into_response())?;
-    if removed.rows_affected() == 0 {
+    if !remove(&pool, auth.0, &provider).await.map_err(|e| db_failure(e).into_response())? {
         return Err(StatusCode::NOT_FOUND.into_response());
     }
+    notifier.notify_device_approval_changed(auth.0);
     info!(user_id = %auth.0, provider, "Unlinked a sign-in provider");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -376,7 +387,7 @@ mod tests {
 
         let step_up = || Json(step_up_request("key", SecondFactorProof::default()));
         let unlink = || {
-            unlink(State(pool.clone()), Extension(AuthUser(user_id)), Extension(SeedCipher::for_tests()), Path("github".into()), step_up())
+            unlink(State(pool.clone()), Extension(AuthUser(user_id)), Extension(SyncNotifier::new()), Extension(SeedCipher::for_tests()), Path("github".into()), step_up())
         };
         assert_eq!(unlink().await.unwrap(), StatusCode::NO_CONTENT);
         assert_eq!(unlink().await.unwrap_err().status(), StatusCode::NOT_FOUND);
@@ -452,6 +463,7 @@ mod tests {
             unlink(
                 State(pool.clone()),
                 Extension(AuthUser(user.uid)),
+                Extension(SyncNotifier::new()),
                 Extension(SeedCipher::for_tests()),
                 Path("github".into()),
                 Json(step_up_request(AUTH_KEY, proof)),

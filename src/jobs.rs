@@ -14,6 +14,7 @@ pub enum Job {
     RateLimits,
     Sessions,
     Billing,
+    SignIns,
 }
 
 impl Job {
@@ -26,6 +27,7 @@ impl Job {
             Job::RateLimits => 0x0076_6F6C_7469_0005,
             Job::Sessions => 0x0076_6F6C_7469_0006,
             Job::Billing => 0x0076_6F6C_7469_0007,
+            Job::SignIns => 0x0076_6F6C_7469_0008,
         }
     }
 }

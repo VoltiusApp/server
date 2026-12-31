@@ -9,11 +9,12 @@ use tracing::info;
 use uuid::Uuid;
 
 use crate::auth::AuthUser;
-use crate::device_approvals::{self, advance, Opened, Party, Progress, Request, Stage, Step};
+use crate::device_approvals::{self, advance, Opened, Progress, Request, Stage, Step};
 use crate::external_auth;
 use crate::login_sessions::Device;
 use crate::rate_limit::{check_budget, DeviceApprovalRateLimiter};
 use crate::routes::ApiError;
+use crate::shutdown::Drain;
 use crate::sync_notifier::SyncNotifier;
 
 #[derive(Deserialize)]
@@ -33,6 +34,7 @@ pub async fn open(
 ) -> Result<(StatusCode, Json<Opened>), ApiError> {
     let identity = external_auth::read_ticket(&pool, &body.ticket).await?;
     let user_id = device_approvals::linked_account(&pool, &identity).await?;
+    device_approvals::message(&body.commitment)?;
     check_budget(&limiter, user_id, "device_approval").await?;
     let opened = device_approvals::open(&pool, &notifier, user_id, &body.commitment, &body.device).await?;
     info!(user_id = %user_id, "A new device asked for approval");
@@ -48,10 +50,11 @@ pub struct WaitRequest {
 pub async fn wait(
     State(pool): State<PgPool>,
     Extension(notifier): Extension<SyncNotifier>,
+    Extension(drain): Extension<Drain>,
     Path(id): Path<Uuid>,
     Json(body): Json<WaitRequest>,
 ) -> Result<Json<Progress>, ApiError> {
-    device_approvals::wait(&pool, &notifier, id, &body.secret, body.seen).await.map(Json)
+    device_approvals::wait(&pool, &notifier, &drain, id, &body.secret, body.seen).await.map(Json)
 }
 
 #[derive(Deserialize)]
@@ -66,7 +69,7 @@ pub async fn reveal(
     Path(id): Path<Uuid>,
     Json(body): Json<RevealRequest>,
 ) -> Result<StatusCode, ApiError> {
-    advance(&pool, &notifier, id, Party::NewDevice(&body.secret), Step::Open(&body.opening)).await?;
+    advance(&pool, &notifier, id, Step::Open { secret: &body.secret, opening: &body.opening }).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -81,7 +84,7 @@ pub async fn cancel(
     Path(id): Path<Uuid>,
     Json(body): Json<CancelRequest>,
 ) -> Result<StatusCode, ApiError> {
-    advance(&pool, &notifier, id, Party::NewDevice(&body.secret), Step::Refuse).await?;
+    advance(&pool, &notifier, id, Step::Cancel { secret: &body.secret }).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -109,11 +112,11 @@ pub async fn reply(
     Json(body): Json<Reply>,
 ) -> Result<StatusCode, ApiError> {
     let step = match &body {
-        Reply::Answer { answer } => Step::Answer(answer),
-        Reply::Approve { sealed } => Step::Approve(sealed),
-        Reply::Refuse => Step::Refuse,
+        Reply::Answer { answer } => Step::Answer { account: auth.0, answer },
+        Reply::Approve { sealed } => Step::Approve { account: auth.0, sealed },
+        Reply::Refuse => Step::Refuse { account: auth.0 },
     };
-    advance(&pool, &notifier, id, Party::Account(auth.0), step).await?;
+    advance(&pool, &notifier, id, step).await?;
     match body {
         Reply::Answer { .. } => {}
         Reply::Approve { .. } => info!(user_id = %auth.0, "A new device was approved"),
@@ -128,12 +131,13 @@ mod tests {
     use crate::external_auth::seed_ticket;
     use crate::rate_limit::RateLimiter;
     use crate::test_pool_or_skip;
-    use crate::test_support::seed_user;
+    use crate::test_support::{seed_user, started_notifier};
     use std::time::Duration;
 
     struct Case {
         pool: PgPool,
         notifier: SyncNotifier,
+        drain: Drain,
         user: Uuid,
         ticket: String,
     }
@@ -150,7 +154,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        Case { pool, notifier: SyncNotifier::new(), user, ticket }
+        Case { pool, notifier: SyncNotifier::new(), drain: Drain::new(), user, ticket }
     }
 
     impl Case {
@@ -186,7 +190,8 @@ mod tests {
 
         async fn wait(&self, id: Uuid, secret: &str, seen: Stage) -> Result<Progress, ApiError> {
             let body = WaitRequest { secret: secret.into(), seen };
-            wait(State(self.pool.clone()), Extension(self.notifier.clone()), Path(id), Json(body)).await.map(|Json(p)| p)
+            let (notifier, drain) = (Extension(self.notifier.clone()), Extension(self.drain.clone()));
+            wait(State(self.pool.clone()), notifier, drain, Path(id), Json(body)).await.map(|Json(p)| p)
         }
     }
 
@@ -208,7 +213,10 @@ mod tests {
         assert_eq!(case.reveal(id, &secret).await, StatusCode::GONE, "nothing to open before the answer");
         assert_eq!(case.reply(case.user, id, approve()).await, StatusCode::GONE);
         assert_eq!(case.reply(case.user, id, answer()).await, StatusCode::NO_CONTENT);
-        assert_eq!(case.reply(case.user, id, answer()).await, StatusCode::GONE, "only one device answers");
+        assert_eq!(case.reply(case.user, id, answer()).await, StatusCode::NO_CONTENT, "a repeat after a lost response");
+        let other = Reply::Answer { answer: "another-device".into() };
+        assert_eq!(case.reply(case.user, id, other).await, StatusCode::GONE, "only one device answers");
+        assert_eq!(case.pending(case.user).await.unwrap().answer.as_deref(), Some("answer"));
         assert_eq!(case.reply(case.user, id, approve()).await, StatusCode::GONE, "not before the opening");
         assert_eq!(case.wait(id, &secret, Stage::Waiting).await.unwrap().answer.as_deref(), Some("answer"));
 
@@ -232,6 +240,56 @@ mod tests {
         let (progress, _) = tokio::time::timeout(Duration::from_secs(10), both).await.expect("woken by the reply");
         assert_eq!(progress.unwrap().state, Stage::Refused);
         assert_eq!(case.reply(case.user, id, answer()).await, StatusCode::GONE, "a refusal is final");
+    }
+
+    /// What `act` does must end a wait that is already blocked, well before it gives up by itself.
+    async fn ends_a_blocked_wait(case: &Case, waiting: &SyncNotifier, act: impl std::future::Future<Output = ()>) -> Result<Progress, ApiError> {
+        let Opened { id, secret, .. } = case.opened().await;
+        let act = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            act.await;
+        };
+        let waited = device_approvals::wait(&case.pool, waiting, &case.drain, id, &secret, Stage::Waiting);
+        tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(waited, act) }).await.expect("woken").0
+    }
+
+    #[tokio::test]
+    async fn a_blocked_wait_ends_on_shutdown_and_on_replacement() {
+        let case = case(test_pool_or_skip!()).await;
+        let replaced = ends_a_blocked_wait(&case, &case.notifier, async { drop(case.opened().await) }).await;
+        assert_eq!(replaced.unwrap_err().0, StatusCode::GONE);
+        let stopped = ends_a_blocked_wait(&case, &case.notifier, async { case.drain.begin() }).await;
+        assert_eq!(stopped.unwrap().state, Stage::Waiting);
+    }
+
+    #[tokio::test]
+    async fn a_reply_on_one_instance_ends_the_wait_on_another() {
+        let pool = test_pool_or_skip!();
+        let here = started_notifier(&pool).await;
+        let there = started_notifier(&pool).await;
+        let case = Case { notifier: there, ..case(pool).await };
+        let refuse = async {
+            let id = case.pending(case.user).await.unwrap().id;
+            assert_eq!(case.reply(case.user, id, Reply::Refuse).await, StatusCode::NO_CONTENT);
+        };
+        assert_eq!(ends_a_blocked_wait(&case, &here, refuse).await.unwrap().state, Stage::Refused);
+    }
+
+    #[tokio::test]
+    async fn two_devices_answering_at_once_cannot_both_win() {
+        let case = case(test_pool_or_skip!()).await;
+        let Opened { id, .. } = case.opened().await;
+        let answer = |value: &str| case.reply(case.user, id, Reply::Answer { answer: value.into() });
+        let (one, two) = tokio::join!(answer("one"), answer("two"));
+        assert_eq!([one, two].iter().filter(|status| **status == StatusCode::NO_CONTENT).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn removing_the_provider_withdraws_its_request() {
+        let case = case(test_pool_or_skip!()).await;
+        case.opened().await;
+        assert!(crate::routes::external_auth::remove(&case.pool, case.user, "google").await.unwrap());
+        assert!(case.pending(case.user).await.is_none());
     }
 
     #[tokio::test]
