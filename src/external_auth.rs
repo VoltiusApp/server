@@ -470,9 +470,9 @@ mod tests {
         assert_eq!(both.0.unwrap().callback.as_str(), "https://api.test/v1/auth/external/callback");
     }
 
-    fn token(change: impl FnOnce(&mut Value)) -> String {
+    fn token(nonce: &str, change: impl FnOnce(&mut Value)) -> String {
         let mut claims = json!({
-            "iss": "https://accounts.google.com", "aud": "client", "sub": "42", "nonce": "n",
+            "iss": "https://accounts.google.com", "aud": "client", "sub": "42", "nonce": nonce,
             "email": "Ada@Example.com", "email_verified": true, "exp": Utc::now().timestamp() + 60,
         });
         change(&mut claims);
@@ -481,13 +481,14 @@ mod tests {
 
     #[test]
     fn a_google_token_must_be_live_and_meant_for_this_sign_in() {
-        let read = |change: fn(&mut Value)| google_identity(&token(change), "client", "n");
+        let nonce = mint_secret();
+        let read = |change: fn(&mut Value)| google_identity(&token(&nonce, change), "client", &nonce);
         assert_eq!(read(|_| {}), Ok(("42".into(), "Ada@Example.com".into())));
         assert_eq!(read(|c| c["aud"] = json!("other")), Err(Denied::Failed));
         assert_eq!(read(|c| c["nonce"] = json!("other")), Err(Denied::Failed));
         assert_eq!(read(|c| c["iss"] = json!("https://evil.test")), Err(Denied::Failed));
         assert_eq!(read(|c| c["exp"] = json!(1)), Err(Denied::Failed));
         assert_eq!(read(|c| c["email_verified"] = json!(false)), Err(Denied::EmailUnverified));
-        assert_eq!(google_identity("not a token", "client", "n"), Err(Denied::Failed));
+        assert_eq!(google_identity("not a token", "client", &nonce), Err(Denied::Failed));
     }
 }
