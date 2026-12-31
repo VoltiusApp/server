@@ -2,7 +2,7 @@
 //! Stripe; peers copy the newest cache (`peers::Peers::sync_billing`).
 
 use super::{stripe, stripe_secret_key};
-use chrono::{DateTime, Datelike, Duration, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Duration, Months, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::PgPool;
@@ -172,6 +172,9 @@ impl BillingCache {
                     Ok(n) => m.on_trial_count = n,
                     Err(e) => partial.push(e),
                 }
+                if let Err(e) = count_ls_subscribers(pool, &mut m).await {
+                    partial.push(e);
+                }
                 Ok((m, partial))
             }
             Err(e) => {
@@ -191,6 +194,91 @@ async fn app_trial_count(pool: &PgPool) -> Result<i64, String> {
     .fetch_one(pool)
     .await
     .map_err(|e| format!("trial count: {e}"))
+}
+
+#[derive(sqlx::FromRow)]
+struct LsSubscriber {
+    billing_price_id: Option<String>,
+    seats: i32,
+    status: String,
+    subscription_renews_at: Option<DateTime<Utc>>,
+}
+
+/// Subscribers Stripe doesn't bill yet, priced from the Stripe price that replaces their variant.
+async fn count_ls_subscribers(pool: &PgPool, m: &mut BillingMetrics) -> Result<(), String> {
+    let rows: Vec<LsSubscriber> = sqlx::query_as(
+        "SELECT billing_price_id, COALESCE(seat_count, 1) AS seats,
+                billing_subscription_status AS status, subscription_renews_at
+         FROM users
+         WHERE deleted_at IS NULL AND billing_provider = 'lemonsqueezy'
+           AND billing_subscription_id IS NOT NULL
+           AND billing_subscription_status IN ('active', 'cancelled', 'past_due')
+           AND subscription_tier <> 'free'",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("Lemon Squeezy subscribers: {e}"))?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let prices = stripe::list_all("/v1/prices", &[], INVOICE_PAGE_CAP).await.map_err(ctx("prices"))?;
+    match add_ls_subscribers(m, &rows, &prices, start_of_current_month()) {
+        0 => Ok(()),
+        n => Err(format!("{n} Lemon Squeezy subscriber(s) without a matching price")),
+    }
+}
+
+/// Returns how many subscribers could not be priced.
+fn add_ls_subscribers(
+    m: &mut BillingMetrics,
+    rows: &[LsSubscriber],
+    prices: &[Value],
+    month_start: DateTime<Utc>,
+) -> usize {
+    let mut unpriced = 0;
+    for row in rows {
+        let price = row.billing_price_id.as_deref().and_then(|variant| {
+            prices.iter().find(|p| p["metadata"]["ls_variant_id"].as_str() == Some(variant))
+        });
+        let Some(price) = price else {
+            unpriced += 1;
+            continue;
+        };
+        let currency = price["currency"].as_str().unwrap_or("").to_uppercase();
+        let nothing_counted =
+            m.paying_count + m.past_due_count + m.revenue_this_month_cents == 0 && m.recent_orders.is_empty();
+        if nothing_counted {
+            m.currency = currency;
+        } else if m.currency != currency {
+            unpriced += 1;
+            continue;
+        }
+
+        let item = serde_json::json!({"price": price, "quantity": row.seats});
+        let (monthly, yearly) = item_monthly_cents(&item);
+        if yearly {
+            m.mrr_annual_cents += monthly;
+        } else {
+            m.mrr_monthly_cents += monthly;
+        }
+        m.mrr_cents += monthly;
+        match row.status.as_str() {
+            "past_due" => m.past_due_count += 1,
+            "cancelled" => {
+                m.paying_count += 1;
+                m.cancelled_active_count += 1;
+            }
+            _ => m.paying_count += 1,
+        }
+
+        let count = price["recurring"]["interval_count"].as_u64().unwrap_or(1) as u32;
+        let months = Months::new(if yearly { 12 * count } else { count });
+        let paid_at = row.subscription_renews_at.and_then(|at| at.checked_sub_months(months));
+        if row.status == "active" && paid_at.is_some_and(|at| at >= month_start) {
+            m.revenue_this_month_cents += price["unit_amount"].as_i64().unwrap_or(0) * i64::from(row.seats);
+        }
+    }
+    unpriced
 }
 
 fn ctx(what: &'static str) -> impl Fn(stripe::StripeError) -> String {
@@ -469,6 +557,86 @@ mod tests {
             fees.iter().map(|(t, a)| serde_json::json!({"type": t, "amount": a})).collect();
         serde_json::json!({"id": "txn", "reporting_category": category, "currency": "eur",
             "amount": amount, "fee": fee, "net": amount - fee, "fee_details": details})
+    }
+
+    fn ls_row(variant: &str, seats: i32, status: &str, renews_at: Option<DateTime<Utc>>) -> LsSubscriber {
+        LsSubscriber {
+            billing_price_id: Some(variant.into()),
+            seats,
+            status: status.into(),
+            subscription_renews_at: renews_at,
+        }
+    }
+
+    fn ls_price(variant: &str, amount: i64, interval: &str) -> Value {
+        serde_json::json!({"unit_amount": amount, "currency": "usd",
+            "recurring": {"interval": interval, "interval_count": 1},
+            "metadata": {"ls_variant_id": variant}})
+    }
+
+    #[test]
+    fn ls_subscribers_count_until_stripe_bills_them() {
+        let day = |y, mo, d| Utc.with_ymd_and_hms(y, mo, d, 12, 0, 0).single();
+        let december = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+        let prices = [ls_price("1", 8400, "year"), ls_price("2", 1800, "month")];
+        let rows = [
+            ls_row("1", 1, "active", day(2027, 12, 5)),
+            ls_row("2", 3, "active", day(2026, 12, 20)),
+            ls_row("2", 1, "cancelled", None),
+            ls_row("404", 1, "active", day(2027, 1, 5)),
+        ];
+        let mut m = BillingMetrics { currency: "EUR".into(), ..Default::default() };
+
+        assert_eq!(add_ls_subscribers(&mut m, &rows, &prices, december), 1);
+        assert_eq!(m.mrr_annual_cents, 700);
+        assert_eq!(m.mrr_monthly_cents, 5400 + 1800);
+        assert_eq!(m.mrr_cents, 700 + 5400 + 1800);
+        assert_eq!((m.paying_count, m.cancelled_active_count), (3, 1));
+        assert_eq!(m.revenue_this_month_cents, 8400);
+        assert_eq!(m.currency, "USD");
+
+        let january = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
+        let mut m = BillingMetrics::default();
+        add_ls_subscribers(&mut m, &rows[..1], &prices, january);
+        assert_eq!((m.mrr_cents, m.revenue_this_month_cents), (700, 0));
+    }
+
+    #[test]
+    fn ls_subscribers_are_not_added_to_another_currency() {
+        let mut m = BillingMetrics { currency: "EUR".into(), paying_count: 1, mrr_cents: 900, ..Default::default() };
+        let rows = [ls_row("1", 1, "active", None)];
+        assert_eq!(add_ls_subscribers(&mut m, &rows, &[ls_price("1", 8400, "year")], Utc::now()), 1);
+        assert_eq!((m.mrr_cents, m.paying_count), (900, 1));
+    }
+
+    #[tokio::test]
+    async fn ls_subscribers_are_read_from_the_database() {
+        let _g = EnvLockGuard(env_lock());
+        let Some(pool) = crate::test_support::test_pool().await else { return };
+        let user = crate::test_support::seed_user(&pool).await;
+        let variant = user.to_string();
+        sqlx::query(
+            "UPDATE users SET billing_provider = 'lemonsqueezy', billing_subscription_id = $2,
+                billing_subscription_status = 'active', subscription_tier = 'pro', billing_price_id = $2,
+                seat_count = 1, subscription_renews_at = now() + interval '1 year'
+             WHERE id = $1",
+        )
+        .bind(user)
+        .bind(&variant)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (base, _) =
+            mock_routes(vec![("/v1/prices".into(), list(vec![ls_price(&variant, 8400, "year")]))]).await;
+        std::env::set_var("STRIPE_API_BASE", &base);
+        std::env::set_var("STRIPE_SECRET_KEY", "sk_test_x");
+        let mut m = BillingMetrics::default();
+        // Rows left by other tests have no matching price, so only the amounts are checked.
+        let _ = count_ls_subscribers(&pool, &mut m).await;
+        std::env::remove_var("STRIPE_API_BASE");
+        std::env::remove_var("STRIPE_SECRET_KEY");
+        sqlx::query("DELETE FROM users WHERE id = $1").bind(user).execute(&pool).await.unwrap();
+        assert_eq!((m.mrr_cents, m.paying_count), (700, 1));
     }
 
     #[test]
