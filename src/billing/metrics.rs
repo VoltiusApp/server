@@ -36,6 +36,21 @@ pub struct BillingMetrics {
     pub failed_payments_30d: i64,
     pub recent_orders: Vec<BillingRecentOrder>,
     pub currency: String,
+    #[serde(default)]
+    pub balance_this_month: Option<BalanceBreakdown>,
+}
+
+/// Stripe balance movements in the settlement currency, payouts excluded.
+/// `net = collected - tax - fees - refunds + other`.
+#[derive(Clone, Serialize, Deserialize, Debug, Default, PartialEq)]
+pub struct BalanceBreakdown {
+    pub collected_cents: i64,
+    pub tax_cents: i64,
+    pub fees_cents: i64,
+    pub refunds_cents: i64,
+    pub other_cents: i64,
+    pub net_cents: i64,
+    pub currency: String,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -210,6 +225,52 @@ fn start_of_current_month() -> DateTime<Utc> {
         .unwrap_or(now)
 }
 
+/// Plus the currencies left out: amounts in different currencies can't be summed.
+fn balance_breakdown(txns: &[Value]) -> (BalanceBreakdown, Vec<String>) {
+    let mut b = BalanceBreakdown::default();
+    let mut skipped = Vec::new();
+    for t in txns {
+        let category = t["reporting_category"].as_str().unwrap_or("");
+        if matches!(
+            category,
+            "payout" | "payout_reversal" | "topup" | "topup_reversal" | "transfer" | "transfer_reversal"
+        ) {
+            continue;
+        }
+        let currency = t["currency"].as_str().unwrap_or("").to_uppercase();
+        if b.currency.is_empty() {
+            b.currency = currency;
+        } else if b.currency != currency {
+            if !skipped.contains(&currency) {
+                skipped.push(currency);
+            }
+            continue;
+        }
+        let amount = t["amount"].as_i64().unwrap_or(0);
+        match category {
+            "charge" => b.collected_cents += amount,
+            "refund" | "refund_failure" | "partial_capture_reversal" | "dispute" | "dispute_reversal" => {
+                b.refunds_cents -= amount
+            }
+            "fee" => b.fees_cents -= amount,
+            "tax" => b.tax_cents -= amount,
+            _ => b.other_cents += amount,
+        }
+        let fee = t["fee"].as_i64().unwrap_or(0);
+        let withheld: i64 = t["fee_details"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|f| f["type"].as_str().is_some_and(|k| k.starts_with("withheld_tax")))
+            .filter_map(|f| f["amount"].as_i64())
+            .sum();
+        b.tax_cents += withheld;
+        b.fees_cents += fee - withheld;
+        b.net_cents += amount - fee;
+    }
+    (b, skipped)
+}
+
 /// Metrics plus the non-fatal failures (sections left empty).
 pub(crate) async fn compute_stripe_metrics() -> Result<(BillingMetrics, Vec<String>), String> {
     let mut partial = Vec::new();
@@ -247,7 +308,7 @@ pub(crate) async fn compute_stripe_metrics() -> Result<(BillingMetrics, Vec<Stri
 
     let paid = stripe::list_all(
         "/v1/invoices",
-        &[("status", "paid".into()), ("created[gte]", month_start)],
+        &[("status", "paid".into()), ("created[gte]", month_start.clone())],
         INVOICE_PAGE_CAP,
     )
     .await
@@ -333,6 +394,27 @@ pub(crate) async fn compute_stripe_metrics() -> Result<(BillingMetrics, Vec<Stri
         })
         .collect();
 
+    let balance_this_month = match stripe::list_all(
+        "/v1/balance_transactions",
+        &[("created[gte]", month_start)],
+        INVOICE_PAGE_CAP,
+    )
+    .await
+    .map_err(ctx("balance transactions"))
+    {
+        Ok(txns) => {
+            let (b, skipped) = balance_breakdown(&txns);
+            if !skipped.is_empty() {
+                partial.push(format!("net revenue leaves out {}", skipped.join(", ")));
+            }
+            Some(b)
+        }
+        Err(e) => {
+            partial.push(e);
+            None
+        }
+    };
+
     let currency = subs
         .iter()
         .chain(&paid)
@@ -354,6 +436,7 @@ pub(crate) async fn compute_stripe_metrics() -> Result<(BillingMetrics, Vec<Stri
         failed_payments_30d,
         recent_orders,
         currency,
+        balance_this_month,
     };
     Ok((metrics, partial))
 }
@@ -380,6 +463,46 @@ mod tests {
         serde_json::json!({"object": "list", "has_more": false, "data": data}).to_string()
     }
 
+    fn txn(category: &str, amount: i64, fees: &[(&str, i64)]) -> Value {
+        let fee: i64 = fees.iter().map(|(_, a)| a).sum();
+        let details: Vec<Value> =
+            fees.iter().map(|(t, a)| serde_json::json!({"type": t, "amount": a})).collect();
+        serde_json::json!({"id": "txn", "reporting_category": category, "currency": "eur",
+            "amount": amount, "fee": fee, "net": amount - fee, "fee_details": details})
+    }
+
+    #[test]
+    fn balance_breakdown_separates_tax_fees_and_refunds() {
+        let mut dollars = txn("charge", 700, &[]);
+        dollars["currency"] = "usd".into();
+        let (b, skipped) = balance_breakdown(&[
+            txn("charge", 9514, &[("stripe_fee", 325), ("withheld_tax", 1586), ("stripe_fee", 190)]),
+            txn("refund", -997, &[("withheld_tax_refund", -166)]),
+            txn("dispute", -997, &[("stripe_fee", 2000)]),
+            txn("fee", -209, &[]),
+            txn("other_adjustment", 50, &[]),
+            txn("payout", -5000, &[]),
+            dollars,
+        ]);
+        assert_eq!(
+            b,
+            BalanceBreakdown {
+                collected_cents: 9514,
+                tax_cents: 1586 - 166,
+                fees_cents: 325 + 190 + 2000 + 209,
+                refunds_cents: 997 + 997,
+                other_cents: 50,
+                net_cents: 7413 - 831 - 2997 - 209 + 50,
+                currency: "EUR".into(),
+            }
+        );
+        assert_eq!(
+            b.net_cents,
+            b.collected_cents - b.tax_cents - b.fees_cents - b.refunds_cents + b.other_cents
+        );
+        assert_eq!(skipped, ["USD"]);
+    }
+
     #[tokio::test]
     async fn metrics_mrr_normalises_yearly_and_quantity() {
         let _g = EnvLockGuard(env_lock());
@@ -401,6 +524,7 @@ mod tests {
             ("/v1/subscriptions".into(), subs),
             ("/v1/invoices".into(), invoices),
             ("/v1/refunds".into(), refunds),
+            ("/v1/balance_transactions".into(), list(vec![txn("charge", 3000, &[("stripe_fee", 100), ("withheld_tax", 500)])])),
         ])
         .await;
         std::env::set_var("STRIPE_API_BASE", &base);
@@ -421,6 +545,7 @@ mod tests {
         assert_eq!(m.currency, "EUR");
         assert_eq!(m.revenue_this_month_cents, 3000);
         assert_eq!(m.refunds_30d_cents, 1200);
+        assert_eq!(m.balance_this_month.as_ref().map(|b| b.net_cents), Some(2400));
         assert_eq!(m.recent_orders.len(), 1);
         let o = &m.recent_orders[0];
         assert_eq!(o.id, "in_1");
@@ -455,6 +580,7 @@ mod tests {
             ("/v1/subscriptions".into(), list(vec![])),
             ("/v1/invoices".into(), invoices),
             ("/v1/refunds".into(), list(vec![])),
+            ("/v1/balance_transactions".into(), list(vec![])),
         ])
         .await;
         std::env::set_var("STRIPE_API_BASE", &base);
@@ -481,6 +607,7 @@ mod tests {
             ("/v1/subscriptions".into(), 200, subs),
             ("/v1/invoices".into(), 200, list(vec![])),
             ("/v1/refunds".into(), 200, list(vec![])),
+            ("/v1/balance_transactions".into(), 400, r#"{"error":{"message":"nope"}}"#.into()),
         ])
         .await;
         std::env::set_var("STRIPE_API_BASE", &base);
@@ -499,6 +626,8 @@ mod tests {
         assert!(s.refreshed_at.is_some());
         let err = s.last_error.expect("partial failure reported");
         assert!(err.contains("recent invoices"), "{err}");
+        assert!(err.contains("balance transactions"), "{err}");
+        assert!(m.balance_this_month.is_none());
         assert!(err.contains("trial count"), "{err}");
     }
 
@@ -545,6 +674,7 @@ mod tests {
                     refunded: false,
                 }],
                 currency: "EUR".into(),
+                balance_this_month: Some(BalanceBreakdown::default()),
             }),
             refreshed_at: None,
             attempted_at: None,
@@ -559,6 +689,7 @@ mod tests {
         assert_eq!(
             keys(&v["metrics"]),
             [
+                "balance_this_month",
                 "cancelled_active_count",
                 "currency",
                 "failed_payments_30d",
