@@ -78,7 +78,7 @@ pub struct FinishRequest {
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum Finished {
     /// The provider account is linked: signing in still takes the password, the recovery key or an approval.
-    Known { email: String, account_id: Uuid },
+    Known { email: String, account_id: Uuid, ticket: String },
     New { email: String, ticket: String },
     /// `can_release`: nobody ever proved the address there and the provider just did, so registering may take it back.
     EmailTaken { email: String, account_id: Uuid, can_release: bool, ticket: String },
@@ -117,7 +117,7 @@ pub async fn finish(State(pool): State<PgPool>, Json(body): Json<FinishRequest>)
             .execute(&mut *tx)
             .await
             .map_err(db_failure)?;
-            Finished::Known { email, account_id }
+            Finished::Known { email, account_id, ticket }
         }
         Some((email, account_id, _, _, verified, false)) => {
             Finished::EmailTaken { email, account_id, can_release: identity.owns_email && !verified, ticket }
@@ -303,7 +303,7 @@ mod tests {
 
     fn ticket(finished: Finished) -> String {
         match finished {
-            Finished::New { ticket, .. } | Finished::EmailTaken { ticket, .. } => ticket,
+            Finished::Known { ticket, .. } | Finished::New { ticket, .. } | Finished::EmailTaken { ticket, .. } => ticket,
             other => panic!("no ticket in {other:?}"),
         }
     }

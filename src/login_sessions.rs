@@ -19,7 +19,7 @@ pub struct Device {
     pub client: Option<String>,
 }
 
-fn label(value: &Option<String>, max: usize) -> Option<String> {
+pub(crate) fn label(value: &Option<String>, max: usize) -> Option<String> {
     let cleaned: String = value
         .as_deref()?
         .chars()

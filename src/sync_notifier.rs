@@ -62,6 +62,16 @@ pub enum SyncEvent {
     ListenerLost,
 }
 
+impl SyncEvent {
+    pub fn is_device_approval_change(&self, user: Uuid) -> bool {
+        matches!(self, SyncEvent::BlobPushed { user_id, device_id } if *user_id == user && *device_id == device_approval_changed(user))
+    }
+}
+
+fn device_approval_changed(user_id: Uuid) -> String {
+    format!("device_approval_changed:{user_id}")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SessionCommand {
     KeyReady { user: Uuid },
@@ -244,6 +254,10 @@ impl SyncNotifier {
 
     pub fn notify_my_join_requests_changed(&self, user_id: Uuid) {
         self.notify(user_id, format!("my_join_requests_changed:{user_id}"));
+    }
+
+    pub fn notify_device_approval_changed(&self, user_id: Uuid) {
+        self.notify(user_id, device_approval_changed(user_id));
     }
 
     pub fn notify_presence_changed(&self, recipient: Uuid, subject: Uuid, online: bool) {
