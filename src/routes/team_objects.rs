@@ -1081,7 +1081,7 @@ mod authz_tests {
         let pool = test_pool_or_skip!();
         let owner = seed_user(&pool).await;
         let team = seed_team(&pool, owner).await;
-        let caller = member_with_role(&pool, team, PERM_EDIT_CONNECTIONS).await; // no VIEW_SECRETS
+        let caller = member_with_role(&pool, team, PERM_EDIT_SNIPPETS).await;
 
         let res = list_secrets(State(pool.clone()), Extension(AuthUser(caller)), rule_set_client_headers(), Path(team)).await;
 

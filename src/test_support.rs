@@ -413,8 +413,8 @@ pub async fn set_member_overrides(pool: &PgPool, team: Uuid, user: Uuid, allow: 
     .expect("set member overrides");
 }
 
-/// Seed a user, grant them a single role with exactly `perms`, add them to
-/// `team`, and assign the role. Returns the new member's id. The common setup
+/// Seed a user, grant them a single role with `perms`, `PERM_VIEW` and what an edit
+/// in `perms` depends on, add them to `team`, and assign the role. Returns the new member's id. The common setup
 /// for handler authorization tests.
 ///
 /// The role name is suffixed with a fresh UUID: `team_roles` has a unique
@@ -423,7 +423,12 @@ pub async fn set_member_overrides(pool: &PgPool, team: Uuid, user: Uuid, allow: 
 pub async fn member_with_role(pool: &PgPool, team: Uuid, perms: i64) -> Uuid {
     let user = seed_user(pool).await;
     let role_name = format!("authz-test-role-{}", Uuid::new_v4());
-    let role = seed_role(pool, team, &role_name, perms | crate::permissions::PERM_VIEW).await;
+    let needed = if perms & crate::permissions::SECRET_EDIT_BITS != 0 {
+        crate::permissions::PERM_VIEW_SECRETS | crate::permissions::PERM_CONNECT
+    } else {
+        0
+    };
+    let role = seed_role(pool, team, &role_name, perms | needed | crate::permissions::PERM_VIEW).await;
     add_member(pool, team, user).await;
     assign_role(pool, team, user, role).await;
     user

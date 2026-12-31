@@ -214,9 +214,19 @@ pub fn object_permissions(base: i64, team_deny: i64, rules: Option<&RuleLayers>,
     if p & PERM_VIEW == 0 { 0 } else { with_dependencies(p) }
 }
 
-/// A secret that can be read can be used, so reading one requires `CONNECT` (or Administrator).
-pub fn with_dependencies(p: i64) -> i64 {
-    if p & (PERM_CONNECT | PERM_ADMINISTRATOR) == 0 { p & !(PERM_VIEW_SECRETS | PERM_COPY_SECRETS) } else { p }
+/// Edits that decide where a stored secret is sent or kept.
+pub const SECRET_EDIT_BITS: i64 = PERM_EDIT_CONNECTIONS | PERM_EDIT_IDENTITIES | PERM_EDIT_KEYS;
+
+/// Reading a secret requires `CONNECT` (or Administrator), and editing what holds one requires reading it.
+/// Keep in sync with `withDependencies` in the client's `src/services/permissions.ts`.
+pub fn with_dependencies(mut p: i64) -> i64 {
+    if p & (PERM_CONNECT | PERM_ADMINISTRATOR) == 0 {
+        p &= !(PERM_VIEW_SECRETS | PERM_COPY_SECRETS);
+    }
+    if p & PERM_VIEW_SECRETS == 0 {
+        p &= !SECRET_EDIT_BITS;
+    }
+    p
 }
 
 #[cfg(test)]
@@ -768,6 +778,37 @@ mod object_permission_tests {
     fn a_member_allow_of_secrets_needs_connect_too() {
         let r = RuleLayers { member_deny: PERM_CONNECT, member_allow: PERM_VIEW_SECRETS, ..layers() };
         assert_eq!(object_permissions(MEMBER, 0, Some(&r), false), PERM_VIEW);
+    }
+
+    #[test]
+    fn editing_what_holds_a_secret_needs_view_secrets() {
+        for edit in [PERM_EDIT_CONNECTIONS, PERM_EDIT_IDENTITIES, PERM_EDIT_KEYS] {
+            let base = PERM_VIEW | PERM_CONNECT | edit;
+            assert_eq!(object_permissions(base, 0, None, false), PERM_VIEW | PERM_CONNECT);
+            assert_eq!(object_permissions(base | PERM_VIEW_SECRETS, 0, None, false), base | PERM_VIEW_SECRETS);
+        }
+    }
+
+    #[test]
+    fn hiding_an_objects_secrets_also_stops_its_edits_but_not_other_ones() {
+        let base = MEMBER | SECRET_EDIT_BITS | PERM_EDIT_FOLDERS | PERM_EDIT_SNIPPETS;
+        let r = RuleLayers { everyone_deny: PERM_VIEW_SECRETS, ..layers() };
+        assert_eq!(
+            object_permissions(base, 0, Some(&r), false),
+            PERM_VIEW | PERM_CONNECT | PERM_EDIT_FOLDERS | PERM_EDIT_SNIPPETS
+        );
+    }
+
+    #[test]
+    fn edits_go_with_connect_since_secrets_do() {
+        assert_eq!(with_dependencies(PERM_VIEW | PERM_VIEW_SECRETS | SECRET_EDIT_BITS), PERM_VIEW);
+    }
+
+    #[test]
+    fn dependencies_leave_every_builtin_role_as_it_is() {
+        for (name, perms, _) in BUILTIN_ROLES {
+            assert_eq!(with_dependencies(*perms), *perms, "{name}");
+        }
     }
 
     #[test]
