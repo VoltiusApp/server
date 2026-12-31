@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 const ACTOR: &str = "system";
@@ -69,6 +69,8 @@ async fn release_email(pool: &PgPool, id: Uuid, grace_days: i64, constraint: &st
     if !released {
         return Ok(false);
     }
+    // Left in place, they would answer "recently deleted" to their owner for good.
+    sqlx::query("DELETE FROM user_external_identities WHERE user_id = $1").bind(id).execute(&mut *tx).await?;
 
     audit(&mut tx, id, "purge_user_release_email", json!({ "user_id": id, "blocked_by": constraint, "grace_days": grace_days })).await?;
     tx.commit().await?;
@@ -76,24 +78,31 @@ async fn release_email(pool: &PgPool, id: Uuid, grace_days: i64, constraint: &st
 }
 
 /// Frees an address nobody ever proved, for the person who just did. The account itself stays.
-pub async fn release_unverified_email(conn: &mut sqlx::PgConnection, email: &str) -> Result<bool, sqlx::Error> {
-    let released = sqlx::query(&format!(
+pub async fn release_unverified_email(conn: &mut PgConnection, email: &str) -> Result<bool, sqlx::Error> {
+    let released: Option<Uuid> = sqlx::query_scalar(&format!(
         "UPDATE users SET email = {RELEASED_EMAIL}, email_undeliverable_at = now(), updated_at = now()
-         WHERE email = $1 AND NOT email_verified AND email_proven_at IS NULL AND deleted_at IS NULL"
+         WHERE email = $1 AND NOT email_verified AND email_proven_at IS NULL AND deleted_at IS NULL
+         RETURNING id"
     ))
     .bind(email)
-    .execute(conn)
+    .fetch_optional(&mut *conn)
     .await?;
-    Ok(released.rows_affected() == 1)
+    let Some(id) = released else { return Ok(false) };
+    sqlx::query("UPDATE email_verification_tokens SET consumed_at = now() WHERE user_id = $1 AND consumed_at IS NULL")
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    audit(conn, id, "release_unverified_email", json!({ "user_id": id, "email": email })).await?;
+    Ok(true)
 }
 
-async fn audit(tx: &mut Transaction<'_, Postgres>, id: Uuid, action: &str, detail: Value) -> Result<(), sqlx::Error> {
+async fn audit(conn: &mut PgConnection, id: Uuid, action: &str, detail: Value) -> Result<(), sqlx::Error> {
     sqlx::query("INSERT INTO admin_audit_log (admin_email, target_id, action, detail) VALUES ($1, $2, $3, $4)")
         .bind(ACTOR)
         .bind(id)
         .bind(action)
         .bind(detail)
-        .execute(&mut **tx)
+        .execute(conn)
         .await?;
     Ok(())
 }
@@ -186,10 +195,23 @@ mod tests {
         let owner = seed_user(&pool).await;
         seed_team(&pool, owner).await;
         let email = email_of(&pool, owner).await.unwrap();
+        sqlx::query("INSERT INTO user_external_identities (user_id, provider, subject, email) VALUES ($1, 'github', gen_random_uuid()::text, $2)")
+            .bind(owner)
+            .bind(&email)
+            .execute(&pool)
+            .await
+            .unwrap();
         soft_delete_days_ago(&pool, owner, GRACE + 1).await;
 
         purge_expired(&pool, GRACE).await.expect("purge");
         purge_expired(&pool, GRACE).await.expect("second purge");
+
+        let linked: i64 = sqlx::query_scalar("SELECT count(*) FROM user_external_identities WHERE user_id = $1")
+            .bind(owner)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(linked, 0, "the provider account can sign up again");
 
         assert_eq!(email_of(&pool, owner).await, Some(format!("{owner}@purged.invalid")));
         assert_eq!(audit_count(&pool, owner, "purge_user_release_email").await, 1, "released once");

@@ -97,6 +97,8 @@ pub struct Identity {
     pub provider: String,
     pub subject: String,
     pub email: String,
+    /// The provider runs this mailbox. Otherwise its "verified" may date from a former owner of the address.
+    pub owns_email: bool,
 }
 
 /// Why a provider could not vouch for someone, as the app reads it in the `e` parameter.
@@ -256,11 +258,12 @@ impl ExternalAuth {
         let query = match self.vouch(&claimed, answer).await {
             Ok(identity) => {
                 let code = mint_secret();
-                sqlx::query("UPDATE external_sign_ins SET subject = $2, email = $3, code_hash = $4 WHERE id = $1")
+                sqlx::query("UPDATE external_sign_ins SET subject = $2, email = $3, code_hash = $4, owns_email = $5 WHERE id = $1")
                     .bind(claimed.id)
                     .bind(&identity.subject)
                     .bind(&identity.email)
                     .bind(digest(&code))
+                    .bind(identity.owns_email)
                     .execute(pool)
                     .await
                     .map_err(db_failure)?;
@@ -297,17 +300,20 @@ impl ExternalAuth {
             .json()
             .await
             .map_err(transport)?;
+        if let Some(reason) = tokens["error"].as_str() {
+            warn!(provider = %claimed.provider, reason, "Sign-in provider refused the code; check the client id and secret");
+        }
         let token = |name: &str| tokens[name].as_str().map(str::to_string).ok_or(Denied::Failed);
-        let (subject, email) = match provider.kind {
+        let (subject, email, owns_email) = match provider.kind {
             Kind::Google => google_identity(&token("id_token")?, &provider.client_id, &claimed.nonce)?,
             Kind::GitHub => inner.github_identity(&provider.endpoints.api, &token("access_token")?).await?,
         };
-        Ok(Identity { provider: claimed.provider.clone(), subject, email: crate::email::normalize(&email) })
+        Ok(Identity { provider: claimed.provider.clone(), subject, email: crate::email::normalize(&email), owns_email })
     }
 }
 
 impl Inner {
-    async fn github_identity(&self, api: &str, token: &str) -> Result<(String, String), Denied> {
+    async fn github_identity(&self, api: &str, token: &str) -> Result<(String, String, bool), Denied> {
         let read = |path: &str| self.http.get(format!("{api}{path}")).bearer_auth(token).send();
         let (user, emails) = tokio::try_join!(read("/user"), read("/user/emails")).map_err(transport)?;
         let user: Value = user.error_for_status().map_err(transport)?.json().await.map_err(transport)?;
@@ -320,12 +326,12 @@ impl Inner {
             .find(|e| e["primary"] == true && e["verified"] == true)
             .and_then(|e| e["email"].as_str())
             .ok_or(Denied::EmailUnverified)?;
-        Ok((id.to_string(), email.to_string()))
+        Ok((id.to_string(), email.to_string(), false))
     }
 }
 
 /// The signature is not checked: the token came straight from Google over TLS (OpenID Connect Core 3.1.3.7).
-fn google_identity(id_token: &str, client_id: &str, nonce: &str) -> Result<(String, String), Denied> {
+fn google_identity(id_token: &str, client_id: &str, nonce: &str) -> Result<(String, String, bool), Denied> {
     let claims: Value = id_token
         .split('.')
         .nth(1)
@@ -343,7 +349,10 @@ fn google_identity(id_token: &str, client_id: &str, nonce: &str) -> Result<(Stri
         return Err(Denied::EmailUnverified);
     }
     match (claims["sub"].as_str(), claims["email"].as_str()) {
-        (Some(subject), Some(email)) => Ok((subject.to_string(), email.to_string())),
+        (Some(subject), Some(email)) => {
+            let owns_email = claims["hd"].is_string() || email.to_ascii_lowercase().ends_with("@gmail.com");
+            Ok((subject.to_string(), email.to_string(), owns_email))
+        }
         _ => Err(Denied::Failed),
     }
 }
@@ -356,7 +365,7 @@ pub async fn redeem(conn: &mut PgConnection, code: &str, app_secret: &str) -> Re
         "UPDATE external_sign_ins
          SET code_hash = NULL, ticket_hash = $3, expires_at = now() + make_interval(mins => $4)
          WHERE code_hash = $1 AND app_secret_hash = $2 AND expires_at > now()
-         RETURNING provider, subject, email",
+         RETURNING provider, subject, email, owns_email",
     )
     .bind(digest(code.trim()))
     .bind(digest(app_secret))
@@ -372,7 +381,7 @@ pub async fn redeem(conn: &mut PgConnection, code: &str, app_secret: &str) -> Re
 /// Who a ticket stands for, without spending it.
 pub async fn read_ticket(pool: &PgPool, ticket: &str) -> Result<Identity, ApiError> {
     sqlx::query_as(
-        "SELECT provider, subject, email FROM external_sign_ins
+        "SELECT provider, subject, email, owns_email FROM external_sign_ins
          WHERE ticket_hash = $1 AND consumed_at IS NULL AND expires_at > now()",
     )
     .bind(digest(ticket))
@@ -387,7 +396,7 @@ pub async fn attach(conn: &mut PgConnection, ticket: &str, user_id: Uuid) -> Res
     let identity: Identity = sqlx::query_as(
         "UPDATE external_sign_ins SET consumed_at = now()
          WHERE ticket_hash = $1 AND consumed_at IS NULL AND expires_at > now()
-         RETURNING provider, subject, email",
+         RETURNING provider, subject, email, owns_email",
     )
     .bind(digest(ticket))
     .fetch_one(&mut *conn)
@@ -427,16 +436,17 @@ impl ExternalAuth {
 
 /// A finished provider sign-in for `email`, as `redeem` leaves it.
 #[cfg(test)]
-pub async fn seed_ticket(pool: &PgPool, email: &str) -> String {
+pub async fn seed_ticket(pool: &PgPool, email: &str, owns_email: bool) -> String {
     let ticket = mint_secret();
     sqlx::query(
         "INSERT INTO external_sign_ins (provider, state_hash, app_secret_hash, pkce_verifier, nonce, return_to,
-             subject, email, ticket_hash, claimed_at, expires_at)
-         VALUES ('google', $1, '', '', '', '{\"kind\":\"inline\"}', $1, $2, $3, now(), now() + interval '5 minutes')",
+             subject, email, ticket_hash, owns_email, claimed_at, expires_at)
+         VALUES ('google', $1, '', '', '', '{\"kind\":\"inline\"}', $1, $2, $3, $4, now(), now() + interval '5 minutes')",
     )
     .bind(mint_secret())
     .bind(email)
     .bind(digest(&ticket))
+    .bind(owns_email)
     .execute(pool)
     .await
     .expect("seed ticket");
@@ -483,7 +493,9 @@ mod tests {
     fn a_google_token_must_be_live_and_meant_for_this_sign_in() {
         let nonce = mint_secret();
         let read = |change: fn(&mut Value)| google_identity(&token(&nonce, change), "client", &nonce);
-        assert_eq!(read(|_| {}), Ok(("42".into(), "Ada@Example.com".into())));
+        assert_eq!(read(|_| {}), Ok(("42".into(), "Ada@Example.com".into(), false)));
+        assert!(read(|c| c["hd"] = json!("example.com")).unwrap().2, "a Workspace domain is Google's to vouch for");
+        assert!(read(|c| c["email"] = json!("Ada@Gmail.com")).unwrap().2);
         assert_eq!(read(|c| c["aud"] = json!("other")), Err(Denied::Failed));
         assert_eq!(read(|c| c["nonce"] = json!("other")), Err(Denied::Failed));
         assert_eq!(read(|c| c["iss"] = json!("https://evil.test")), Err(Denied::Failed));

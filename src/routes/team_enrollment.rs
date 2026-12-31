@@ -1059,7 +1059,7 @@ mod tests {
         let pool = test_pool_or_skip!();
         let app = signup_app(&pool, Features::open(), 5);
         let email = fresh_email("ext.test");
-        let ticket = crate::external_auth::seed_ticket(&pool, &email).await;
+        let ticket = crate::external_auth::seed_ticket(&pool, &email, true).await;
 
         let (status, session) = register_with_provider(&app, &ticket, json!({})).await;
         assert_eq!(status, StatusCode::CREATED);
@@ -1080,12 +1080,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_provider_that_does_not_run_the_mailbox_leaves_the_email_to_prove() {
+        let _delivery = crate::test_support::DeliveryGuard::on(BillingMode::self_hosted());
+        let pool = test_pool_or_skip!();
+        let app = signup_app(&pool, Features::open(), 5);
+        let email = fresh_email("ext.test");
+        let ticket = crate::external_auth::seed_ticket(&pool, &email, false).await;
+        assert_eq!(register_with_provider(&app, &ticket, json!({ "owns_email": true })).await.0, StatusCode::CREATED);
+        let row: (bool, bool, i64) = sqlx::query_as(
+            "SELECT email_verified, email_proven_at IS NOT NULL,
+                    (SELECT count(*) FROM email_verification_tokens WHERE user_id = users.id)
+             FROM users WHERE email = $1",
+        )
+        .bind(&email)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row, (false, false, 1));
+    }
+
+    #[tokio::test]
+    async fn two_registrations_at_once_share_no_ticket() {
+        let _billing = BillingMode::self_hosted();
+        let pool = test_pool_or_skip!();
+        let app = signup_app(&pool, Features::open(), 5);
+        let ticket = crate::external_auth::seed_ticket(&pool, &fresh_email("ext.test"), true).await;
+        let (one, two) = tokio::join!(
+            register_with_provider(&app, &ticket, json!({})),
+            register_with_provider(&app, &ticket, json!({})),
+        );
+        assert_eq!([one.0, two.0].iter().filter(|status| **status == StatusCode::CREATED).count(), 1);
+    }
+
+    #[tokio::test]
     async fn a_provider_does_not_open_closed_registration() {
         let _billing = BillingMode::self_hosted();
         let pool = test_pool_or_skip!();
         let app = signup_app(&pool, Features { registration: false, ..Features::open() }, 5);
         let email = fresh_email("ext.test");
-        let ticket = crate::external_auth::seed_ticket(&pool, &email).await;
+        let ticket = crate::external_auth::seed_ticket(&pool, &email, true).await;
         assert_eq!(register_with_provider(&app, &ticket, json!({})).await.0, StatusCode::FORBIDDEN);
         assert!(!app.user_exists(&email).await);
     }
@@ -1095,7 +1128,8 @@ mod tests {
         let _billing = BillingMode::self_hosted();
         let pool = test_pool_or_skip!();
         let app = signup_app(&pool, Features::open(), 9);
-        for (proven, expected) in [(true, StatusCode::CONFLICT), (false, StatusCode::CREATED)] {
+        for (proven, owns_email) in [(true, true), (false, false), (false, true)] {
+            let released = owns_email && !proven;
             let squatter = crate::test_support::seed_user(&pool).await;
             let email = fresh_email("ext.test");
             sqlx::query("UPDATE users SET email = $2, email_verified = $3 WHERE id = $1")
@@ -1105,13 +1139,25 @@ mod tests {
                 .execute(&pool)
                 .await
                 .unwrap();
-            let ticket = crate::external_auth::seed_ticket(&pool, &email).await;
+            sqlx::query("INSERT INTO email_verification_tokens (user_id) VALUES ($1)")
+                .bind(squatter)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let ticket = crate::external_auth::seed_ticket(&pool, &email, owns_email).await;
             assert_eq!(register_with_provider(&app, &ticket, json!({})).await.0, StatusCode::CONFLICT);
             let release = json!({ "release_unverified_email": true });
-            assert_eq!(register_with_provider(&app, &ticket, release).await.0, expected);
-            let kept: String =
-                sqlx::query_scalar("SELECT email FROM users WHERE id = $1").bind(squatter).fetch_one(&pool).await.unwrap();
-            assert_eq!(kept == email, proven);
+            assert_eq!(register_with_provider(&app, &ticket, release).await.0, if released { StatusCode::CREATED } else { StatusCode::CONFLICT });
+            let (kept, open_links, audited): (String, i64, i64) = sqlx::query_as(
+                "SELECT email, (SELECT count(*) FROM email_verification_tokens WHERE user_id = users.id AND consumed_at IS NULL),
+                        (SELECT count(*) FROM admin_audit_log WHERE target_id = users.id AND action = 'release_unverified_email')
+                 FROM users WHERE id = $1",
+            )
+            .bind(squatter)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!((kept == email, open_links, audited), (!released, i64::from(!released), i64::from(released)));
         }
     }
 

@@ -80,8 +80,8 @@ pub enum Finished {
     /// The provider account is linked: signing in still takes the password, the recovery key or an approval.
     Known { email: String, account_id: Uuid },
     New { email: String, ticket: String },
-    /// `verified: false` means nobody ever proved the address, so its owner may ask for its release.
-    EmailTaken { email: String, account_id: Uuid, verified: bool, ticket: String },
+    /// `can_release`: nobody ever proved the address there and the provider just did, so registering may take it back.
+    EmailTaken { email: String, account_id: Uuid, can_release: bool, ticket: String },
     RecentlyDeleted,
 }
 
@@ -119,7 +119,9 @@ pub async fn finish(State(pool): State<PgPool>, Json(body): Json<FinishRequest>)
             .map_err(db_failure)?;
             Finished::Known { email, account_id }
         }
-        Some((email, account_id, _, _, verified, false)) => Finished::EmailTaken { email, account_id, verified, ticket },
+        Some((email, account_id, _, _, verified, false)) => {
+            Finished::EmailTaken { email, account_id, can_release: identity.owns_email && !verified, ticket }
+        }
     };
     tx.commit().await.map_err(db_failure)?;
     Ok(Json(finished))
@@ -170,7 +172,11 @@ pub async fn link(
     let failed = |err: sqlx::Error| match err {
         sqlx::Error::RowNotFound => external_auth::expired(),
         sqlx::Error::Database(e) if e.is_unique_violation() => {
-            ApiError::coded(StatusCode::CONFLICT, "EXTERNAL_ACCOUNT_IN_USE")
+            let already_linked = e.constraint() == Some("user_external_identities_user_id_provider_key");
+            ApiError::coded(
+                StatusCode::CONFLICT,
+                if already_linked { "EXTERNAL_PROVIDER_ALREADY_LINKED" } else { "EXTERNAL_ACCOUNT_IN_USE" },
+            )
         }
         other => db_failure(other),
     };
@@ -209,6 +215,7 @@ mod tests {
     use crate::passkeys::digest;
     use crate::test_pool_or_skip;
     use crate::test_support::{seed_user, seed_user_with_credentials};
+    use crate::routes::two_factor::tests::{code, enrol, jwt_env, step_up_request, unused_code, AUTH_KEY};
     use crate::two_factor::SecondFactorProof;
     use axum::routing::{get, post};
     use axum::{http::HeaderMap, Form, Router};
@@ -278,9 +285,20 @@ mod tests {
         answer(pool, external, &opened["state"], Some(code), None).await.expect("callback")
     }
 
+    fn google_token(nonce: &str, email: &str) -> String {
+        let claims = json!({
+            "iss": "https://accounts.google.com", "aud": "client", "sub": Uuid::new_v4(), "nonce": nonce,
+            "email": email, "email_verified": true, "exp": Utc::now().timestamp() + 60,
+        });
+        format!("h.{}.s", B64URL.encode(claims.to_string()))
+    }
+
+    async fn finish_code(pool: &PgPool, code: &str) -> Finished {
+        finish(State(pool.clone()), Json(FinishRequest { code: code.into(), app_secret: APP_SECRET.into() })).await.expect("finish").0
+    }
+
     async fn finished(pool: &PgPool, external: &ExternalAuth, who: &Person) -> Finished {
-        let code = github_code(pool, external, who, true).await["c"].clone();
-        finish(State(pool.clone()), Json(FinishRequest { code, app_secret: APP_SECRET.into() })).await.expect("finish").0
+        finish_code(pool, &github_code(pool, external, who, true).await["c"]).await
     }
 
     fn ticket(finished: Finished) -> String {
@@ -291,7 +309,10 @@ mod tests {
     }
 
     async fn link_to(pool: &PgPool, user_id: Uuid, auth_key: &str, ticket: String) -> StatusCode {
-        let step_up = StepUpRequest { auth_key: auth_key.into(), proof: SecondFactorProof::default() };
+        link_with(pool, user_id, step_up_request(auth_key, SecondFactorProof::default()), ticket).await
+    }
+
+    async fn link_with(pool: &PgPool, user_id: Uuid, step_up: StepUpRequest, ticket: String) -> StatusCode {
         link(State(pool.clone()), Extension(AuthUser(user_id)), Extension(SeedCipher::for_tests()), Json(LinkRequest { step_up, ticket }))
             .await
             .unwrap_or_else(|refused| refused.status())
@@ -316,13 +337,7 @@ mod tests {
     async fn google_vouches_only_for_the_sign_in_that_was_opened() {
         let pool = test_pool_or_skip!();
         let external = fake_provider().await;
-        let token = |nonce: &str| {
-            let claims = json!({
-                "iss": "https://accounts.google.com", "aud": "client", "sub": Uuid::new_v4(), "nonce": nonce,
-                "email": "new@ext.test", "email_verified": true, "exp": Utc::now().timestamp() + 60,
-            });
-            format!("h.{}.s", B64URL.encode(claims.to_string()))
-        };
+        let token = |nonce: &str| google_token(nonce, "new@ext.test");
         let opened = open(&pool, &external, "google").await;
         assert_eq!(opened["code_challenge_method"], "S256");
         let back = answer(&pool, &external, &opened["state"], Some(token(&opened["nonce"])), None).await.unwrap();
@@ -359,7 +374,7 @@ mod tests {
         assert_eq!(link_to(&pool, user_id, "key", first).await, StatusCode::GONE);
         assert!(matches!(finished(&pool, &external, &who).await, Finished::Known { account_id: found, .. } if found == account_id));
 
-        let step_up = || Json(StepUpRequest { auth_key: "key".into(), proof: SecondFactorProof::default() });
+        let step_up = || Json(step_up_request("key", SecondFactorProof::default()));
         let unlink = || {
             unlink(State(pool.clone()), Extension(AuthUser(user_id)), Extension(SeedCipher::for_tests()), Path("github".into()), step_up())
         };
@@ -395,10 +410,90 @@ mod tests {
         let set = |sql: &'static str| sqlx::query(sql).bind(user_id).execute(&pool);
 
         set("UPDATE users SET email_verified = FALSE WHERE id = $1").await.unwrap();
-        assert!(matches!(finished(&pool, &external, &who).await, Finished::EmailTaken { verified: false, .. }));
-        set("UPDATE users SET email_verified = TRUE WHERE id = $1").await.unwrap();
-        assert!(matches!(finished(&pool, &external, &who).await, Finished::EmailTaken { verified: true, .. }));
+        assert!(matches!(finished(&pool, &external, &who).await, Finished::EmailTaken { can_release: false, .. }));
         set("UPDATE users SET deleted_at = now() WHERE id = $1").await.unwrap();
         assert_eq!(finished(&pool, &external, &who).await, Finished::RecentlyDeleted);
+    }
+
+    #[tokio::test]
+    async fn only_the_mailbox_provider_can_offer_an_unproven_address_back() {
+        let pool = test_pool_or_skip!();
+        let external = fake_provider().await;
+        let user_id = seed_user(&pool).await;
+        let email = format!("{user_id}@gmail.com");
+        for verified in [false, true] {
+            sqlx::query("UPDATE users SET email = $2, email_verified = $3 WHERE id = $1")
+                .bind(user_id)
+                .bind(&email)
+                .bind(verified)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let opened = open(&pool, &external, "google").await;
+            let token = google_token(&opened["nonce"], &email);
+            let back = answer(&pool, &external, &opened["state"], Some(token), None).await.unwrap();
+            let outcome = finish_code(&pool, &back["c"]).await;
+            assert!(matches!(outcome, Finished::EmailTaken { can_release, .. } if can_release != verified));
+        }
+    }
+
+    #[tokio::test]
+    async fn linking_and_unlinking_need_the_second_factor() {
+        let _env = jwt_env();
+        let pool = test_pool_or_skip!();
+        let external = fake_provider().await;
+        let user = enrol(&pool).await;
+        let ticket = ticket(finished(&pool, &external, &person()).await);
+        assert_ne!(link_to(&pool, user.uid, AUTH_KEY, ticket.clone()).await, StatusCode::NO_CONTENT);
+        let proven = step_up_request(AUTH_KEY, code(&unused_code(&pool, &user).await));
+        assert_eq!(link_with(&pool, user.uid, proven, ticket).await, StatusCode::NO_CONTENT);
+
+        let unlink = |proof| {
+            unlink(
+                State(pool.clone()),
+                Extension(AuthUser(user.uid)),
+                Extension(SeedCipher::for_tests()),
+                Path("github".into()),
+                Json(step_up_request(AUTH_KEY, proof)),
+            )
+        };
+        assert!(unlink(SecondFactorProof::default()).await.is_err());
+        assert_eq!(unlink(code(&unused_code(&pool, &user).await)).await.unwrap(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn a_second_account_of_the_same_provider_says_so() {
+        let pool = test_pool_or_skip!();
+        let external = fake_provider().await;
+        let user_id = seed_user_with_credentials(&pool, Uuid::new_v4(), "key").await;
+        let first = ticket(finished(&pool, &external, &person()).await);
+        assert_eq!(link_to(&pool, user_id, "key", first).await, StatusCode::NO_CONTENT);
+        let second = ticket(finished(&pool, &external, &person()).await);
+        let refused = link(
+            State(pool.clone()),
+            Extension(AuthUser(user_id)),
+            Extension(SeedCipher::for_tests()),
+            Json(LinkRequest { step_up: step_up_request("key", SecondFactorProof::default()), ticket: second }),
+        )
+        .await
+        .unwrap_err();
+        let body = axum::body::to_bytes(refused.into_body(), usize::MAX).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("EXTERNAL_PROVIDER_ALREADY_LINKED"));
+    }
+
+    #[tokio::test]
+    async fn the_callback_goes_back_to_the_app_and_is_never_cached() {
+        let pool = test_pool_or_skip!();
+        let external = fake_provider().await;
+        let opened = open(&pool, &external, "github").await;
+        let visit = || {
+            let answer = Callback { state: opened["state"].clone(), code: None, error: Some("access_denied".into()) };
+            callback(State(pool.clone()), Extension(external.clone()), Query(answer))
+        };
+        let back = visit().await;
+        assert!(back.status().is_redirection());
+        assert!(back.headers()["location"].to_str().unwrap().starts_with("http://127.0.0.1:49152/external?"));
+        assert_eq!((&back.headers()["cache-control"], &back.headers()["referrer-policy"]), (&"no-store".parse().unwrap(), &"no-referrer".parse().unwrap()));
+        assert_eq!(visit().await.status(), StatusCode::GONE);
     }
 }

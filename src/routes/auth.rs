@@ -319,7 +319,7 @@ pub struct RegisterRequest {
     pub invitation: Option<String>,
     #[serde(default)]
     pub device: Device,
-    /// A finished Google or GitHub sign-in: it decides the email address, which then needs no other proof.
+    /// A finished Google or GitHub sign-in: it decides the email address.
     #[serde(default)]
     pub external: Option<ExternalSignup>,
 }
@@ -333,6 +333,9 @@ pub struct ExternalSignup {
     /// Takes the address back from an account that never proved it.
     #[serde(default)]
     pub release_unverified_email: bool,
+    /// Read from the ticket, never from the request.
+    #[serde(skip)]
+    pub owns_email: bool,
 }
 
 #[derive(Serialize)]
@@ -419,19 +422,20 @@ async fn create_user(
     external: Option<&ExternalSignup>,
 ) -> Result<Uuid, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    if external.is_some_and(|e| e.release_unverified_email) {
+    if external.is_some_and(|e| e.release_unverified_email && e.owns_email) {
         crate::user_purge::release_unverified_email(&mut tx, u.email).await?;
     }
     let user_id = insert_user(&mut tx, u, handle, handle_is_custom).await?;
     if let Some(external) = external {
         crate::external_auth::attach(&mut tx, &external.ticket, user_id).await?;
         sqlx::query(
-            "UPDATE users SET email_verified = TRUE, email_verified_at = now(), email_proven_at = now(),
-                 uses_recovery_key = $2
+            "UPDATE users SET uses_recovery_key = $2, email_verified = $3,
+                 email_verified_at = CASE WHEN $3 THEN now() END, email_proven_at = CASE WHEN $3 THEN now() END
              WHERE id = $1",
         )
         .bind(user_id)
         .bind(external.uses_recovery_key)
+        .bind(external.owns_email)
         .execute(&mut *tx)
         .await?;
     }
@@ -493,9 +497,12 @@ pub async fn register(
             return Err(rejection.status().into());
         }
     };
-    if let Some(external) = &body.external {
+    if let Some(external) = &mut body.external {
         match crate::external_auth::read_ticket(&pool, &external.ticket).await {
-            Ok(identity) => body.email = identity.email,
+            Ok(identity) => {
+                external.owns_email = identity.owns_email;
+                body.email = identity.email;
+            }
             Err(err) => {
                 charge_ip_gates(&auth_limiter, &register_limiter, ip).await?;
                 return Err(err);
@@ -586,7 +593,8 @@ async fn register_with(
     // Self-hosted: everyone gets business tier with no trial countdown.
     let plan = crate::trials::initial_plan(self_hosted, trial_blocked, body.supports_trial_activation, Utc::now());
 
-    let email_needs_proof = delivery_configured && body.external.is_none();
+    let proven_by_provider = body.external.as_ref().is_some_and(|e| e.owns_email);
+    let email_needs_proof = delivery_configured && !proven_by_provider;
     let (handle, handle_is_custom) =
         crate::handles::registration_handle(&pool, &email, features.handles_from_email && !email_needs_proof)
             .await
@@ -636,7 +644,7 @@ async fn register_with(
         }
     }
 
-    if body.external.is_some() {
+    if proven_by_provider {
         info!(user_id = %user_id, "Email proven by a sign-in provider");
     } else if !delivery_configured {
         sqlx::query(

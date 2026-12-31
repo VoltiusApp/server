@@ -20,6 +20,7 @@ CREATE TABLE external_sign_ins (
     return_to       JSONB NOT NULL,
     subject         TEXT NULL,
     email           TEXT NULL,
+    owns_email      BOOLEAN NOT NULL DEFAULT FALSE,
     code_hash       TEXT NULL UNIQUE,
     ticket_hash     TEXT NULL UNIQUE,
     claimed_at      TIMESTAMPTZ NULL,
