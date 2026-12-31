@@ -53,6 +53,12 @@ settings! {
     WebauthnRpId => "WEBAUTHN_RP_ID",
     AdminSecret => "ADMIN_SECRET",
 
+    // Sign-in providers
+    GoogleClientId => "GOOGLE_CLIENT_ID",
+    GoogleClientSecret => "GOOGLE_CLIENT_SECRET",
+    GithubClientId => "GITHUB_CLIENT_ID",
+    GithubClientSecret => "GITHUB_CLIENT_SECRET",
+
     // Features
     RegistrationEnabled => "REGISTRATION_ENABLED",
     TeamInvitesEnabled => "TEAM_INVITES_ENABLED",
@@ -88,6 +94,7 @@ settings! {
     TeamObjectsMinClientVersion => "TEAM_OBJECTS_MIN_CLIENT_VERSION",
 
     // URLs
+    ServerPublicUrl => "SERVER_PUBLIC_URL",
     VoltiusAppUrl => "VOLTIUS_APP_URL",
     VoltiusMarketingUrl => "VOLTIUS_MARKETING_URL",
     ResendLogoUrl => "RESEND_LOGO_URL",

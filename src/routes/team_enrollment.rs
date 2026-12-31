@@ -1044,6 +1044,77 @@ mod tests {
         created(pool, team, manager, body("member", &["acme.com"], true)).await
     }
 
+    async fn register_with_provider(app: &SignupApp, ticket: &str, extra: serde_json::Value) -> (StatusCode, serde_json::Value) {
+        let mut body = json!({ "email": "typed@elsewhere.test", "account_id": Uuid::new_v4(), "auth_key": "auth-key-secret", "public_key": "pk" });
+        body["external"] = json!({ "ticket": ticket, "uses_recovery_key": true });
+        for (key, value) in extra.as_object().unwrap() {
+            body["external"][key] = value.clone();
+        }
+        app.post("/v1/auth/register", "10.0.9.1", body).await
+    }
+
+    #[tokio::test]
+    async fn a_provider_sign_up_takes_its_proven_email_from_the_ticket_once() {
+        let _delivery = crate::test_support::DeliveryGuard::on(BillingMode::self_hosted());
+        let pool = test_pool_or_skip!();
+        let app = signup_app(&pool, Features::open(), 5);
+        let email = fresh_email("ext.test");
+        let ticket = crate::external_auth::seed_ticket(&pool, &email).await;
+
+        let (status, session) = register_with_provider(&app, &ticket, json!({})).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert!(!app.user_exists("typed@elsewhere.test").await);
+        let user_id: Uuid = session["user_id"].as_str().unwrap().parse().unwrap();
+        let row: (String, bool, bool, bool, i64, i64) = sqlx::query_as(
+            "SELECT email, email_verified, email_proven_at IS NOT NULL, uses_recovery_key,
+                    (SELECT count(*) FROM email_verification_tokens WHERE user_id = users.id),
+                    (SELECT count(*) FROM user_external_identities WHERE user_id = users.id)
+             FROM users WHERE id = $1",
+        )
+        .bind(user_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row, (email, true, true, true, 0, 1));
+        assert_eq!(register_with_provider(&app, &ticket, json!({})).await.0, StatusCode::GONE);
+    }
+
+    #[tokio::test]
+    async fn a_provider_does_not_open_closed_registration() {
+        let _billing = BillingMode::self_hosted();
+        let pool = test_pool_or_skip!();
+        let app = signup_app(&pool, Features { registration: false, ..Features::open() }, 5);
+        let email = fresh_email("ext.test");
+        let ticket = crate::external_auth::seed_ticket(&pool, &email).await;
+        assert_eq!(register_with_provider(&app, &ticket, json!({})).await.0, StatusCode::FORBIDDEN);
+        assert!(!app.user_exists(&email).await);
+    }
+
+    #[tokio::test]
+    async fn only_an_address_nobody_proved_can_be_taken_back() {
+        let _billing = BillingMode::self_hosted();
+        let pool = test_pool_or_skip!();
+        let app = signup_app(&pool, Features::open(), 9);
+        for (proven, expected) in [(true, StatusCode::CONFLICT), (false, StatusCode::CREATED)] {
+            let squatter = crate::test_support::seed_user(&pool).await;
+            let email = fresh_email("ext.test");
+            sqlx::query("UPDATE users SET email = $2, email_verified = $3 WHERE id = $1")
+                .bind(squatter)
+                .bind(&email)
+                .bind(proven)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let ticket = crate::external_auth::seed_ticket(&pool, &email).await;
+            assert_eq!(register_with_provider(&app, &ticket, json!({})).await.0, StatusCode::CONFLICT);
+            let release = json!({ "release_unverified_email": true });
+            assert_eq!(register_with_provider(&app, &ticket, release).await.0, expected);
+            let kept: String =
+                sqlx::query_scalar("SELECT email FROM users WHERE id = $1").bind(squatter).fetch_one(&pool).await.unwrap();
+            assert_eq!(kept == email, proven);
+        }
+    }
+
     #[tokio::test]
     async fn resolve_returns_team_name_and_guards() {
         let _billing = BillingMode::self_hosted();

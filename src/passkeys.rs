@@ -123,7 +123,7 @@ struct OpenCeremony {
     state: Option<Json<Value>>,
 }
 
-fn digest(value: &str) -> String {
+pub(crate) fn digest(value: &str) -> String {
     hex::encode(Sha256::digest(value.as_bytes()))
 }
 
@@ -169,7 +169,7 @@ async fn open_ceremony(conn: &mut PgConnection, handle: &str) -> Result<OpenCere
 }
 
 impl ReturnTo {
-    fn acceptable(&self) -> bool {
+    pub(crate) fn acceptable(&self) -> bool {
         let (port, state) = match self {
             ReturnTo::Inline => return true,
             ReturnTo::App { state } => (None, state),
@@ -180,14 +180,22 @@ impl ReturnTo {
             && state.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     }
 
-    fn deliver(self, code: String) -> Finished {
+    /// Where the browser goes with `query`; none for `Inline`, whose page keeps the answer.
+    pub(crate) fn redirect(&self, path: &str, query: &str) -> Option<String> {
         let (target, state) = match self {
-            ReturnTo::Inline => return Finished { code: Some(code), redirect: None },
-            ReturnTo::App { state } => ("voltius://passkey".to_string(), state),
-            ReturnTo::Loopback { port, state } => (format!("http://127.0.0.1:{port}/passkey"), state),
+            ReturnTo::Inline => return None,
+            ReturnTo::App { state } => (format!("voltius://{path}"), state),
+            ReturnTo::Loopback { port, state } => (format!("http://127.0.0.1:{port}/{path}"), state),
         };
-        let state = if state.is_empty() { state } else { format!("&s={state}") };
-        Finished { code: None, redirect: Some(format!("{target}?c={code}{state}")) }
+        let state = if state.is_empty() { String::new() } else { format!("&s={state}") };
+        Some(format!("{target}?{query}{state}"))
+    }
+
+    fn deliver(self, code: String) -> Finished {
+        match self.redirect("passkey", &format!("c={code}")) {
+            None => Finished { code: Some(code), redirect: None },
+            redirect => Finished { code: None, redirect },
+        }
     }
 }
 

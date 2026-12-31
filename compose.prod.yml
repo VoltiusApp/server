@@ -25,6 +25,11 @@ x-server-env: &server-env
   ADMIN_SECRET: ${ADMIN_SECRET}
   TOTP_ENC_KEY: ${TOTP_ENC_KEY:-}
   WEBAUTHN_RP_ID: ${WEBAUTHN_RP_ID:-}
+  SERVER_PUBLIC_URL: ${SERVER_PUBLIC_URL:-}
+  GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+  GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+  GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+  GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
   CORS_ORIGINS: ${CORS_ORIGINS:-https://voltius.app,https://www.voltius.app,https://app.voltius.app,tauri://localhost,https://tauri.localhost,http://localhost:1420,http://localhost:1421}
   STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:?STRIPE_SECRET_KEY must be set (prod must never run self-hosted)}
   STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:?STRIPE_WEBHOOK_SECRET must be set}

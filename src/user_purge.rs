@@ -75,6 +75,18 @@ async fn release_email(pool: &PgPool, id: Uuid, grace_days: i64, constraint: &st
     Ok(true)
 }
 
+/// Frees an address nobody ever proved, for the person who just did. The account itself stays.
+pub async fn release_unverified_email(conn: &mut sqlx::PgConnection, email: &str) -> Result<bool, sqlx::Error> {
+    let released = sqlx::query(&format!(
+        "UPDATE users SET email = {RELEASED_EMAIL}, email_undeliverable_at = now(), updated_at = now()
+         WHERE email = $1 AND NOT email_verified AND email_proven_at IS NULL AND deleted_at IS NULL"
+    ))
+    .bind(email)
+    .execute(conn)
+    .await?;
+    Ok(released.rows_affected() == 1)
+}
+
 async fn audit(tx: &mut Transaction<'_, Postgres>, id: Uuid, action: &str, detail: Value) -> Result<(), sqlx::Error> {
     sqlx::query("INSERT INTO admin_audit_log (admin_email, target_id, action, detail) VALUES ($1, $2, $3, $4)")
         .bind(ACTOR)
