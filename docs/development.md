@@ -32,8 +32,8 @@ Many tests need a database. Without `TEST_DATABASE_URL` they are skipped and the
 docker exec voltius-dev-db createdb -U voltius voltius_test
 export TEST_DATABASE_URL=postgres://voltius:voltius@localhost:5432/voltius_test
 export JWT_SECRET=ci-test-secret
-cargo test --all-targets
-cargo clippy --all-targets -- -D warnings
+cargo test --locked --all-targets
+cargo clippy --locked --all-targets -- -D warnings
 ```
 
 CI runs the same two commands with the latest stable Rust. If clippy only complains there, run `rustup update`.

@@ -48,11 +48,11 @@ jobs:
 
       # Hard gate: all tests (pure-function + DB-backed) must pass.
       - name: cargo test
-        run: cargo test --all-targets
+        run: cargo test --locked --all-targets
 
       # Blocking: the tree is clippy-clean, so any new lint fails CI.
       - name: cargo clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
   lint:
     runs-on: ubuntu-latest

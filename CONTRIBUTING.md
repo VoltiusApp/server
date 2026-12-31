@@ -15,8 +15,8 @@ Bug fixes and improvements are welcome. Everyone taking part in this project is 
 ## Before you open a pull request
 
 - Your own lines are formatted like rustfmt does it. Don't run `cargo fmt` over everything, it would rewrite files you didn't touch.
-- `cargo clippy --all-targets -- -D warnings` passes.
-- `cargo test --all-targets` passes.
+- `cargo clippy --locked --all-targets -- -D warnings` passes.
+- `cargo test --locked --all-targets` passes.
 - New environment variables are documented in `.env.example`, passed through in `compose.yml` if self-hosters can set them, and in `compose.prod.yml` if the hosted service uses them.
 - New migrations go into `migrations/` and never change one that has already shipped.
 - State that more than one request must see (fan-out, presence, counters) goes into Postgres, not into an in-process map or channel. [CLAUDE.md](CLAUDE.md) explains why.
