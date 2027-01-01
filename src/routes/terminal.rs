@@ -536,6 +536,9 @@ async fn vault_owner(pool: &PgPool, vault_ids: &[Uuid]) -> Result<Option<(Uuid, 
 
 /// A vault session's host must hold Start terminal session in every vault it is shared into.
 async fn may_host_in_vaults(pool: &PgPool, vault_ids: &[Uuid], user_id: Uuid) -> Result<bool, StatusCode> {
+    if !crate::team_sso::closed_teams(pool, user_id, vault_ids).await?.is_empty() {
+        return Ok(false);
+    }
     for &team_id in vault_ids {
         if !crate::permissions::has_team_permission(pool, team_id, user_id, crate::permissions::PERM_START_TERMINAL_SESSION).await? {
             return Ok(false);
@@ -903,7 +906,9 @@ async fn listed_sessions(
 async fn visible_sessions(pool: &PgPool, user_id: Uuid) -> Result<Vec<VisibleSessionRow>, StatusCode> {
     let rows = listed_sessions(pool, user_id).await?;
     let mut authz = AuthzCache::new();
-    let mut may_view: std::collections::HashMap<Uuid, bool> = Default::default();
+    let candidates: Vec<Uuid> = rows.iter().flat_map(|row| row.vault_candidate_ids.iter().copied()).collect();
+    let closed = crate::team_sso::closed_teams(pool, user_id, &candidates).await?;
+    let mut may_view: std::collections::HashMap<Uuid, bool> = closed.into_iter().map(|team_id| (team_id, false)).collect();
     let mut kept = Vec::with_capacity(rows.len());
     for row in rows {
         if row.host_user_id != user_id && row.invited_by.is_none() {
@@ -1497,6 +1502,8 @@ pub(crate) async fn is_authorized_participant(
     }
     // Vault session: user must be a member of one of the session's vaults,
     // satisfy the role filter (if any), and have JOIN_TERMINAL_SESSION permission.
+    let Ok(closed) = crate::team_sso::closed_teams(pool, user_id, vault_ids).await else { return false };
+    let vault_ids: &[Uuid] = &vault_ids.iter().copied().filter(|id| !closed.contains(id)).collect::<Vec<_>>();
     if vault_ids.is_empty() {
         return false;
     }

@@ -10,7 +10,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::auth::AuthUser;
-use crate::enrollment::{email_domain, join_by_company, mint_secret, normalize_domains, RedeemResponse};
+use crate::enrollment::{email_domain, join_by_company, mint_secret, normalize_domains, RedeemOutcome, RedeemResponse};
 use crate::external_auth::{self, db_failure, ExternalAuth};
 use crate::rate_limit::{check_budget, EnrollmentRedeemRateLimiter};
 use crate::routes::team_grants::validate_public_key;
@@ -24,6 +24,7 @@ use crate::team_sso::{self, Company, Domain};
 const MAX_DOMAINS: i64 = 20;
 const MAX_NAME_CHARS: usize = 40;
 const MAX_CREDENTIAL_LEN: usize = 2048;
+const MAX_AGE_DAYS: [i32; 2] = [1, 7];
 
 /// Whoever controls the provider decides who enters the team, so only an Owner may set it.
 async fn require_owner(pool: &PgPool, team_id: Uuid, user_id: Uuid) -> Result<(), StatusCode> {
@@ -42,6 +43,8 @@ pub struct Provider {
     pub client_id: String,
     pub name: String,
     pub auto_join: bool,
+    pub required: bool,
+    pub max_age_days: i32,
 }
 
 #[derive(Debug, Serialize)]
@@ -68,6 +71,9 @@ pub struct CompanySignIn {
     pub redirect_url: String,
     pub provider: Option<Provider>,
     pub domains: Vec<DomainView>,
+    pub members: i64,
+    /// Members the team's vaults would be closed to if the sign-in were required now.
+    pub not_signed_in: i64,
 }
 
 pub async fn get(
@@ -77,7 +83,7 @@ pub async fn get(
     Path(team_id): Path<Uuid>,
 ) -> Result<Json<CompanySignIn>, ApiError> {
     require_owner(&pool, team_id, auth.0).await?;
-    let provider = sqlx::query_as("SELECT issuer, client_id, name, auto_join FROM team_sso WHERE team_id = $1")
+    let provider = sqlx::query_as("SELECT issuer, client_id, name, auto_join, required, max_age_days FROM team_sso WHERE team_id = $1")
         .bind(team_id)
         .fetch_optional(&pool)
         .await
@@ -88,10 +94,13 @@ pub async fn get(
             .fetch_all(&pool)
             .await
             .map_err(db_failure)?;
+    let (members, not_signed_in) = team_sso::count_members(&pool, team_id).await.map_err(db_failure)?;
     Ok(Json(CompanySignIn {
         redirect_url: external.company_callback()?.to_string(),
         provider,
         domains: domains.into_iter().map(Into::into).collect(),
+        members,
+        not_signed_in,
     }))
 }
 
@@ -162,9 +171,39 @@ pub async fn set(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Deserialize)]
+/// What is left out stays as it is.
+#[derive(Default, Deserialize, Serialize)]
 pub struct ChangeSettings {
-    pub auto_join: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_join: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_age_days: Option<i32>,
+}
+
+/// Locks the team's provider and tells whether it is required and how many other verified domains it has.
+async fn lock_requirement(conn: &mut sqlx::PgConnection, team_id: Uuid, without: Option<&str>) -> Result<(bool, i64), ApiError> {
+    let required = sqlx::query_scalar("SELECT required FROM team_sso WHERE team_id = $1 FOR UPDATE")
+        .bind(team_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(db_failure)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let verified = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM team_sso_domains WHERE team_id = $1 AND verified_at IS NOT NULL AND domain IS DISTINCT FROM $2",
+    )
+    .bind(team_id)
+    .bind(without)
+    .fetch_one(conn)
+    .await
+    .map_err(db_failure)?;
+    Ok((required, verified))
+}
+
+/// Nobody could sign in with the company, so requiring it would close the team to everyone but its owners.
+fn domain_needed() -> ApiError {
+    ApiError::coded(StatusCode::CONFLICT, "COMPANY_DOMAIN_NEEDED")
 }
 
 pub async fn change(
@@ -175,18 +214,29 @@ pub async fn change(
     Json(body): Json<ChangeSettings>,
 ) -> Result<StatusCode, ApiError> {
     require_owner(&pool, team_id, auth.0).await?;
-    require_granular(&pool, team_id, !body.auto_join).await?;
-    let changed = sqlx::query("UPDATE team_sso SET auto_join = $2 WHERE team_id = $1")
-        .bind(team_id)
-        .bind(body.auto_join)
-        .execute(&pool)
-        .await
-        .map_err(db_failure)?;
-    if changed.rows_affected() == 0 {
-        return Err(StatusCode::NOT_FOUND.into());
+    let only_turns_off = body.auto_join != Some(true) && body.required != Some(true) && body.max_age_days.is_none();
+    require_granular(&pool, team_id, only_turns_off).await?;
+    if body.max_age_days.is_some_and(|days| !MAX_AGE_DAYS.contains(&days)) {
+        return Err(StatusCode::BAD_REQUEST.into());
     }
-    let metadata = json!({ "auto_join": body.auto_join });
-    announce(&pool, &notifier, team_id, auth.0, "team.company_sign_in_changed", Some(metadata)).await;
+    let mut tx = pool.begin().await.map_err(db_failure)?;
+    let (_, verified) = lock_requirement(&mut tx, team_id, None).await?;
+    if body.required == Some(true) && verified == 0 {
+        return Err(domain_needed());
+    }
+    sqlx::query(
+        "UPDATE team_sso SET auto_join = COALESCE($2, auto_join), required = COALESCE($3, required),
+                max_age_days = COALESCE($4, max_age_days) WHERE team_id = $1",
+    )
+    .bind(team_id)
+    .bind(body.auto_join)
+    .bind(body.required)
+    .bind(body.max_age_days)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_failure)?;
+    tx.commit().await.map_err(db_failure)?;
+    announce(&pool, &notifier, team_id, auth.0, "team.company_sign_in_changed", Some(json!(body))).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -293,12 +343,18 @@ pub async fn remove_domain(
 ) -> Result<StatusCode, ApiError> {
     require_owner(&pool, team_id, auth.0).await?;
     let domain = one_domain(domain)?;
+    let mut tx = pool.begin().await.map_err(db_failure)?;
+    let (required, others) = lock_requirement(&mut tx, team_id, Some(&domain)).await?;
+    if required && others == 0 {
+        return Err(domain_needed());
+    }
     let removed = sqlx::query("DELETE FROM team_sso_domains WHERE team_id = $1 AND domain = $2")
         .bind(team_id)
         .bind(&domain)
-        .execute(&pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_failure)?;
+    tx.commit().await.map_err(db_failure)?;
     if removed.rows_affected() == 1 {
         announce(&pool, &notifier, team_id, auth.0, "team.company_domain_removed", Some(json!({ "domain": domain }))).await;
     }
@@ -345,19 +401,24 @@ pub async fn enter(
         external_auth::confirm_company(&pool, ticket, team_id, auth.0).await?;
     }
     let outcome = join_by_company(&pool, &notifier, team_id, auth.0, body.public_key.as_deref()).await?;
+    if outcome == RedeemOutcome::Member {
+        notifier.notify_vault_key_changed(auth.0);
+    }
     Ok(Json(RedeemResponse { outcome, team_id }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::enrollment::{PendingReason, RedeemOutcome};
+    use crate::enrollment::PendingReason;
     use crate::routes::external_auth::tests::{fake_provider, finish_code, link_to, sign_in_at, ticket, TXT_RECORDS};
     use crate::routes::external_auth::Finished;
     use crate::team_sso::provider_name;
     use crate::test_pool_or_skip;
+    use axum::{body::Body, extract::Request, middleware::from_fn_with_state, routing::any, Router};
+    use tower::ServiceExt;
     use crate::test_support::{
-        add_member, grant_builtin_role, seed_team_with_roles, seed_user, seed_user_with_credentials, set_user_seats, set_user_tier,
+        add_member, grant_builtin_role, listed_team, seed_team_with_roles, seed_user, seed_user_with_credentials, set_user_seats, set_user_tier,
         team_audit_count, BillingMode,
     };
 
@@ -385,6 +446,15 @@ mod tests {
         async fn set(&self, user: Uuid, body: SetProvider) -> Result<StatusCode, ApiError> {
             let (pool, external) = (State(self.pool.clone()), Extension(self.external.clone()));
             set(pool, Extension(AuthUser(user)), Extension(SyncNotifier::new()), external, Path(self.team), Json(body)).await
+        }
+
+        async fn change(&self, body: ChangeSettings) -> Result<StatusCode, ApiError> {
+            let (pool, owner) = (State(self.pool.clone()), Extension(AuthUser(self.owner)));
+            change(pool, owner, Extension(SyncNotifier::new()), Path(self.team), Json(body)).await
+        }
+
+        async fn require(&self, on: bool) -> Result<StatusCode, ApiError> {
+            self.change(ChangeSettings { required: Some(on), ..Default::default() }).await
         }
 
         async fn add_domain(&self) -> DomainView {
@@ -564,10 +634,7 @@ mod tests {
         assert_eq!(refusal(case.enter(stranger, None).await).0, StatusCode::NOT_FOUND);
 
         let user = case.employee("ada").await;
-        let switch = |auto_join| {
-            let (pool, owner) = (State(pool.clone()), Extension(AuthUser(case.owner)));
-            change(pool, owner, Extension(SyncNotifier::new()), Path(case.team), Json(ChangeSettings { auto_join }))
-        };
+        let switch = |on| case.change(ChangeSettings { auto_join: Some(on), ..Default::default() });
         switch(false).await.unwrap();
         assert_eq!(refusal(case.enter(user, None).await).1, Some("COMPANY_JOIN_OFF"));
         switch(true).await.unwrap();
@@ -601,6 +668,109 @@ mod tests {
         let other = seed_user(&pool).await;
         let proof = ticket(case.sign_in("ada").await);
         assert_eq!(refusal(case.enter(other, Some(proof)).await).1, Some("EXTERNAL_ACCOUNT_IN_USE"));
+    }
+
+    async fn age_sign_in(pool: &PgPool, user: Uuid, days: i32) {
+        sqlx::query("UPDATE team_sso_members SET signed_in_at = now() - make_interval(days => $2) WHERE user_id = $1")
+            .bind(user)
+            .bind(days)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_required_sign_in_closes_the_team_until_it_is_fresh_and_never_to_an_owner() {
+        let _env = BillingMode::hosted();
+        let pool = test_pool_or_skip!();
+        let case = ready(&pool).await;
+        let member = case.employee("ada").await;
+        case.enter(member, None).await.unwrap();
+        let closed = async |user| !team_sso::closed_teams(&pool, user, &[case.team]).await.unwrap().is_empty();
+        age_sign_in(&pool, member, 2).await;
+        assert!(!closed(member).await);
+        case.require(true).await.unwrap();
+        assert!(closed(member).await);
+        assert!(!closed(case.owner).await);
+        let standing = listed_team(&pool, case.team, member).await.company_sign_in.unwrap();
+        assert_eq!((standing.open, standing.required, standing.name.as_str()), (false, true, "Acme"));
+        let view = get(State(pool.clone()), Extension(AuthUser(case.owner)), Extension(case.external.clone()), Path(case.team)).await.unwrap().0;
+        assert_eq!((view.members, view.not_signed_in), (2, 1));
+
+        case.change(ChangeSettings { max_age_days: Some(7), ..Default::default() }).await.unwrap();
+        assert!(!closed(member).await);
+        age_sign_in(&pool, member, 8).await;
+        assert!(closed(member).await);
+        case.enter(member, Some(ticket(case.sign_in("ada").await))).await.unwrap();
+        assert!(!closed(member).await);
+        assert_eq!(refusal(case.change(ChangeSettings { max_age_days: Some(30), ..Default::default() }).await).0, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_lapsed_plan_keeps_the_requirement_and_lets_it_be_turned_off() {
+        let _env = BillingMode::hosted();
+        let pool = test_pool_or_skip!();
+        let case = ready(&pool).await;
+        let member = seed_user(&pool).await;
+        add_member(&pool, case.team, member).await;
+        case.require(true).await.unwrap();
+        set_user_tier(&pool, case.owner, "teams").await;
+        assert_eq!(team_sso::closed_teams(&pool, member, &[case.team]).await.unwrap(), [case.team]);
+        assert_eq!(refusal(case.require(true).await).0, StatusCode::PAYMENT_REQUIRED);
+        case.require(false).await.unwrap();
+        assert!(team_sso::closed_teams(&pool, member, &[case.team]).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_requirement_needs_a_verified_domain_and_holds_on_to_the_last_one() {
+        let _env = BillingMode::hosted();
+        let pool = test_pool_or_skip!();
+        let bare = team(&pool, &fake_provider().await).await;
+        let issuer = bare.external.oidc_issuer().unwrap().to_string();
+        bare.set(bare.owner, provider(&issuer, Some("secret"))).await.unwrap();
+        assert_eq!(refusal(bare.require(true).await).1, Some("COMPANY_DOMAIN_NEEDED"));
+
+        let case = ready(&pool).await;
+        let drop_domain = || {
+            let (pool, owner) = (State(pool.clone()), Extension(AuthUser(case.owner)));
+            remove_domain(pool, owner, Extension(SyncNotifier::new()), Path((case.team, case.domain.clone())))
+        };
+        case.require(true).await.unwrap();
+        assert_eq!(refusal(drop_domain().await).1, Some("COMPANY_DOMAIN_NEEDED"));
+        case.require(false).await.unwrap();
+        drop_domain().await.unwrap();
+        assert_eq!(refusal(case.find().await).1, Some("COMPANY_NOT_FOUND"));
+    }
+
+    #[tokio::test]
+    async fn only_what_shows_the_team_stays_open_to_a_member_who_has_to_sign_in() {
+        let _env = BillingMode::hosted();
+        let pool = test_pool_or_skip!();
+        let case = ready(&pool).await;
+        let member = seed_user(&pool).await;
+        add_member(&pool, case.team, member).await;
+        case.require(true).await.unwrap();
+        let answer = async |method: &str, route: &str, uri: String| {
+            let app = Router::new()
+                .route(route, any(|| async { StatusCode::OK }))
+                .layer(from_fn_with_state(pool.clone(), team_sso::require_company_sign_in))
+                .layer(Extension(AuthUser(member)));
+            app.oneshot(Request::builder().method(method).uri(uri).body(Body::empty()).unwrap()).await.unwrap().status()
+        };
+        let team = case.team;
+        let encoded = format!("%{:02x}{}", team.to_string().as_bytes()[0], &team.to_string()[1..]);
+        for (method, route, uri, expected) in [
+            ("GET", "/v1/teams/{team_id}/secrets", format!("/v1/teams/{team}/secrets"), StatusCode::FORBIDDEN),
+            ("GET", "/v1/teams/{team_id}/vault-key", format!("/v1/teams/{encoded}/vault-key"), StatusCode::FORBIDDEN),
+            ("PUT", "/v1/teams/{team_id}/policy", format!("/v1/teams/{team}/policy"), StatusCode::FORBIDDEN),
+            ("DELETE", "/v1/teams/{team_id}/members/{user_id}", format!("/v1/teams/{team}/members/{}", case.owner), StatusCode::FORBIDDEN),
+            ("DELETE", "/v1/teams/{team_id}/members/{user_id}", format!("/v1/teams/{team}/members/{member}"), StatusCode::OK),
+            ("GET", "/v1/teams/{team_id}/members", format!("/v1/teams/{team}/members"), StatusCode::OK),
+            ("POST", "/v1/teams/{team_id}/sso/enter", format!("/v1/teams/{team}/sso/enter"), StatusCode::OK),
+            ("GET", "/v1/teams", "/v1/teams".to_string(), StatusCode::OK),
+        ] {
+            assert_eq!(answer(method, route, uri).await, expected, "{method} {route}");
+        }
     }
 
     #[tokio::test]

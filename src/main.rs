@@ -522,6 +522,7 @@ async fn main() {
         .layer(middleware::from_fn(rate_limit::invite_rate_limit))
         .layer(Extension(invite_limiter))
         .layer(middleware::from_fn(features::require_team_invites))
+        .layer(middleware::from_fn_with_state(pool.clone(), team_sso::require_company_sign_in))
         .layer(middleware::from_fn_with_state(pool.clone(), auth::auth_middleware))
         .layer(Extension(notifier.clone()));
 
@@ -958,6 +959,7 @@ async fn main() {
         .layer(Extension(grant_redeem_limiter))
         .layer(Extension(enrollment_redeem_limiter))
         .layer(Extension(resend_verification_limiter))
+        .layer(middleware::from_fn_with_state(pool.clone(), team_sso::require_company_sign_in))
         .layer(middleware::from_fn_with_state(pool.clone(), auth::auth_middleware))
         .layer(Extension(notifier.clone()))
         .layer(Extension(terminal_manager.clone()))
