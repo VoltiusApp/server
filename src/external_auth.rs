@@ -158,6 +158,7 @@ pub struct Identity {
 enum Denied {
     Cancelled,
     EmailUnverified,
+    EmailMissing,
     Failed,
 }
 
@@ -166,6 +167,7 @@ impl Denied {
         match self {
             Denied::Cancelled => "cancelled",
             Denied::EmailUnverified => "email_unverified",
+            Denied::EmailMissing => "email_missing",
             Denied::Failed => "failed",
         }
     }
@@ -199,7 +201,7 @@ pub(crate) fn db_failure(err: sqlx::Error) -> ApiError {
 }
 
 fn transport(err: reqwest::Error) -> Denied {
-    warn!(timeout = err.is_timeout(), status = ?err.status(), "Sign-in provider did not answer");
+    warn!(error = ?err, "Could not read the sign-in provider's answer");
     Denied::Failed
 }
 
@@ -225,6 +227,7 @@ impl ExternalAuth {
         if value(Setting::OidcIssuerUrl).is_some() && !providers.iter().any(|p| p.kind == Kind::Oidc) {
             return Err(format!("{} is needed with {}", Setting::OidcClientId.key(), Setting::OidcIssuerUrl.key()));
         }
+        let oidc_name = value(Setting::OidcName).filter(|_| providers.iter().any(|p| p.kind == Kind::Oidc));
         if providers.is_empty() {
             return Ok(Self(None));
         }
@@ -232,13 +235,21 @@ impl ExternalAuth {
             .ok_or_else(|| format!("{} is needed to sign in with a provider", Setting::ServerPublicUrl.key()))?;
         let callback = Url::parse(&format!("{}/{CALLBACK_PATH}", public.trim_end_matches('/')))
             .map_err(|_| format!("{} is not a URL: {public:?}", Setting::ServerPublicUrl.key()))?;
-        let http = reqwest::Client::builder()
+        let mut http = reqwest::Client::builder();
+        if let Some(path) = value(Setting::OidcCaFile) {
+            let unusable = |why: String| format!("{} can't be used: {why}", Setting::OidcCaFile.key());
+            let pem = std::fs::read(&path).map_err(|err| unusable(format!("{path:?}: {err}")))?;
+            for authority in reqwest::Certificate::from_pem_bundle(&pem).map_err(|err| unusable(err.to_string()))? {
+                http = http.add_root_certificate(authority);
+            }
+        }
+        let http = http
             .timeout(PROVIDER_TIMEOUT)
             .user_agent("voltius-server")
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|err| format!("could not build the sign-in client: {err}"))?;
-        Ok(Self(Some(Arc::new(Inner { callback, oidc_name: value(Setting::OidcName), providers, http }))))
+        Ok(Self(Some(Arc::new(Inner { callback, oidc_name, providers, http }))))
     }
 
     pub fn offered(&self) -> Vec<&'static str> {
@@ -360,17 +371,13 @@ impl ExternalAuth {
         } else {
             form.extend([("client_id", provider.client_id.as_str()), ("client_secret", provider.client_secret.as_str())]);
         }
-        let tokens: Value = request
-            .form(&form)
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(transport)?
-            .json()
-            .await
-            .map_err(transport)?;
-        if let Some(reason) = tokens["error"].as_str() {
-            warn!(provider = %claimed.provider, reason, "Sign-in provider refused the code; check the client id and secret");
+        let answer = request.form(&form).send().await.map_err(transport)?;
+        let status = answer.status();
+        let tokens: Value = answer.json().await.unwrap_or_default();
+        if !status.is_success() || tokens["error"].is_string() {
+            let reason = tokens["error"].as_str();
+            warn!(provider = %claimed.provider, %status, reason, "Sign-in provider refused the code; check the client id and secret");
+            return Err(Denied::Failed);
         }
         let token = |name: &str| tokens[name].as_str().map(str::to_string).ok_or(Denied::Failed);
         let (subject, email, owns_email) = match provider.kind {
@@ -428,8 +435,8 @@ impl Inner {
         claims: &Value,
         access_token: Option<&str>,
     ) -> Result<(String, String, bool), Denied> {
-        let subject = claims["sub"].as_str().ok_or(Denied::Failed)?;
-        let (email, verified) = match (oidc_email(claims)?, access_token) {
+        let subject = claims["sub"].as_str().filter(|sub| !sub.is_empty()).ok_or(Denied::Failed)?;
+        let email = match (oidc_email(claims), access_token) {
             (Some(found), _) => found,
             // Some providers give the address only here.
             (None, Some(token)) if !endpoints.api.is_empty() => {
@@ -440,12 +447,12 @@ impl Inner {
                     warn!("The sign-in provider described another person than the one who signed in");
                     return Err(Denied::Failed);
                 }
-                oidc_email(&info)?.ok_or(Denied::EmailUnverified)?
+                oidc_email(&info).ok_or(Denied::EmailMissing)?
             }
-            _ => return Err(Denied::EmailUnverified),
+            _ => return Err(Denied::EmailMissing),
         };
         // With the issuer, so a server moved to another provider can't take its people for someone else.
-        Ok((format!("{} {subject}", endpoints.issuer), email, verified))
+        Ok((format!("{} {subject}", endpoints.issuer), email, false))
     }
 
     async fn github_identity(&self, api: &str, token: &str) -> Result<(String, String, bool), Denied> {
@@ -470,16 +477,10 @@ fn form_encoded(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>().replace("%7E", "~")
 }
 
-/// The address, and whether the provider says it was verified. Entra leaves that out, which the operator's choice
-/// of provider covers; a plain "no" is refused.
-fn oidc_email(claims: &Value) -> Result<Option<(String, bool)>, Denied> {
-    let verified = match &claims["email_verified"] {
-        Value::Null => false,
-        Value::Bool(true) => true,
-        Value::String(text) if text == "true" => true,
-        _ => return Err(Denied::EmailUnverified),
-    };
-    Ok(claims["email"].as_str().filter(|email| email.contains('@')).map(|email| (email.to_string(), verified)))
+/// `email_verified` is left aside: Entra doesn't send it, Authentik says no by default, and a yes may cover an
+/// address people can edit. The address is proven by email instead, as for a password sign-up.
+fn oidc_email(claims: &Value) -> Option<String> {
+    claims["email"].as_str().filter(|email| email.contains('@')).map(str::to_string)
 }
 
 /// The signature is not checked: the token came straight from the provider over TLS (OpenID Connect Core 3.1.3.7).
@@ -562,6 +563,16 @@ pub async fn attach(conn: &mut PgConnection, ticket: &str, user_id: Uuid) -> Res
     )
     .bind(digest(ticket))
     .fetch_one(&mut *conn)
+    .await?;
+    // The operator moved to another provider: the identity from the old one can't sign in any more.
+    sqlx::query(
+        "DELETE FROM user_external_identities
+         WHERE user_id = $1 AND provider = $2 AND provider = 'oidc' AND split_part(subject, ' ', 1) <> split_part($3, ' ', 1)",
+    )
+    .bind(user_id)
+    .bind(&identity.provider)
+    .bind(&identity.subject)
+    .execute(&mut *conn)
     .await?;
     sqlx::query("INSERT INTO user_external_identities (user_id, provider, subject, email) VALUES ($1, $2, $3, $4)")
         .bind(user_id)
@@ -699,16 +710,33 @@ mod tests {
     }
 
     #[test]
-    fn an_address_the_provider_calls_unverified_is_refused() {
-        let read = |claims: Value| oidc_email(&claims);
-        assert_eq!(read(json!({ "email": "ada@acme.test" })), Ok(Some(("ada@acme.test".into(), false))));
-        for yes in [json!(true), json!("true")] {
-            assert_eq!(read(json!({ "email": "ada@acme.test", "email_verified": yes })), Ok(Some(("ada@acme.test".into(), true))));
-        }
-        for no in [json!(false), json!("false"), json!(0)] {
-            assert_eq!(read(json!({ "email": "ada@acme.test", "email_verified": no })), Err(Denied::EmailUnverified));
-        }
-        assert_eq!(read(json!({ "email": "ada" })), Ok(None));
+    fn only_an_address_counts_as_an_email() {
+        assert_eq!(oidc_email(&json!({ "email": "ada@acme.test", "email_verified": false })).as_deref(), Some("ada@acme.test"));
+        assert_eq!(oidc_email(&json!({ "email": "ada" })), None);
+        assert_eq!(oidc_email(&json!({})), None);
+    }
+
+    #[test]
+    fn a_name_without_its_provider_is_not_shown() {
+        let google = [
+            (Setting::ServerPublicUrl, "https://api.test"),
+            (Setting::GoogleClientId, "id"),
+            (Setting::GoogleClientSecret, "s"),
+            (Setting::OidcName, "Acme"),
+        ];
+        assert_eq!(parse(&google).unwrap().oidc_name(), None);
+    }
+
+    #[test]
+    fn a_missing_certificate_file_stops_the_start() {
+        let set = [
+            (Setting::ServerPublicUrl, "https://api.test"),
+            (Setting::OidcIssuerUrl, "https://id.test"),
+            (Setting::OidcClientId, "id"),
+            (Setting::OidcClientSecret, "s"),
+            (Setting::OidcCaFile, "/nowhere/ca.pem"),
+        ];
+        assert!(parse(&set).err().unwrap().contains("OIDC_CA_FILE"));
     }
 
     #[test]

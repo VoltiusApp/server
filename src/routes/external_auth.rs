@@ -226,6 +226,11 @@ mod tests {
 
     /// Stands in for the providers. The browser's code is the answer: GitHub's is "id email verified".
     async fn fake_provider() -> ExternalAuth {
+        fake_provider_listing(|_| {}).await
+    }
+
+    /// `change` edits the discovery document of the operator's provider.
+    async fn fake_provider_listing(change: impl FnOnce(&mut Value)) -> ExternalAuth {
         fn granted(headers: &HeaderMap) -> Vec<String> {
             let token = headers["authorization"].to_str().unwrap().trim_start_matches("Bearer ");
             String::from_utf8(B64URL.decode(token).unwrap()).unwrap().split(' ').map(str::to_string).collect()
@@ -244,13 +249,15 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let issuer = format!("{base}/oidc");
-        let discovery = json!({
+        let mut discovery = json!({
             "issuer": issuer, "authorization_endpoint": format!("{issuer}/authorize?tenant=acme"),
             "token_endpoint": format!("{issuer}/token"), "userinfo_endpoint": format!("{issuer}/userinfo"),
         });
+        change(&mut discovery);
         let app = Router::new()
             .route("/oidc/.well-known/openid-configuration", get(move || async move { Json(discovery) }))
             .route("/oidc/token", post(oidc_token))
+            .route("/oidc/form", post(token))
             .route("/oidc/userinfo", get(|| async { Json(json!({ "sub": "7", "email": "From.Info@Acme.test" })) }))
             .route("/google/token", post(token))
             .route("/github/token", post(token))
@@ -407,13 +414,62 @@ mod tests {
             ("failed", |c| c["aud"] = json!("other")),
             ("failed", |c| c["nonce"] = json!("other")),
             ("failed", |c| c["exp"] = json!(1)),
-            ("email_unverified", |c| c["email_verified"] = json!(false)),
+            ("failed", |c| c["sub"] = json!("")),
             // Its user info describes person 7.
             ("failed", |c| { c["sub"] = json!("8"); c.as_object_mut().unwrap().remove("email"); }),
         ];
         for (reason, change) in refused {
             assert_eq!(company_sign_in(&pool, &external, change).await["e"], reason);
         }
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_takes_the_secret_in_the_form_gets_it_there() {
+        let pool = test_pool_or_skip!();
+        let external = fake_provider_listing(|d| {
+            d["token_endpoint"] = json!(d["token_endpoint"].as_str().unwrap().replace("/token", "/form"));
+            d["token_endpoint_auth_methods_supported"] = json!(["client_secret_post"]);
+        })
+        .await;
+        assert!(company_sign_in(&pool, &external, |_| {}).await.contains_key("c"));
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_gives_no_email_is_named_as_the_cause() {
+        let pool = test_pool_or_skip!();
+        let external = fake_provider_listing(|d| { d.as_object_mut().unwrap().remove("userinfo_endpoint"); }).await;
+        let back = company_sign_in(&pool, &external, |c| { c.as_object_mut().unwrap().remove("email"); }).await;
+        assert_eq!(back["e"], "email_missing");
+    }
+
+    #[tokio::test]
+    async fn a_discovery_document_for_another_issuer_or_over_http_is_refused() {
+        let pool = test_pool_or_skip!();
+        for (field, value) in [("issuer", "https://evil.test"), ("token_endpoint", "http://id.acme.test/token")] {
+            let external = fake_provider_listing(|d| d[field] = json!(value)).await;
+            let to = ReturnTo::Loopback { port: 49152, state: "mine".into() };
+            assert_eq!(external.start(&pool, "oidc", &digest(APP_SECRET), to).await.unwrap_err().0, StatusCode::BAD_GATEWAY);
+        }
+    }
+
+    #[tokio::test]
+    async fn moving_to_another_provider_replaces_the_old_identity() {
+        let pool = test_pool_or_skip!();
+        let (before, after) = (fake_provider().await, fake_provider().await);
+        let account_id = Uuid::new_v4();
+        let user_id = seed_user_with_credentials(&pool, account_id, "key").await;
+        let signed_in = async |external: &ExternalAuth, sub: &str| {
+            let back = company_sign_in(&pool, external, |c| c["sub"] = json!(sub)).await;
+            finish_code(&pool, &back["c"]).await
+        };
+        for external in [&before, &after] {
+            let ticket = ticket(signed_in(external, "7").await);
+            assert_eq!(link_to(&pool, user_id, "key", ticket).await, StatusCode::NO_CONTENT);
+            assert!(matches!(signed_in(external, "7").await, Finished::Known { account_id: found, .. } if found == account_id));
+        }
+        assert!(!matches!(signed_in(&before, "7").await, Finished::Known { .. }));
+        let colleague = ticket(signed_in(&after, "8").await);
+        assert_eq!(link_to(&pool, user_id, "key", colleague).await, StatusCode::CONFLICT);
     }
 
     #[tokio::test]

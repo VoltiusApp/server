@@ -58,6 +58,7 @@ settings! {
     OidcClientId => "OIDC_CLIENT_ID",
     OidcClientSecret => "OIDC_CLIENT_SECRET",
     OidcName => "OIDC_NAME",
+    OidcCaFile => "OIDC_CA_FILE",
     GoogleClientId => "GOOGLE_CLIENT_ID",
     GoogleClientSecret => "GOOGLE_CLIENT_SECRET",
     GithubClientId => "GITHUB_CLIENT_ID",
