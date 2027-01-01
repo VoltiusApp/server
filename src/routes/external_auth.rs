@@ -224,7 +224,7 @@ mod tests {
 
     const APP_SECRET: &str = "kept by the app";
 
-    /// Stands in for both providers. The browser's code is the answer: GitHub's is "id email verified".
+    /// Stands in for the providers. The browser's code is the answer: GitHub's is "id email verified".
     async fn fake_provider() -> ExternalAuth {
         fn granted(headers: &HeaderMap) -> Vec<String> {
             let token = headers["authorization"].to_str().unwrap().trim_start_matches("Bearer ");
@@ -235,7 +235,23 @@ mod tests {
             assert!(!form["code_verifier"].is_empty());
             Json(json!({ "id_token": form["code"], "access_token": form["code"] }))
         }
+        async fn oidc_token(headers: HeaderMap, Form(form): Form<HashMap<String, String>>) -> Json<Value> {
+            let expected = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("client:secret"));
+            assert_eq!(headers["authorization"], expected.as_str());
+            assert!(!form.contains_key("client_secret"));
+            Json(json!({ "id_token": form["code"], "access_token": "at" }))
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let issuer = format!("{base}/oidc");
+        let discovery = json!({
+            "issuer": issuer, "authorization_endpoint": format!("{issuer}/authorize?tenant=acme"),
+            "token_endpoint": format!("{issuer}/token"), "userinfo_endpoint": format!("{issuer}/userinfo"),
+        });
         let app = Router::new()
+            .route("/oidc/.well-known/openid-configuration", get(move || async move { Json(discovery) }))
+            .route("/oidc/token", post(oidc_token))
+            .route("/oidc/userinfo", get(|| async { Json(json!({ "sub": "7", "email": "From.Info@Acme.test" })) }))
             .route("/google/token", post(token))
             .route("/github/token", post(token))
             .route("/user", get(|h: HeaderMap| async move { Json(json!({ "id": granted(&h)[0].parse::<u64>().unwrap() })) }))
@@ -246,8 +262,6 @@ mod tests {
                     Json(json!([{ "email": parts[1], "primary": true, "verified": parts[2] == "true" }]))
                 }),
             );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         ExternalAuth::for_tests(&base)
     }
@@ -346,6 +360,67 @@ mod tests {
         let opened = open(&pool, &external, "google").await;
         let back = answer(&pool, &external, &opened["state"], Some(token(&crate::passkeys::digest(&opened["nonce"]))), None).await.unwrap();
         assert_eq!(back["e"], "failed");
+    }
+
+    /// Signs in with the operator's provider; `change` edits the claims of its token.
+    async fn company_sign_in(pool: &PgPool, external: &ExternalAuth, change: impl FnOnce(&mut Value)) -> HashMap<String, String> {
+        let opened = open(pool, external, "oidc").await;
+        assert_eq!(opened["tenant"], "acme");
+        assert!(!opened.contains_key("prompt"));
+        let issuer = opened_issuer(pool, external).await;
+        let mut claims = json!({
+            "iss": issuer, "aud": "client", "sub": "7", "nonce": opened["nonce"],
+            "email": "Ada@Acme.test", "exp": Utc::now().timestamp() + 60,
+        });
+        change(&mut claims);
+        let token = format!("h.{}.s", B64URL.encode(claims.to_string()));
+        answer(pool, external, &opened["state"], Some(token), None).await.expect("callback")
+    }
+
+    async fn opened_issuer(pool: &PgPool, external: &ExternalAuth) -> String {
+        let url = external
+            .start(pool, "oidc", &digest(APP_SECRET), ReturnTo::Loopback { port: 49152, state: "mine".into() })
+            .await
+            .expect("start");
+        url.split_once("/authorize").unwrap().0.to_string()
+    }
+
+    #[tokio::test]
+    async fn the_operators_provider_signs_people_in() {
+        let pool = test_pool_or_skip!();
+        let external = fake_provider().await;
+        let email = format!("{}@acme.test", Uuid::new_v4());
+        let back = company_sign_in(&pool, &external, |c| c["email"] = json!(email)).await;
+        assert!(matches!(finish_code(&pool, &back["c"]).await, Finished::New { email: found, .. } if found == email));
+
+        let back = company_sign_in(&pool, &external, |c| { c.as_object_mut().unwrap().remove("email"); }).await;
+        assert!(matches!(finish_code(&pool, &back["c"]).await, Finished::New { email, .. } if email == "from.info@acme.test"));
+    }
+
+    #[tokio::test]
+    async fn the_operators_provider_is_held_to_its_own_sign_in() {
+        let pool = test_pool_or_skip!();
+        let external = fake_provider().await;
+        let refused: [(&str, fn(&mut Value)); 6] = [
+            ("failed", |c| c["iss"] = json!("https://evil.test")),
+            ("failed", |c| c["aud"] = json!("other")),
+            ("failed", |c| c["nonce"] = json!("other")),
+            ("failed", |c| c["exp"] = json!(1)),
+            ("email_unverified", |c| c["email_verified"] = json!(false)),
+            // Its user info describes person 7.
+            ("failed", |c| { c["sub"] = json!("8"); c.as_object_mut().unwrap().remove("email"); }),
+        ];
+        for (reason, change) in refused {
+            assert_eq!(company_sign_in(&pool, &external, change).await["e"], reason);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_provider_says_so_before_the_browser_opens() {
+        let pool = test_pool_or_skip!();
+        let gone = ExternalAuth::for_tests("http://127.0.0.1:1");
+        let to = ReturnTo::Loopback { port: 49152, state: "mine".into() };
+        assert_eq!(gone.start(&pool, "oidc", &digest(APP_SECRET), to).await.unwrap_err().0, StatusCode::BAD_GATEWAY);
     }
 
     #[tokio::test]

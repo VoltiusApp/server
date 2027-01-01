@@ -337,7 +337,7 @@ pub struct RegisterRequest {
     pub invitation: Option<String>,
     #[serde(default)]
     pub device: Device,
-    /// A finished Google or GitHub sign-in: it decides the email address.
+    /// A finished sign-in with a provider: it decides the email address.
     #[serde(default)]
     pub external: Option<ExternalSignup>,
 }

@@ -32,6 +32,8 @@ pub struct MetaResponse {
     pub email_delivery: bool,
     /// Providers people can sign in with here, in display order; absent on servers that predate it.
     pub external_sign_in: Vec<&'static str>,
+    /// What the operator calls the `oidc` provider; null when they left it unnamed.
+    pub oidc_name: Option<String>,
 }
 
 pub async fn get_meta(
@@ -66,6 +68,7 @@ fn meta_response(
         permission_preview: true,
         email_delivery,
         external_sign_in: external.offered(),
+        oidc_name: external.oidc_name().map(str::to_string),
     }
 }
 
@@ -114,10 +117,14 @@ mod tests {
 
     #[tokio::test]
     async fn meta_lists_the_sign_in_providers() {
-        for (external, listed) in [(ExternalAuth::absent(), vec![]), (ExternalAuth::for_tests("http://unused"), vec!["google", "github"])] {
+        for (external, listed, name) in [
+            (ExternalAuth::absent(), vec![], None),
+            (ExternalAuth::for_tests("http://unused"), vec!["oidc", "google", "github"], Some("Acme")),
+        ] {
             let Json(meta) =
                 get_meta(Extension(Features::open()), Extension(SeedCipher::absent()), Extension(Passkeys::absent()), Extension(external)).await;
             assert_eq!(serde_json::to_value(&meta).unwrap()["external_sign_in"], serde_json::json!(listed));
+            assert_eq!(serde_json::to_value(&meta).unwrap()["oidc_name"], serde_json::json!(name));
         }
     }
 

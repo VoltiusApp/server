@@ -54,6 +54,10 @@ settings! {
     AdminSecret => "ADMIN_SECRET",
 
     // Sign-in providers
+    OidcIssuerUrl => "OIDC_ISSUER_URL",
+    OidcClientId => "OIDC_CLIENT_ID",
+    OidcClientSecret => "OIDC_CLIENT_SECRET",
+    OidcName => "OIDC_NAME",
     GoogleClientId => "GOOGLE_CLIENT_ID",
     GoogleClientSecret => "GOOGLE_CLIENT_SECRET",
     GithubClientId => "GITHUB_CLIENT_ID",

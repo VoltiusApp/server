@@ -1,4 +1,4 @@
-//! Sign-in through Google or GitHub: proves who someone is. It never yields a session or a wrapped secret.
+//! Sign-in through Google, GitHub or an OpenID Connect provider: proves who someone is. It never yields a session or a wrapped secret.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,15 +26,18 @@ const PROVIDER_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
+    /// The OpenID Connect provider this server's operator runs or chose.
+    Oidc,
     Google,
     GitHub,
 }
 
 impl Kind {
-    const ALL: [Kind; 2] = [Kind::Google, Kind::GitHub];
+    const ALL: [Kind; 3] = [Kind::Oidc, Kind::Google, Kind::GitHub];
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Kind::Oidc => "oidc",
             Kind::Google => "google",
             Kind::GitHub => "github",
         }
@@ -42,13 +45,22 @@ impl Kind {
 
     fn settings(self) -> (Setting, Setting) {
         match self {
+            Kind::Oidc => (Setting::OidcClientId, Setting::OidcClientSecret),
             Kind::Google => (Setting::GoogleClientId, Setting::GoogleClientSecret),
             Kind::GitHub => (Setting::GithubClientId, Setting::GithubClientSecret),
         }
     }
 
-    fn endpoints(self) -> Endpoints {
+    fn source(self, issuer: Option<String>) -> Result<Source, String> {
         let (authorize, token, api) = match self {
+            Kind::Oidc => {
+                let key = Setting::OidcIssuerUrl.key();
+                let issuer = issuer.ok_or_else(|| format!("{key} is needed with {}", Setting::OidcClientId.key()))?;
+                if !is_private_in_transit(&issuer) {
+                    return Err(format!("{key} must be an https address: {issuer:?}"));
+                }
+                return Ok(Source::Issuer(issuer));
+            }
             Kind::Google => ("https://accounts.google.com/o/oauth2/v2/auth", "https://oauth2.googleapis.com/token", ""),
             Kind::GitHub => (
                 "https://github.com/login/oauth/authorize",
@@ -56,12 +68,18 @@ impl Kind {
                 "https://api.github.com",
             ),
         };
-        Endpoints { authorize: authorize.into(), token: token.into(), api: api.into() }
+        Ok(Source::Fixed(Endpoints {
+            authorize: authorize.into(),
+            token: token.into(),
+            api: api.into(),
+            issuer: String::new(),
+            basic_auth: false,
+        }))
     }
 
     fn scope(self) -> &'static str {
         match self {
-            Kind::Google => "openid email",
+            Kind::Oidc | Kind::Google => "openid email",
             Kind::GitHub => "user:email",
         }
     }
@@ -71,7 +89,40 @@ impl Kind {
 struct Endpoints {
     authorize: String,
     token: String,
+    /// GitHub's API, or the user info address of an OpenID Connect provider (empty when it has none).
     api: String,
+    issuer: String,
+    basic_auth: bool,
+}
+
+#[derive(Clone)]
+enum Source {
+    Fixed(Endpoints),
+    /// Looked up in the issuer's discovery document on each sign-in.
+    Issuer(String),
+}
+
+#[derive(Deserialize)]
+struct Discovery {
+    issuer: String,
+    authorization_endpoint: String,
+    token_endpoint: String,
+    #[serde(default)]
+    userinfo_endpoint: Option<String>,
+    #[serde(default)]
+    token_endpoint_auth_methods_supported: Option<Vec<String>>,
+}
+
+/// Token signatures are not checked, so nothing may travel in the clear except on this machine.
+fn is_private_in_transit(address: &str) -> bool {
+    let Ok(url) = Url::parse(address) else { return false };
+    let on_this_machine = match url.host() {
+        Some(url::Host::Domain(name)) => name == "localhost",
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    url.scheme() == "https" || (url.scheme() == "http" && on_this_machine)
 }
 
 #[derive(Clone)]
@@ -79,11 +130,12 @@ struct Provider {
     kind: Kind,
     client_id: String,
     client_secret: String,
-    endpoints: Endpoints,
+    source: Source,
 }
 
 struct Inner {
     callback: Url,
+    oidc_name: Option<String>,
     providers: Vec<Provider>,
     http: reqwest::Client,
 }
@@ -163,11 +215,15 @@ impl ExternalAuth {
             let (id, secret) = kind.settings();
             match (value(id), value(secret)) {
                 (Some(client_id), Some(client_secret)) => {
-                    providers.push(Provider { kind, client_id, client_secret, endpoints: kind.endpoints() });
+                    let source = kind.source(value(Setting::OidcIssuerUrl))?;
+                    providers.push(Provider { kind, client_id, client_secret, source });
                 }
                 (None, None) => {}
                 _ => return Err(format!("{} and {} must be set together", id.key(), secret.key())),
             }
+        }
+        if value(Setting::OidcIssuerUrl).is_some() && !providers.iter().any(|p| p.kind == Kind::Oidc) {
+            return Err(format!("{} is needed with {}", Setting::OidcClientId.key(), Setting::OidcIssuerUrl.key()));
         }
         if providers.is_empty() {
             return Ok(Self(None));
@@ -182,11 +238,16 @@ impl ExternalAuth {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|err| format!("could not build the sign-in client: {err}"))?;
-        Ok(Self(Some(Arc::new(Inner { callback, providers, http }))))
+        Ok(Self(Some(Arc::new(Inner { callback, oidc_name: value(Setting::OidcName), providers, http }))))
     }
 
     pub fn offered(&self) -> Vec<&'static str> {
         self.0.iter().flat_map(|inner| &inner.providers).map(|p| p.kind.as_str()).collect()
+    }
+
+    /// What the operator calls their OpenID Connect provider, when they named it.
+    pub fn oidc_name(&self) -> Option<&str> {
+        self.0.as_ref()?.oidc_name.as_deref()
     }
 
     fn provider(&self, name: &str) -> Option<(&Inner, &Provider)> {
@@ -209,6 +270,10 @@ impl ExternalAuth {
         if !hashed || return_to == ReturnTo::Inline || !return_to.acceptable() {
             return Err(StatusCode::BAD_REQUEST.into());
         }
+        let endpoints = inner
+            .endpoints(provider)
+            .await
+            .map_err(|_| ApiError::coded(StatusCode::BAD_GATEWAY, "EXTERNAL_PROVIDER_UNREACHABLE"))?;
         let (state, verifier, nonce) = (mint_secret(), mint_secret(), mint_secret());
         sqlx::query(
             "INSERT INTO external_sign_ins
@@ -226,7 +291,7 @@ impl ExternalAuth {
         .await
         .map_err(db_failure)?;
 
-        let mut url = Url::parse(&provider.endpoints.authorize).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let mut url = Url::parse(&endpoints.authorize).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         url.query_pairs_mut()
             .append_pair("client_id", &provider.client_id)
             .append_pair("redirect_uri", inner.callback.as_str())
@@ -235,8 +300,11 @@ impl ExternalAuth {
             .append_pair("state", &state)
             .append_pair("nonce", &nonce)
             .append_pair("code_challenge", &B64URL.encode(Sha256::digest(verifier.as_bytes())))
-            .append_pair("code_challenge_method", "S256")
-            .append_pair("prompt", "select_account");
+            .append_pair("code_challenge_method", "S256");
+        // Optional in OpenID Connect, and some providers refuse a value they don't support.
+        if provider.kind != Kind::Oidc {
+            url.query_pairs_mut().append_pair("prompt", "select_account");
+        }
         Ok(url.into())
     }
 
@@ -279,18 +347,21 @@ impl ExternalAuth {
             _ => return Err(Denied::Failed),
         };
         let (inner, provider) = self.provider(&claimed.provider).ok_or(Denied::Failed)?;
-        let tokens: Value = inner
-            .http
-            .post(&provider.endpoints.token)
-            .header("Accept", "application/json")
-            .form(&[
-                ("grant_type", "authorization_code"),
-                ("code", code.as_str()),
-                ("client_id", provider.client_id.as_str()),
-                ("client_secret", provider.client_secret.as_str()),
-                ("redirect_uri", inner.callback.as_str()),
-                ("code_verifier", claimed.pkce_verifier.as_str()),
-            ])
+        let endpoints = inner.endpoints(provider).await?;
+        let mut form = vec![
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", inner.callback.as_str()),
+            ("code_verifier", claimed.pkce_verifier.as_str()),
+        ];
+        let mut request = inner.http.post(&endpoints.token).header("Accept", "application/json");
+        if endpoints.basic_auth {
+            request = request.basic_auth(form_encoded(&provider.client_id), Some(form_encoded(&provider.client_secret)));
+        } else {
+            form.extend([("client_id", provider.client_id.as_str()), ("client_secret", provider.client_secret.as_str())]);
+        }
+        let tokens: Value = request
+            .form(&form)
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)
@@ -303,14 +374,80 @@ impl ExternalAuth {
         }
         let token = |name: &str| tokens[name].as_str().map(str::to_string).ok_or(Denied::Failed);
         let (subject, email, owns_email) = match provider.kind {
+            Kind::Oidc => {
+                let claims = checked_claims(&token("id_token")?, &provider.client_id, &claimed.nonce, |iss| iss == endpoints.issuer)?;
+                inner.oidc_identity(&endpoints, &claims, tokens["access_token"].as_str()).await?
+            }
             Kind::Google => google_identity(&token("id_token")?, &provider.client_id, &claimed.nonce)?,
-            Kind::GitHub => inner.github_identity(&provider.endpoints.api, &token("access_token")?).await?,
+            Kind::GitHub => inner.github_identity(&endpoints.api, &token("access_token")?).await?,
         };
         Ok(Identity { provider: claimed.provider.clone(), subject, email: crate::email::normalize(&email), owns_email })
     }
 }
 
 impl Inner {
+    async fn endpoints(&self, provider: &Provider) -> Result<Endpoints, Denied> {
+        let issuer = match &provider.source {
+            Source::Fixed(endpoints) => return Ok(endpoints.clone()),
+            Source::Issuer(issuer) => issuer.trim_end_matches('/'),
+        };
+        let found: Discovery = self
+            .http
+            .get(format!("{issuer}/.well-known/openid-configuration"))
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(transport)?
+            .json()
+            .await
+            .map_err(transport)?;
+        if found.issuer.trim_end_matches('/') != issuer {
+            warn!(configured = issuer, found = %found.issuer, "The sign-in provider has another issuer than OIDC_ISSUER_URL");
+            return Err(Denied::Failed);
+        }
+        let api = found.userinfo_endpoint.unwrap_or_default();
+        let used = [&found.authorization_endpoint, &found.token_endpoint, &api];
+        if used.into_iter().any(|address| !address.is_empty() && !is_private_in_transit(address)) {
+            warn!(issuer, "The sign-in provider lists an address that is not https");
+            return Err(Denied::Failed);
+        }
+        Ok(Endpoints {
+            authorize: found.authorization_endpoint,
+            token: found.token_endpoint,
+            api,
+            issuer: found.issuer,
+            basic_auth: found
+                .token_endpoint_auth_methods_supported
+                .is_none_or(|methods| methods.iter().any(|m| m == "client_secret_basic")),
+        })
+    }
+
+    async fn oidc_identity(
+        &self,
+        endpoints: &Endpoints,
+        claims: &Value,
+        access_token: Option<&str>,
+    ) -> Result<(String, String, bool), Denied> {
+        let subject = claims["sub"].as_str().ok_or(Denied::Failed)?;
+        let (email, verified) = match (oidc_email(claims)?, access_token) {
+            (Some(found), _) => found,
+            // Some providers give the address only here.
+            (None, Some(token)) if !endpoints.api.is_empty() => {
+                let answer = self.http.get(&endpoints.api).bearer_auth(token).send().await;
+                let info: Value =
+                    answer.and_then(reqwest::Response::error_for_status).map_err(transport)?.json().await.map_err(transport)?;
+                if info["sub"] != subject {
+                    warn!("The sign-in provider described another person than the one who signed in");
+                    return Err(Denied::Failed);
+                }
+                oidc_email(&info)?.ok_or(Denied::EmailUnverified)?
+            }
+            _ => return Err(Denied::EmailUnverified),
+        };
+        // With the issuer, so a server moved to another provider can't take its people for someone else.
+        Ok((format!("{} {subject}", endpoints.issuer), email, verified))
+    }
+
     async fn github_identity(&self, api: &str, token: &str) -> Result<(String, String, bool), Denied> {
         let read = |path: &str| self.http.get(format!("{api}{path}")).bearer_auth(token).send();
         let (user, emails) = tokio::try_join!(read("/user"), read("/user/emails")).map_err(transport)?;
@@ -328,21 +465,48 @@ impl Inner {
     }
 }
 
-/// The signature is not checked: the token came straight from Google over TLS (OpenID Connect Core 3.1.3.7).
-fn google_identity(id_token: &str, client_id: &str, nonce: &str) -> Result<(String, String, bool), Denied> {
+/// RFC 6749 2.3.1. `~` needs no encoding, and is the one sign in Entra's secrets that would get some.
+fn form_encoded(value: &str) -> String {
+    url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>().replace("%7E", "~")
+}
+
+/// The address, and whether the provider says it was verified. Entra leaves that out, which the operator's choice
+/// of provider covers; a plain "no" is refused.
+fn oidc_email(claims: &Value) -> Result<Option<(String, bool)>, Denied> {
+    let verified = match &claims["email_verified"] {
+        Value::Null => false,
+        Value::Bool(true) => true,
+        Value::String(text) if text == "true" => true,
+        _ => return Err(Denied::EmailUnverified),
+    };
+    Ok(claims["email"].as_str().filter(|email| email.contains('@')).map(|email| (email.to_string(), verified)))
+}
+
+/// The signature is not checked: the token came straight from the provider over TLS (OpenID Connect Core 3.1.3.7).
+fn checked_claims(id_token: &str, client_id: &str, nonce: &str, issued_by: impl Fn(&str) -> bool) -> Result<Value, Denied> {
     let claims: Value = id_token
         .split('.')
         .nth(1)
         .and_then(|payload| B64URL.decode(payload).ok())
         .and_then(|payload| serde_json::from_slice(&payload).ok())
         .ok_or(Denied::Failed)?;
-    let issued_by_google =
-        matches!(claims["iss"].as_str(), Some("https://accounts.google.com" | "accounts.google.com"));
+    let issued = claims["iss"].as_str().is_some_and(issued_by);
+    let for_us = match &claims["aud"] {
+        Value::Array(all) => all.iter().any(|aud| aud == client_id) && (all.len() == 1 || claims["azp"] == client_id),
+        one => one == client_id,
+    };
     let live = claims["exp"].as_i64().is_some_and(|exp| exp > Utc::now().timestamp());
-    if !issued_by_google || !live || claims["aud"] != client_id || claims["nonce"] != nonce {
-        warn!("Refused a Google token meant for another sign-in");
+    if !issued || !live || !for_us || claims["nonce"] != nonce {
+        warn!("Refused a token meant for another sign-in");
         return Err(Denied::Failed);
     }
+    Ok(claims)
+}
+
+fn google_identity(id_token: &str, client_id: &str, nonce: &str) -> Result<(String, String, bool), Denied> {
+    let claims = checked_claims(id_token, client_id, nonce, |iss| {
+        matches!(iss, "https://accounts.google.com" | "accounts.google.com")
+    })?;
     if claims["email_verified"] != true {
         return Err(Denied::EmailUnverified);
     }
@@ -438,15 +602,22 @@ impl ExternalAuth {
     pub fn for_tests(base: &str) -> Self {
         let real = Self::parse(&|setting| match setting {
             Setting::ServerPublicUrl => Some("https://api.voltius.test".into()),
-            Setting::GoogleClientId | Setting::GithubClientId => Some("client".into()),
-            Setting::GoogleClientSecret | Setting::GithubClientSecret => Some("secret".into()),
+            Setting::OidcIssuerUrl => Some("https://id.voltius.test".into()),
+            Setting::OidcName => Some("Acme".into()),
+            Setting::OidcClientId | Setting::GoogleClientId | Setting::GithubClientId => Some("client".into()),
+            Setting::OidcClientSecret | Setting::GoogleClientSecret | Setting::GithubClientSecret => Some("secret".into()),
             _ => None,
         })
         .unwrap();
         let mut inner = Arc::into_inner(real.0.unwrap()).unwrap();
         for provider in &mut inner.providers {
-            provider.endpoints.token = format!("{base}/{}/token", provider.kind.as_str());
-            provider.endpoints.api = base.to_string();
+            match &mut provider.source {
+                Source::Issuer(issuer) => *issuer = format!("{base}/oidc"),
+                Source::Fixed(endpoints) => {
+                    endpoints.token = format!("{base}/{}/token", provider.kind.as_str());
+                    endpoints.api = base.to_string();
+                }
+            }
         }
         Self(Some(Arc::new(inner)))
     }
@@ -496,6 +667,53 @@ mod tests {
         .unwrap();
         assert_eq!(both.offered(), ["google", "github"]);
         assert_eq!(both.0.unwrap().callback.as_str(), "https://api.test/v1/auth/external/callback");
+    }
+
+    #[test]
+    fn an_openid_provider_needs_all_three_values_and_https() {
+        let with = |issuer: &str| {
+            parse(&[
+                (Setting::ServerPublicUrl, "https://api.test"),
+                (Setting::OidcIssuerUrl, issuer),
+                (Setting::OidcClientId, "id"),
+                (Setting::OidcClientSecret, "s"),
+            ])
+        };
+        assert_eq!(with("https://id.example.com/realms/acme").unwrap().offered(), ["oidc"]);
+        assert_eq!(with("http://localhost:8080").unwrap().offered(), ["oidc"]);
+        assert!(with("http://id.example.com").is_err());
+        assert!(with("id.example.com").is_err());
+        assert!(with("").is_err());
+        assert!(parse(&[(Setting::OidcIssuerUrl, "https://id.example.com")]).is_err());
+    }
+
+    #[test]
+    fn a_token_for_several_clients_must_have_been_asked_for_by_this_one() {
+        let nonce = mint_secret();
+        let read = |change: fn(&mut Value)| google_identity(&token(&nonce, change), "client", &nonce).is_ok();
+        assert!(read(|c| c["aud"] = json!(["client"])));
+        assert!(!read(|c| c["aud"] = json!(["client", "other"])));
+        assert!(!read(|c| { c["aud"] = json!(["client", "other"]); c["azp"] = json!("other") }));
+        assert!(read(|c| { c["aud"] = json!(["client", "other"]); c["azp"] = json!("client") }));
+        assert!(!read(|c| c["aud"] = json!(["other"])));
+    }
+
+    #[test]
+    fn an_address_the_provider_calls_unverified_is_refused() {
+        let read = |claims: Value| oidc_email(&claims);
+        assert_eq!(read(json!({ "email": "ada@acme.test" })), Ok(Some(("ada@acme.test".into(), false))));
+        for yes in [json!(true), json!("true")] {
+            assert_eq!(read(json!({ "email": "ada@acme.test", "email_verified": yes })), Ok(Some(("ada@acme.test".into(), true))));
+        }
+        for no in [json!(false), json!("false"), json!(0)] {
+            assert_eq!(read(json!({ "email": "ada@acme.test", "email_verified": no })), Err(Denied::EmailUnverified));
+        }
+        assert_eq!(read(json!({ "email": "ada" })), Ok(None));
+    }
+
+    #[test]
+    fn a_secret_is_encoded_for_the_header() {
+        assert_eq!(form_encoded("a:b c~d%"), "a%3Ab+c~d%25");
     }
 
     fn token(nonce: &str, change: impl FnOnce(&mut Value)) -> String {
