@@ -53,6 +53,7 @@ pub struct DomainView {
     pub record_name: String,
     pub record_value: String,
     pub verified_at: Option<DateTime<Utc>>,
+    pub missing_since: Option<DateTime<Utc>>,
 }
 
 impl From<Domain> for DomainView {
@@ -62,6 +63,7 @@ impl From<Domain> for DomainView {
             record_value: domain.record_value(),
             domain: domain.domain,
             verified_at: domain.verified_at,
+            missing_since: domain.missing_since,
         }
     }
 }
@@ -89,7 +91,7 @@ pub async fn get(
         .await
         .map_err(db_failure)?;
     let domains: Vec<Domain> =
-        sqlx::query_as("SELECT domain, token, verified_at FROM team_sso_domains WHERE team_id = $1 ORDER BY created_at, domain")
+        sqlx::query_as("SELECT domain, token, verified_at, missing_since FROM team_sso_domains WHERE team_id = $1 ORDER BY created_at, domain")
             .bind(team_id)
             .fetch_all(&pool)
             .await
@@ -292,7 +294,7 @@ pub async fn add_domain(
     let added: Domain = sqlx::query_as(
         "INSERT INTO team_sso_domains (team_id, domain, token) VALUES ($1, $2, $3)
          ON CONFLICT (team_id, domain) DO UPDATE SET domain = EXCLUDED.domain
-         RETURNING domain, token, verified_at",
+         RETURNING domain, token, verified_at, missing_since",
     )
     .bind(team_id)
     .bind(&domain)
@@ -314,21 +316,21 @@ pub async fn check_domain(
     require_may_configure(&pool, team_id, auth.0).await?;
     let domain = one_domain(domain)?;
     let mut asked: Domain =
-        sqlx::query_as("SELECT domain, token, verified_at FROM team_sso_domains WHERE team_id = $1 AND domain = $2")
+        sqlx::query_as("SELECT domain, token, verified_at, missing_since FROM team_sso_domains WHERE team_id = $1 AND domain = $2")
             .bind(team_id)
             .bind(&domain)
             .fetch_optional(&pool)
             .await
             .map_err(db_failure)?
             .ok_or(StatusCode::NOT_FOUND)?;
-    if asked.verified_at.is_none() {
+    if asked.verified_at.is_none() || asked.missing_since.is_some() {
         let records = external.txt_records(&asked.record_name()).await?;
         if records.contains(&asked.record_value()) {
             let verified = team_sso::verify(&pool, team_id, &domain, &records).await.map_err(|err| match err {
                 sqlx::Error::Database(e) if e.is_unique_violation() => ApiError::coded(StatusCode::CONFLICT, "COMPANY_DOMAIN_IN_USE"),
                 other => db_failure(other),
             })?;
-            asked.verified_at = Some(verified);
+            (asked.verified_at, asked.missing_since) = (Some(verified), None);
             announce(&pool, &notifier, team_id, auth.0, "team.company_domain_verified", Some(json!({ "domain": domain }))).await;
         }
     }
@@ -354,6 +356,7 @@ pub async fn remove_domain(
         .execute(&mut *tx)
         .await
         .map_err(db_failure)?;
+    team_sso::end_pending(&mut tx, team_id).await.map_err(db_failure)?;
     tx.commit().await.map_err(db_failure)?;
     if removed.rows_affected() == 1 {
         announce(&pool, &notifier, team_id, auth.0, "team.company_domain_removed", Some(json!({ "domain": domain }))).await;
@@ -418,7 +421,7 @@ mod tests {
     use axum::{body::Body, extract::Request, middleware::from_fn_with_state, routing::any, Router};
     use tower::ServiceExt;
     use crate::test_support::{
-        add_member, grant_builtin_role, listed_team, seed_team_with_roles, seed_user, seed_user_with_credentials, set_user_seats, set_user_tier,
+        add_member, grant_builtin_role, listed_team, seed_team_object, seed_team_with_roles, seed_user, seed_user_with_credentials, set_user_seats, set_user_tier,
         team_audit_count, BillingMode,
     };
 
@@ -626,6 +629,138 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn someone_removed_before_the_company_signed_them_in_needs_an_approval_too() {
+        let _env = BillingMode::hosted();
+        let pool = test_pool_or_skip!();
+        let case = ready(&pool).await;
+        let user = seed_user_with_credentials(&pool, Uuid::new_v4(), "key").await;
+        add_member(&pool, case.team, user).await;
+        sqlx::query("DELETE FROM team_members WHERE team_id = $1 AND user_id = $2").bind(case.team).bind(user).execute(&pool).await.unwrap();
+        let issuer = case.external.oidc_issuer().unwrap().to_string();
+        remove(State(pool.clone()), Extension(AuthUser(case.owner)), Extension(SyncNotifier::new()), Path(case.team)).await.unwrap();
+        case.set(case.owner, provider(&issuer, Some("secret"))).await.unwrap();
+        case.publish().await;
+        case.check().await.unwrap();
+        let proof = ticket(case.sign_in("ada").await);
+        assert_eq!(case.enter(user, Some(proof)).await.unwrap(), RedeemOutcome::Pending(PendingReason::Approval));
+    }
+
+    #[tokio::test]
+    async fn someone_turned_down_does_not_get_in_by_asking_again() {
+        let _env = BillingMode::hosted();
+        let pool = test_pool_or_skip!();
+        let case = ready(&pool).await;
+        let user = case.employee("ada").await;
+        sqlx::query("INSERT INTO team_join_requests (team_id, user_id, status) VALUES ($1, $2, 'denied')")
+            .bind(case.team)
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(case.enter(user, None).await.unwrap(), RedeemOutcome::Pending(PendingReason::Approval));
+    }
+
+    #[tokio::test]
+    async fn the_company_gives_the_default_role_even_to_someone_waiting_with_a_token() {
+        let _env = BillingMode::hosted();
+        let pool = test_pool_or_skip!();
+        let case = ready(&pool).await;
+        let user = case.employee("ada").await;
+        let token: Uuid = sqlx::query_scalar(
+            "INSERT INTO team_enrollment_tokens (team_id, secret_hash, role, require_approval, created_by)
+             VALUES ($1, $2, 'manager', TRUE, $3) RETURNING id",
+        )
+        .bind(case.team)
+        .bind(Uuid::new_v4().as_bytes().to_vec())
+        .bind(case.owner)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO team_join_requests (team_id, user_id, token_id, status, reason) VALUES ($1, $2, $3, 'pending', 'approval')")
+            .bind(case.team)
+            .bind(user)
+            .bind(token)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(case.enter(user, None).await.unwrap(), RedeemOutcome::Admitted);
+        let roles: Vec<String> = sqlx::query_scalar(
+            "SELECT r.name FROM team_member_roles m JOIN team_roles r ON r.id = m.role_id WHERE m.team_id = $1 AND m.user_id = $2",
+        )
+        .bind(case.team)
+        .bind(user)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(roles, ["member"]);
+    }
+
+    #[tokio::test]
+    async fn a_domain_whose_record_stays_away_for_a_week_no_longer_counts() {
+        let _env = BillingMode::hosted();
+        let pool = test_pool_or_skip!();
+        let case = ready(&pool).await;
+        let record = case.add_domain().await.record_name;
+        let recheck = || async {
+            team_sso::recheck_domains(&pool, &case.external).await.unwrap();
+            let held = case.add_domain().await;
+            (held.verified_at.is_some(), held.missing_since.is_some())
+        };
+        assert_eq!(recheck().await, (true, false));
+        let values = TXT_RECORDS.lock().unwrap().remove(&record).unwrap();
+        assert_eq!(recheck().await, (true, true));
+        TXT_RECORDS.lock().unwrap().insert(record.clone(), values);
+        assert_eq!(recheck().await, (true, false));
+
+        TXT_RECORDS.lock().unwrap().remove(&record);
+        recheck().await;
+        sqlx::query("UPDATE team_sso_domains SET missing_since = now() - interval '8 days' WHERE team_id = $1").bind(case.team).execute(&pool).await.unwrap();
+        let under_way = ticket(case.sign_in("bob").await);
+        assert_eq!(recheck().await, (false, true));
+        assert_eq!(refusal(case.find().await).1, Some("COMPANY_NOT_FOUND"));
+        let user = seed_user_with_credentials(&pool, Uuid::new_v4(), "key").await;
+        assert_eq!(link_to(&pool, user, "key", under_way).await, StatusCode::GONE);
+    }
+
+    #[tokio::test]
+    async fn an_address_the_provider_never_checked_is_not_taken_back_from_anyone() {
+        let _env = BillingMode::hosted();
+        let pool = test_pool_or_skip!();
+        let case = ready(&pool).await;
+        let email = format!("ada@{}", case.domain);
+        let holder = seed_user(&pool).await;
+        sqlx::query("UPDATE users SET email = $2, email_verified = FALSE WHERE id = $1").bind(holder).bind(&email).execute(&pool).await.unwrap();
+        for (claim, expected) in [(json!(false), false), (json!("false"), false), (serde_json::Value::Null, true)] {
+            let back = sign_in_at(&pool, &case.external, &provider_name(case.team), |claims| {
+                claims["email"] = json!(email);
+                claims["email_verified"] = claim;
+            })
+            .await;
+            let found = finish_code(&pool, &back["c"]).await;
+            assert!(matches!(found, Finished::EmailTaken { can_release, .. } if can_release == expected), "{found:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_account_that_loses_its_address_frees_the_company_identity() {
+        let _env = BillingMode::hosted();
+        let pool = test_pool_or_skip!();
+        let case = ready(&pool).await;
+        let first = seed_user(&pool).await;
+        add_member(&pool, case.team, first).await;
+        let email = format!("ada@{}", case.domain);
+        sqlx::query("UPDATE users SET email = $2, email_verified = FALSE WHERE id = $1").bind(first).bind(&email).execute(&pool).await.unwrap();
+        let proof = ticket(case.sign_in("ada").await);
+        case.enter(first, Some(proof)).await.unwrap();
+
+        let mut conn = pool.acquire().await.unwrap();
+        assert!(crate::user_purge::release_unverified_email(&mut conn, &email).await.unwrap());
+        drop(conn);
+        let second = seed_user_with_credentials(&pool, Uuid::new_v4(), "key").await;
+        assert_eq!(link_to(&pool, second, "key", ticket(case.sign_in("ada").await)).await, StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
     async fn joining_needs_a_recent_company_sign_in_and_the_switch_on() {
         let _env = BillingMode::hosted();
         let pool = test_pool_or_skip!();
@@ -689,7 +824,16 @@ mod tests {
         let closed = async |user| !team_sso::closed_teams(&pool, user, &[case.team]).await.unwrap().is_empty();
         age_sign_in(&pool, member, 2).await;
         assert!(!closed(member).await);
+        let connection = format!("conn-{}", Uuid::new_v4());
+        seed_team_object(&pool, case.team, case.owner, &connection, "connection").await;
+        let sees = async || {
+            let listed = crate::object_authz::visible_connection_ids(&pool, member).await.unwrap().contains(&connection);
+            let viewers = crate::object_authz::connection_viewers(&pool, &connection, case.owner).await.unwrap();
+            (listed, viewers.contains(&member))
+        };
+        assert_eq!(sees().await, (true, true));
         case.require(true).await.unwrap();
+        assert_eq!(sees().await, (false, false));
         assert!(closed(member).await);
         assert!(!closed(case.owner).await);
         let standing = listed_team(&pool, case.team, member).await.company_sign_in.unwrap();

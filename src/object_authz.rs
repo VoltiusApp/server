@@ -333,9 +333,10 @@ pub async fn connection_viewers(pool: &PgPool, connection_id: &str, exclude: Uui
     let mut viewers = Vec::new();
     for (team_id, set) in owners {
         let entries = rule_entries(pool, team_id, set.as_ref().map(std::slice::from_ref)).await?;
+        let kept_out = crate::team_sso::members_kept_out(pool, team_id).await?;
         for member in member_contexts(pool, team_id, None).await? {
             let user_id = member.user_id;
-            if user_id != exclude && ObjectAuthz::for_member(member, entries.clone()).can(set, PERM_VIEW) {
+            if user_id != exclude && !kept_out.contains(&user_id) && ObjectAuthz::for_member(member, entries.clone()).can(set, PERM_VIEW) {
                 viewers.push(user_id);
             }
         }
@@ -355,9 +356,11 @@ pub async fn visible_connection_ids(pool: &PgPool, user_id: Uuid) -> Result<Vec<
     .fetch_all(pool)
     .await
     .map_err(|e| db_error(e, "visible connections"))?;
+    let teams: Vec<Uuid> = rows.iter().map(|(team_id, ..)| *team_id).collect();
+    let closed = crate::team_sso::closed_teams(pool, user_id, &teams).await?;
     let mut authz: HashMap<Uuid, Option<ObjectAuthz>> = HashMap::new();
     let mut visible = Vec::new();
-    for (team_id, object_id, set) in rows {
+    for (team_id, object_id, set) in rows.into_iter().filter(|(team_id, ..)| !closed.contains(team_id)) {
         let entry = match authz.entry(team_id) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {

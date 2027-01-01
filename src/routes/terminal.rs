@@ -968,6 +968,19 @@ async fn host_hidden_from(
     object_hidden_from(pool, user_id, session_id, connection_object_id, authz).await
 }
 
+/// Every vault the session is shared into waits for this member's company sign-in.
+async fn vaults_closed_to(pool: &PgPool, session_id: Uuid, user_id: Uuid) -> Result<bool, StatusCode> {
+    let vaults: Vec<Uuid> = sqlx::query_scalar("SELECT team_id FROM terminal_session_vaults WHERE session_id = $1")
+        .bind(session_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| {
+            error!(error = %e, "Failed to list a session's vaults");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    Ok(!vaults.is_empty() && crate::team_sso::closed_teams(pool, user_id, &vaults).await?.len() == vaults.len())
+}
+
 /// Without `View` on the shared host in any of the session's vaults.
 async fn object_hidden_from(
     pool: &PgPool,
@@ -1101,7 +1114,10 @@ pub async fn get_my_session_key(
 
     if let Some((wrapped_key, host_public_key, host_user_id, connection_object_id, invited)) = wrapped {
         let object_id = connection_object_id.as_deref();
-        if host_hidden_from(&pool, auth.0, session_id, host_user_id, invited, object_id, &mut AuthzCache::new()).await? {
+        let as_member = host_user_id != auth.0 && !invited;
+        if as_member && vaults_closed_to(&pool, session_id, auth.0).await?
+            || host_hidden_from(&pool, auth.0, session_id, host_user_id, invited, object_id, &mut AuthzCache::new()).await?
+        {
             return Err(StatusCode::NOT_FOUND);
         }
         return Ok(MyKey::Ready(SessionKeyResponse {

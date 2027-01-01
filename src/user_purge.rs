@@ -71,6 +71,7 @@ async fn release_email(pool: &PgPool, id: Uuid, grace_days: i64, constraint: &st
     }
     // Left in place, they would answer "recently deleted" to their owner for good.
     sqlx::query("DELETE FROM user_external_identities WHERE user_id = $1").bind(id).execute(&mut *tx).await?;
+    forget_company_sign_ins(&mut tx, id).await?;
 
     audit(&mut tx, id, "purge_user_release_email", json!({ "user_id": id, "blocked_by": constraint, "grace_days": grace_days })).await?;
     tx.commit().await?;
@@ -92,8 +93,14 @@ pub async fn release_unverified_email(conn: &mut PgConnection, email: &str) -> R
         .bind(id)
         .execute(&mut *conn)
         .await?;
+    forget_company_sign_ins(&mut *conn, id).await?;
     audit(conn, id, "release_unverified_email", json!({ "user_id": id, "email": email })).await?;
     Ok(true)
+}
+
+async fn forget_company_sign_ins(conn: &mut PgConnection, id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM team_sso_members WHERE user_id = $1").bind(id).execute(conn).await?;
+    Ok(())
 }
 
 async fn audit(conn: &mut PgConnection, id: Uuid, action: &str, detail: Value) -> Result<(), sqlx::Error> {

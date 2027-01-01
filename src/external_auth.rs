@@ -501,17 +501,16 @@ impl ExternalAuth {
         let (subject, email, owns_email) = match provider.kind {
             Kind::Oidc => {
                 let claims = checked_claims(&token("id_token")?, &provider.client_id, &claimed.nonce, |iss| iss == endpoints.issuer)?;
-                oidc_identity(http, &endpoints, &claims, tokens["access_token"].as_str()).await?
+                oidc_identity(http, &endpoints, &claims, tokens["access_token"].as_str(), provider.company.is_some()).await?
             }
             Kind::Google => google_identity(&token("id_token")?, &provider.client_id, &claimed.nonce)?,
             Kind::GitHub => github_identity(http, &endpoints.api, &token("access_token")?).await?,
         };
         let email = crate::email::normalize(&email);
-        let owns_email = match &provider.company {
-            Some(domains) if email_domain(&email).is_some_and(|domain| domains.contains(&domain)) => true,
-            Some(_) => return Err(Denied::EmailDomain),
-            None => owns_email,
-        };
+        let of_company = |domains: &Vec<String>| email_domain(&email).is_some_and(|domain| domains.contains(&domain));
+        if !provider.company.as_ref().is_none_or(of_company) {
+            return Err(Denied::EmailDomain);
+        }
         Ok(Identity { provider: provider.name, subject, email, owns_email })
     }
 }
@@ -571,10 +570,11 @@ async fn oidc_identity(
     endpoints: &Endpoints,
     claims: &Value,
     access_token: Option<&str>,
+    company: bool,
 ) -> Result<(String, String, bool), Denied> {
     let subject = claims["sub"].as_str().filter(|sub| !sub.is_empty()).ok_or(Denied::Failed)?;
-    let email = match (oidc_email(claims), access_token) {
-        (Some(found), _) => found,
+    let (email, denied) = match (oidc_email(claims), access_token) {
+        (Some(found), _) => (found, denies_email(claims)),
         // Some providers give the address only here.
         (None, Some(token)) if !endpoints.api.is_empty() => {
             let info: Value = read_ok_json(http.get(&endpoints.api).bearer_auth(token)).await?;
@@ -582,12 +582,12 @@ async fn oidc_identity(
                 warn!("The sign-in provider described another person than the one who signed in");
                 return Err(Denied::Failed);
             }
-            oidc_email(&info).ok_or(Denied::EmailMissing)?
+            (oidc_email(&info).ok_or(Denied::EmailMissing)?, denies_email(&info))
         }
         _ => return Err(Denied::EmailMissing),
     };
     // With the issuer, so a server moved to another provider can't take its people for someone else.
-    Ok((format!("{} {subject}", endpoints.issuer), email, false))
+    Ok((format!("{} {subject}", endpoints.issuer), email, company && !denied))
 }
 
 async fn github_identity(http: &reqwest::Client, api: &str, token: &str) -> Result<(String, String, bool), Denied> {
@@ -613,6 +613,11 @@ fn form_encoded(value: &str) -> String {
 /// address people can edit. The address is proven by email instead, as for a password sign-up.
 fn oidc_email(claims: &Value) -> Option<String> {
     claims["email"].as_str().filter(|email| email.contains('@')).map(str::to_string)
+}
+
+/// A company runs the domain of its people's addresses, unless its provider says it never checked this one.
+fn denies_email(claims: &Value) -> bool {
+    claims["email_verified"] == false || claims["email_verified"] == "false"
 }
 
 /// The signature is not checked: the token came straight from the provider over TLS (OpenID Connect Core 3.1.3.7).
