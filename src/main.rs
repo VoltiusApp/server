@@ -437,6 +437,17 @@ async fn main() {
     let passkeys = passkeys::Passkeys::from_env();
     let external_auth = external_auth::ExternalAuth::from_env(seed_cipher.clone());
     tracing::info!(providers = ?external_auth.offered(), "Configured sign-in providers");
+    if external_auth.offers_companies() {
+        let external = external_auth.clone();
+        jobs::spawn_every(pool.clone(), jobs::Job::CompanyDomains, team_sso::RECHECK_EVERY, move |pool| {
+            let external = external.clone();
+            async move {
+                if let Err(e) = team_sso::recheck_domains(&pool, &external).await {
+                    tracing::error!(error = %e, "Company domain check failed");
+                }
+            }
+        });
+    }
     tracing::info!(
         totp = seed_cipher.available(),
         passkeys = passkeys.available(),

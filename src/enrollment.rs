@@ -15,7 +15,6 @@ use crate::routes::teams::ensure_seat_available;
 use crate::sync_notifier::{notify_team_permission_holders, SyncNotifier};
 use crate::team_authority::lock_billing_owner;
 use crate::team_plan::team_locked;
-use crate::team_sso;
 
 const DEFAULT_ROLE: &str = "member";
 
@@ -241,8 +240,8 @@ pub(crate) async fn redeem_for(
     ask_to_join(pool, notifier, conn, ask).await
 }
 
-/// Lets in someone their company just vouched for, as long as a seat is free. Someone who was in the team before
-/// left or was removed, so an admin decides.
+/// Lets in someone their company just vouched for, as long as a seat is free. An admin decides about someone who
+/// left, was removed or was turned down before.
 pub(crate) async fn join_by_company(
     pool: &PgPool,
     notifier: &SyncNotifier,
@@ -255,8 +254,11 @@ pub(crate) async fn join_by_company(
     if is_member(&mut conn, team_id, user_id).await? {
         return Ok(RedeemOutcome::Member);
     }
-    let (auto_join, was_member) = sqlx::query_as::<_, (bool, bool)>(
-        "SELECT s.auto_join, m.joined_at IS NOT NULL FROM team_sso s JOIN team_sso_members m ON m.team_id = s.team_id \
+    let (auto_join, needs_approval) = sqlx::query_as::<_, (bool, bool)>(
+        "SELECT s.auto_join, \
+                EXISTS (SELECT 1 FROM team_former_members f WHERE f.team_id = $1 AND f.user_id = $2) \
+                OR EXISTS (SELECT 1 FROM team_join_requests r WHERE r.team_id = $1 AND r.user_id = $2 AND r.status = 'denied') \
+         FROM team_sso s JOIN team_sso_members m ON m.team_id = s.team_id \
          WHERE s.team_id = $1 AND m.user_id = $2 AND m.signed_in_at > now() - interval '1 hour'",
     )
     .bind(team_id)
@@ -270,13 +272,8 @@ pub(crate) async fn join_by_company(
     if plan_lapsed {
         return Err(EnrollError::Unavailable);
     }
-    let waiting = was_member.then_some(PendingReason::Approval);
-    let outcome = ask_to_join(pool, notifier, conn, Ask { team_id, user_id, token_id: None, public_key, waiting, basis: Basis::Company }).await?;
-    if outcome == RedeemOutcome::Admitted {
-        let mut conn = pool.acquire().await?;
-        team_sso::mark_joined(&mut conn, team_id, user_id).await?;
-    }
-    Ok(outcome)
+    let waiting = needs_approval.then_some(PendingReason::Approval);
+    ask_to_join(pool, notifier, conn, Ask { team_id, user_id, token_id: None, public_key, waiting, basis: Basis::Company }).await
 }
 
 async fn ask_to_join(
@@ -292,7 +289,7 @@ async fn ask_to_join(
         "WITH prior AS (SELECT reason FROM team_join_requests WHERE team_id = $1 AND user_id = $2 AND status = 'pending') \
          INSERT INTO team_join_requests (team_id, user_id, token_id, status, reason) VALUES ($1, $2, $3, 'pending', $4) \
          ON CONFLICT (team_id, user_id) WHERE status = 'pending' \
-         DO UPDATE SET reason = EXCLUDED.reason, token_id = EXCLUDED.token_id \
+         DO UPDATE SET reason = EXCLUDED.reason, token_id = COALESCE(EXCLUDED.token_id, team_join_requests.token_id) \
          RETURNING id, (xmax = 0), (SELECT reason FROM prior)",
     )
     .bind(team_id)
@@ -392,7 +389,8 @@ pub(crate) async fn try_admit(
                 (revoked_at IS NULL AND COALESCE(expires_at > now(), true)) AS live \
          FROM team_enrollment_tokens WHERE id = $1",
     )
-    .bind(token_id)
+    // The company's word gives the default role; a token this person also holds keeps its own rules.
+    .bind(token_id.filter(|_| !matches!(basis, Basis::Company)))
     .fetch_optional(&mut *tx)
     .await?;
     let (email, proven) = user_identity(&mut tx, user_id).await?;
