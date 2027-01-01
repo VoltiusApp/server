@@ -33,7 +33,7 @@ Or let Railway host it for you:
 | | [Several instances](https://docs.voltius.app/self-hosting/infrastructure/#running-several-instances) | Running two or more servers on one database |
 | Development | [Development](docs/development.md) | Local setup, tests and common changes |
 | | [Architecture](docs/architecture.md) | How the server is built and where things are in the code |
-| Voltius production | [Runbooks](docs/runbooks) | [Deploy](docs/runbooks/deploy-server.md), [monitoring](docs/runbooks/monitoring.md), [restoring the database](docs/runbooks/restore-database.md) and [rebuilding the host](docs/runbooks/bootstrap-host.md) |
+| Voltius production | [Runbooks](docs/runbooks) | [Release](docs/runbooks/release.md), [deploy](docs/runbooks/deploy-server.md), [monitoring](docs/runbooks/monitoring.md), [restoring the database](docs/runbooks/restore-database.md) and [rebuilding the host](docs/runbooks/bootstrap-host.md) |
 | | [infra](infra/README.md) and [ansible](ansible/README.md) | DNS, tunnels, machines and host setup |
 
 ## Help and contributing

@@ -20,7 +20,7 @@ What you expected to happen instead.
 
 ## Environment
 * **Setup:** [self-hosted or hosted service]
-* **Server version or image tag:** [e.g. sha-1a2b3c4]
+* **Server version or image tag:** [e.g. 0.2.0 or sha-1a2b3c4]
 * **App version:** [e.g. v0.90.1, see Settings > About]
 
 ## Logs or screenshots

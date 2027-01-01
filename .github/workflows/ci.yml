@@ -60,7 +60,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: shellcheck the deploy and smoke scripts
-        run: shellcheck -x scripts/env-file.sh scripts/rolling-deploy.sh scripts/multi-instance-smoke.sh scripts/bootstrap-host.sh scripts/smoke-test.sh
+        run: shellcheck -x scripts/env-file.sh scripts/rolling-deploy.sh scripts/multi-instance-smoke.sh scripts/bootstrap-host.sh scripts/smoke-test.sh scripts/release.sh
 
       - name: shellcheck the other scripts
         run: shellcheck -x --severity=warning scripts/*.sh pg-walg/*.sh
