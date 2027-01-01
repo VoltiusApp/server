@@ -37,6 +37,9 @@ A run of that workflow started by hand (`gh workflow run docker -R VoltiusApp/se
 builds the branch and publishes only `branch-<branch>`, for testing; it never moves `latest` or adds a
 `sha-` tag.
 
+A release adds the version and `stable` to the image of its commit, see [release.md](release.md). Those
+tags are for people who self-host.
+
 Deploy `sha-<short>`, never `latest`. `latest` is mutable and overlapping pushes race on it, so
 `latest` cannot be rolled back to and cannot be reasoned about after the fact.
 

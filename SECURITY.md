@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Fixes land on `main` and in the `latest` Docker image built from it. If you self-host, please check that you run the newest version before you report something.
+Fixes land on `main` and in the `latest` Docker image built from it. The `stable` image gets them with the next release. If you self-host, please check that you run the newest version before you report something.
 
 ## Reporting a vulnerability
 
