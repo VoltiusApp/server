@@ -455,10 +455,10 @@ mod tests {
         let pool = test_pool_or_skip!();
         let case = team(&pool, &fake_provider().await).await;
         let issuer = case.external.oidc_issuer().unwrap().to_string();
-        let admin = seed_user(&pool).await;
-        add_member(&pool, case.team, admin).await;
-        grant_builtin_role(&pool, case.team, admin, "admin").await;
-        assert_eq!(refusal(case.set(admin, provider(&issuer, Some("secret"))).await).0, StatusCode::FORBIDDEN);
+        let manager = seed_user(&pool).await;
+        add_member(&pool, case.team, manager).await;
+        grant_builtin_role(&pool, case.team, manager, "manager").await;
+        assert_eq!(refusal(case.set(manager, provider(&issuer, Some("secret"))).await).0, StatusCode::FORBIDDEN);
         assert_eq!(refusal(case.set(case.owner, provider(&issuer, None)).await).1, Some("COMPANY_SECRET_NEEDED"));
         assert_eq!(refusal(case.set(case.owner, provider("ftp://acme.test", Some("s"))).await).1, Some("COMPANY_ISSUER_INVALID"));
         assert_eq!(
