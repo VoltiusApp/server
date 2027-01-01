@@ -140,12 +140,16 @@ pub struct Linked {
 pub async fn list(
     State(pool): State<PgPool>,
     Extension(auth): Extension<AuthUser>,
+    Extension(external): Extension<ExternalAuth>,
 ) -> Result<Json<Vec<Linked>>, ApiError> {
+    // An identity from the provider the operator moved away from counts as not connected.
     sqlx::query_as(
         "SELECT provider, email, created_at, last_used_at FROM user_external_identities
-         WHERE user_id = $1 ORDER BY created_at",
+         WHERE user_id = $1 AND (provider <> 'oidc' OR rtrim(split_part(subject, ' ', 1), '/') = COALESCE($2, ''))
+         ORDER BY created_at",
     )
     .bind(auth.0)
+    .bind(external.oidc_issuer())
     .fetch_all(&pool)
     .await
     .map(Json)
@@ -462,10 +466,15 @@ mod tests {
             let back = company_sign_in(&pool, external, |c| c["sub"] = json!(sub)).await;
             finish_code(&pool, &back["c"]).await
         };
+        let connected = async |external: &ExternalAuth| {
+            list(State(pool.clone()), Extension(AuthUser(user_id)), Extension(external.clone())).await.unwrap().0.len()
+        };
         for external in [&before, &after] {
+            assert_eq!(connected(external).await, 0);
             let ticket = ticket(signed_in(external, "7").await);
             assert_eq!(link_to(&pool, user_id, "key", ticket).await, StatusCode::NO_CONTENT);
             assert!(matches!(signed_in(external, "7").await, Finished::Known { account_id: found, .. } if found == account_id));
+            assert_eq!(connected(external).await, 1);
         }
         assert!(!matches!(signed_in(&before, "7").await, Finished::Known { .. }));
         let colleague = ticket(signed_in(&after, "8").await);

@@ -239,7 +239,11 @@ impl ExternalAuth {
         if let Some(path) = value(Setting::OidcCaFile) {
             let unusable = |why: String| format!("{} can't be used: {why}", Setting::OidcCaFile.key());
             let pem = std::fs::read(&path).map_err(|err| unusable(format!("{path:?}: {err}")))?;
-            for authority in reqwest::Certificate::from_pem_bundle(&pem).map_err(|err| unusable(err.to_string()))? {
+            let authorities = reqwest::Certificate::from_pem_bundle(&pem).map_err(|err| unusable(err.to_string()))?;
+            if authorities.is_empty() {
+                return Err(unusable(format!("{path:?} holds no PEM certificate")));
+            }
+            for authority in authorities {
                 http = http.add_root_certificate(authority);
             }
         }
@@ -259,6 +263,14 @@ impl ExternalAuth {
     /// What the operator calls their OpenID Connect provider, when they named it.
     pub fn oidc_name(&self) -> Option<&str> {
         self.0.as_ref()?.oidc_name.as_deref()
+    }
+
+    /// Without a trailing slash, which the issuer in a stored subject may have.
+    pub fn oidc_issuer(&self) -> Option<&str> {
+        self.0.as_ref()?.providers.iter().find_map(|p| match &p.source {
+            Source::Issuer(issuer) => Some(issuer.trim_end_matches('/')),
+            Source::Fixed(_) => None,
+        })
     }
 
     fn provider(&self, name: &str) -> Option<(&Inner, &Provider)> {
@@ -373,10 +385,13 @@ impl ExternalAuth {
         }
         let answer = request.form(&form).send().await.map_err(transport)?;
         let status = answer.status();
-        let tokens: Value = answer.json().await.unwrap_or_default();
+        let tokens: Value = match answer.json().await {
+            Err(err) if status.is_success() => return Err(transport(err)),
+            read => read.unwrap_or_default(),
+        };
         if !status.is_success() || tokens["error"].is_string() {
             let reason = tokens["error"].as_str();
-            warn!(provider = %claimed.provider, %status, reason, "Sign-in provider refused the code; check the client id and secret");
+            warn!(provider = %claimed.provider, %status, reason, "Sign-in provider gave no token; for a 400 or 401, check the client id and secret");
             return Err(Denied::Failed);
         }
         let token = |name: &str| tokens[name].as_str().map(str::to_string).ok_or(Denied::Failed);
@@ -728,7 +743,7 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_certificate_file_stops_the_start() {
+    fn a_certificate_file_without_a_certificate_stops_the_start() {
         let set = [
             (Setting::ServerPublicUrl, "https://api.test"),
             (Setting::OidcIssuerUrl, "https://id.test"),
@@ -737,6 +752,12 @@ mod tests {
             (Setting::OidcCaFile, "/nowhere/ca.pem"),
         ];
         assert!(parse(&set).err().unwrap().contains("OIDC_CA_FILE"));
+        let empty = std::env::temp_dir().join(format!("{}.pem", Uuid::new_v4()));
+        std::fs::write(&empty, "no certificate").unwrap();
+        let mut set = set;
+        set[4].1 = empty.to_str().unwrap();
+        assert!(parse(&set).err().unwrap().contains("holds no PEM certificate"));
+        std::fs::remove_file(&empty).unwrap();
     }
 
     #[test]
