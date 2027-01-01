@@ -6,7 +6,7 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine};
 use chrono::Utc;
-use serde::Deserialize;
+use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::{types::Json, PgConnection, PgPool};
@@ -14,15 +14,21 @@ use tracing::{error, info, warn};
 use url::Url;
 use uuid::Uuid;
 
-use crate::enrollment::mint_secret;
+use crate::enrollment::{email_domain, mint_secret};
+use crate::outside_http::{is_outside, OutsideOnly};
 use crate::passkeys::{digest, ReturnTo};
 use crate::routes::ApiError;
+use crate::self_host;
 use crate::settings::{self, Setting};
+use crate::team_sso;
+use crate::two_factor::SeedCipher;
 
 const SIGN_IN_MINUTES: i32 = 10;
 const RETURN_PATH: &str = "external";
 const CALLBACK_PATH: &str = "v1/auth/external/callback";
 const PROVIDER_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_ANSWER_BYTES: usize = 1024 * 1024;
+const DNS_LOOKUP: &str = "https://cloudflare-dns.com/dns-query";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -127,17 +133,29 @@ fn is_private_in_transit(address: &str) -> bool {
 
 #[derive(Clone)]
 struct Provider {
+    name: String,
     kind: Kind,
     client_id: String,
     client_secret: String,
     source: Source,
+    /// The verified email domains of a team's own provider; None for the server's providers.
+    company: Option<Vec<String>>,
+}
+
+#[derive(Clone)]
+struct Reach {
+    http: reqwest::Client,
+    allows: fn(&str) -> bool,
 }
 
 struct Inner {
     callback: Url,
     oidc_name: Option<String>,
     providers: Vec<Provider>,
-    http: reqwest::Client,
+    http: Reach,
+    companies: Reach,
+    cipher: SeedCipher,
+    dns: String,
 }
 
 /// The providers this server offers. Empty until `SERVER_PUBLIC_URL` and a provider's id and secret are set.
@@ -159,6 +177,8 @@ enum Denied {
     Cancelled,
     EmailUnverified,
     EmailMissing,
+    /// A company's provider named an address outside the domains that company verified.
+    EmailDomain,
     Failed,
 }
 
@@ -168,6 +188,7 @@ impl Denied {
             Denied::Cancelled => "cancelled",
             Denied::EmailUnverified => "email_unverified",
             Denied::EmailMissing => "email_missing",
+            Denied::EmailDomain => "email_domain",
             Denied::Failed => "failed",
         }
     }
@@ -205,12 +226,39 @@ fn transport(err: reqwest::Error) -> Denied {
     Denied::Failed
 }
 
+fn unavailable() -> ApiError {
+    ApiError::coded(StatusCode::NOT_FOUND, "EXTERNAL_PROVIDER_UNAVAILABLE")
+}
+
+fn unreachable_provider(_: Denied) -> ApiError {
+    ApiError::coded(StatusCode::BAD_GATEWAY, "EXTERNAL_PROVIDER_UNREACHABLE")
+}
+
+async fn read_json<T: DeserializeOwned>(mut answer: reqwest::Response) -> Result<T, Denied> {
+    let mut body = Vec::new();
+    while let Some(chunk) = answer.chunk().await.map_err(transport)? {
+        if body.len() + chunk.len() > MAX_ANSWER_BYTES {
+            warn!("The sign-in provider's answer is too long");
+            return Err(Denied::Failed);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).map_err(|err| {
+        warn!(error = %err, "Could not read the sign-in provider's answer");
+        Denied::Failed
+    })
+}
+
+async fn read_ok_json<T: DeserializeOwned>(request: reqwest::RequestBuilder) -> Result<T, Denied> {
+    read_json(request.send().await.and_then(reqwest::Response::error_for_status).map_err(transport)?).await
+}
+
 impl ExternalAuth {
-    pub fn from_env() -> Self {
-        Self::parse(&settings::get).unwrap_or_else(|why| panic!("{why}"))
+    pub fn from_env(cipher: SeedCipher) -> Self {
+        Self::parse(&settings::get, cipher).unwrap_or_else(|why| panic!("{why}"))
     }
 
-    fn parse(get: &dyn Fn(Setting) -> Option<String>) -> Result<Self, String> {
+    fn parse(get: &dyn Fn(Setting) -> Option<String>, cipher: SeedCipher) -> Result<Self, String> {
         let value = |setting: Setting| get(setting).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         let mut providers = Vec::new();
         for kind in Kind::ALL {
@@ -218,7 +266,7 @@ impl ExternalAuth {
             match (value(id), value(secret)) {
                 (Some(client_id), Some(client_secret)) => {
                     let source = kind.source(value(Setting::OidcIssuerUrl))?;
-                    providers.push(Provider { kind, client_id, client_secret, source });
+                    providers.push(Provider { name: kind.as_str().into(), kind, client_id, client_secret, source, company: None });
                 }
                 (None, None) => {}
                 _ => return Err(format!("{} and {} must be set together", id.key(), secret.key())),
@@ -235,7 +283,14 @@ impl ExternalAuth {
             .ok_or_else(|| format!("{} is needed to sign in with a provider", Setting::ServerPublicUrl.key()))?;
         let callback = Url::parse(&format!("{}/{CALLBACK_PATH}", public.trim_end_matches('/')))
             .map_err(|_| format!("{} is not a URL: {public:?}", Setting::ServerPublicUrl.key()))?;
-        let mut http = reqwest::Client::builder();
+        let client = || {
+            reqwest::Client::builder()
+                .timeout(PROVIDER_TIMEOUT)
+                .user_agent("voltius-server")
+                .redirect(reqwest::redirect::Policy::none())
+        };
+        let unbuilt = |err: reqwest::Error| format!("could not build the sign-in client: {err}");
+        let mut http = client();
         if let Some(path) = value(Setting::OidcCaFile) {
             let unusable = |why: String| format!("{} can't be used: {why}", Setting::OidcCaFile.key());
             let pem = std::fs::read(&path).map_err(|err| unusable(format!("{path:?}: {err}")))?;
@@ -247,13 +302,10 @@ impl ExternalAuth {
                 http = http.add_root_certificate(authority);
             }
         }
-        let http = http
-            .timeout(PROVIDER_TIMEOUT)
-            .user_agent("voltius-server")
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|err| format!("could not build the sign-in client: {err}"))?;
-        Ok(Self(Some(Arc::new(Inner { callback, oidc_name, providers, http }))))
+        let http = Reach { http: http.build().map_err(unbuilt)?, allows: is_private_in_transit };
+        let outside = client().no_proxy().https_only(true).dns_resolver(Arc::new(OutsideOnly)).build().map_err(unbuilt)?;
+        let companies = Reach { http: outside, allows: is_outside };
+        Ok(Self(Some(Arc::new(Inner { callback, oidc_name, providers, http, companies, cipher, dns: DNS_LOOKUP.into() }))))
     }
 
     pub fn offered(&self) -> Vec<&'static str> {
@@ -273,9 +325,60 @@ impl ExternalAuth {
         })
     }
 
-    fn provider(&self, name: &str) -> Option<(&Inner, &Provider)> {
-        let inner = self.0.as_deref()?;
-        inner.providers.iter().find(|p| p.kind.as_str() == name).map(|p| (inner, p))
+    fn for_companies(&self) -> Result<&Inner, ApiError> {
+        self.0
+            .as_deref()
+            .filter(|inner| inner.cipher.available() && !self_host::is_self_hosted())
+            .ok_or(ApiError::coded(StatusCode::NOT_FOUND, "COMPANY_SIGN_IN_UNAVAILABLE"))
+    }
+
+    /// Whether teams can bring their own provider: only on the hosted service, as an operator has `OIDC_*`.
+    pub fn offers_companies(&self) -> bool {
+        self.for_companies().is_ok()
+    }
+
+    /// The address a company registers at its provider.
+    pub fn company_callback(&self) -> Result<&str, ApiError> {
+        Ok(self.for_companies()?.callback.as_str())
+    }
+
+    /// Reads the provider's discovery document, then seals the client secret for storage.
+    pub async fn check_company(&self, issuer: &str, client_secret: &str) -> Result<String, ApiError> {
+        let inner = self.for_companies()?;
+        if !(inner.companies.allows)(issuer) {
+            return Err(ApiError::coded(StatusCode::BAD_REQUEST, "COMPANY_ISSUER_INVALID"));
+        }
+        discover(&inner.companies, issuer).await.map_err(unreachable_provider)?;
+        inner.cipher.seal(client_secret.as_bytes()).ok_or_else(|| StatusCode::INTERNAL_SERVER_ERROR.into())
+    }
+
+    pub async fn txt_records(&self, name: &str) -> Result<Vec<String>, ApiError> {
+        let inner = self.for_companies()?;
+        let request = inner.http.http.get(&inner.dns).query(&[("name", name), ("type", "TXT")]).header("Accept", "application/dns-json");
+        let answer: Value = read_ok_json(request).await.unwrap_or_default();
+        txt_values(&answer).ok_or(ApiError::coded(StatusCode::BAD_GATEWAY, "DNS_UNAVAILABLE"))
+    }
+
+    async fn provider(&self, pool: &PgPool, name: &str) -> Result<Option<(&Inner, Provider)>, sqlx::Error> {
+        let Some(team_id) = team_sso::team_of(name) else {
+            let inner = self.0.as_deref();
+            return Ok(inner.and_then(|inner| Some((inner, inner.providers.iter().find(|p| p.name == name)?.clone()))));
+        };
+        let Ok(inner) = self.for_companies() else { return Ok(None) };
+        let Some(stored) = team_sso::usable(pool, team_id).await? else { return Ok(None) };
+        let Some(secret) = inner.cipher.open(&stored.client_secret).and_then(|secret| String::from_utf8(secret).ok()) else {
+            error!(team_id = %team_id, "A company's client secret can't be opened with this TOTP_ENC_KEY");
+            return Ok(None);
+        };
+        let provider = Provider {
+            name: team_sso::provider_name(team_id),
+            kind: Kind::Oidc,
+            client_id: stored.client_id,
+            client_secret: secret,
+            source: Source::Issuer(stored.issuer),
+            company: Some(stored.domains),
+        };
+        Ok(Some((inner, provider)))
     }
 
     /// Opens a sign-in and returns the address the browser goes to.
@@ -286,24 +389,19 @@ impl ExternalAuth {
         app_secret_hash: &str,
         return_to: ReturnTo,
     ) -> Result<String, ApiError> {
-        let (inner, provider) = self
-            .provider(provider)
-            .ok_or(ApiError::coded(StatusCode::NOT_FOUND, "EXTERNAL_PROVIDER_UNAVAILABLE"))?;
+        let (inner, provider) = self.provider(pool, provider).await.map_err(db_failure)?.ok_or_else(unavailable)?;
         let hashed = app_secret_hash.len() == 64 && app_secret_hash.bytes().all(|b| b.is_ascii_hexdigit());
         if !hashed || return_to == ReturnTo::Inline || !return_to.acceptable() {
             return Err(StatusCode::BAD_REQUEST.into());
         }
-        let endpoints = inner
-            .endpoints(provider)
-            .await
-            .map_err(|_| ApiError::coded(StatusCode::BAD_GATEWAY, "EXTERNAL_PROVIDER_UNREACHABLE"))?;
+        let endpoints = inner.endpoints(&provider).await.map_err(unreachable_provider)?;
         let (state, verifier, nonce) = (mint_secret(), mint_secret(), mint_secret());
         sqlx::query(
             "INSERT INTO external_sign_ins
                  (provider, state_hash, app_secret_hash, pkce_verifier, nonce, return_to, expires_at)
              VALUES ($1, $2, $3, $4, $5, $6, now() + make_interval(mins => $7))",
         )
-        .bind(provider.kind.as_str())
+        .bind(&provider.name)
         .bind(digest(&state))
         .bind(app_secret_hash.to_ascii_lowercase())
         .bind(&verifier)
@@ -344,7 +442,7 @@ impl ExternalAuth {
         .map_err(db_failure)?
         .ok_or_else(expired)?;
 
-        let query = match self.vouch(&claimed, answer).await {
+        let query = match self.vouch(pool, &claimed, answer).await {
             Ok(identity) => {
                 let code = mint_secret();
                 sqlx::query("UPDATE external_sign_ins SET subject = $2, email = $3, code_hash = $4, owns_email = $5 WHERE id = $1")
@@ -363,21 +461,26 @@ impl ExternalAuth {
         claimed.return_to.0.redirect(RETURN_PATH, &query).ok_or_else(|| StatusCode::BAD_REQUEST.into())
     }
 
-    async fn vouch(&self, claimed: &Claimed, answer: Callback) -> Result<Identity, Denied> {
+    async fn vouch(&self, pool: &PgPool, claimed: &Claimed, answer: Callback) -> Result<Identity, Denied> {
         let code = match (answer.code, answer.error) {
             (_, Some(error)) if error == "access_denied" => return Err(Denied::Cancelled),
             (Some(code), None) => code,
             _ => return Err(Denied::Failed),
         };
-        let (inner, provider) = self.provider(&claimed.provider).ok_or(Denied::Failed)?;
-        let endpoints = inner.endpoints(provider).await?;
+        let found = self.provider(pool, &claimed.provider).await.map_err(|err| {
+            error!(error = %err, "Could not read the sign-in provider");
+            Denied::Failed
+        })?;
+        let (inner, provider) = found.ok_or(Denied::Failed)?;
+        let http = &inner.reach(&provider).http;
+        let endpoints = inner.endpoints(&provider).await?;
         let mut form = vec![
             ("grant_type", "authorization_code"),
             ("code", code.as_str()),
             ("redirect_uri", inner.callback.as_str()),
             ("code_verifier", claimed.pkce_verifier.as_str()),
         ];
-        let mut request = inner.http.post(&endpoints.token).header("Accept", "application/json");
+        let mut request = http.post(&endpoints.token).header("Accept", "application/json");
         if endpoints.basic_auth {
             request = request.basic_auth(form_encoded(&provider.client_id), Some(form_encoded(&provider.client_secret)));
         } else {
@@ -385,8 +488,8 @@ impl ExternalAuth {
         }
         let answer = request.form(&form).send().await.map_err(transport)?;
         let status = answer.status();
-        let tokens: Value = match answer.json().await {
-            Err(err) if status.is_success() => return Err(transport(err)),
+        let tokens: Value = match read_json(answer).await {
+            Err(denied) if status.is_success() => return Err(denied),
             read => read.unwrap_or_default(),
         };
         if !status.is_success() || tokens["error"].is_string() {
@@ -398,93 +501,107 @@ impl ExternalAuth {
         let (subject, email, owns_email) = match provider.kind {
             Kind::Oidc => {
                 let claims = checked_claims(&token("id_token")?, &provider.client_id, &claimed.nonce, |iss| iss == endpoints.issuer)?;
-                inner.oidc_identity(&endpoints, &claims, tokens["access_token"].as_str()).await?
+                oidc_identity(http, &endpoints, &claims, tokens["access_token"].as_str(), provider.company.is_some()).await?
             }
             Kind::Google => google_identity(&token("id_token")?, &provider.client_id, &claimed.nonce)?,
-            Kind::GitHub => inner.github_identity(&endpoints.api, &token("access_token")?).await?,
+            Kind::GitHub => github_identity(http, &endpoints.api, &token("access_token")?).await?,
         };
-        Ok(Identity { provider: claimed.provider.clone(), subject, email: crate::email::normalize(&email), owns_email })
+        let email = crate::email::normalize(&email);
+        let of_company = |domains: &Vec<String>| email_domain(&email).is_some_and(|domain| domains.contains(&domain));
+        if !provider.company.as_ref().is_none_or(of_company) {
+            return Err(Denied::EmailDomain);
+        }
+        Ok(Identity { provider: provider.name, subject, email, owns_email })
     }
 }
 
 impl Inner {
+    fn reach(&self, provider: &Provider) -> &Reach {
+        if provider.company.is_some() { &self.companies } else { &self.http }
+    }
+
     async fn endpoints(&self, provider: &Provider) -> Result<Endpoints, Denied> {
-        let issuer = match &provider.source {
-            Source::Fixed(endpoints) => return Ok(endpoints.clone()),
-            Source::Issuer(issuer) => issuer.trim_end_matches('/'),
-        };
-        let found: Discovery = self
-            .http
-            .get(format!("{issuer}/.well-known/openid-configuration"))
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(transport)?
-            .json()
-            .await
-            .map_err(transport)?;
-        if found.issuer.trim_end_matches('/') != issuer {
-            warn!(configured = issuer, found = %found.issuer, "The sign-in provider has another issuer than OIDC_ISSUER_URL");
-            return Err(Denied::Failed);
+        match &provider.source {
+            Source::Fixed(endpoints) => Ok(endpoints.clone()),
+            Source::Issuer(issuer) => discover(self.reach(provider), issuer).await,
         }
-        let api = found.userinfo_endpoint.unwrap_or_default();
-        let used = [&found.authorization_endpoint, &found.token_endpoint, &api];
-        if used.into_iter().any(|address| !address.is_empty() && !is_private_in_transit(address)) {
-            warn!(issuer, "The sign-in provider lists an address that is not https");
-            return Err(Denied::Failed);
-        }
-        Ok(Endpoints {
-            authorize: found.authorization_endpoint,
-            token: found.token_endpoint,
-            api,
-            issuer: found.issuer,
-            basic_auth: found
-                .token_endpoint_auth_methods_supported
-                .is_none_or(|methods| methods.iter().any(|m| m == "client_secret_basic")),
-        })
     }
+}
 
-    async fn oidc_identity(
-        &self,
-        endpoints: &Endpoints,
-        claims: &Value,
-        access_token: Option<&str>,
-    ) -> Result<(String, String, bool), Denied> {
-        let subject = claims["sub"].as_str().filter(|sub| !sub.is_empty()).ok_or(Denied::Failed)?;
-        let email = match (oidc_email(claims), access_token) {
-            (Some(found), _) => found,
-            // Some providers give the address only here.
-            (None, Some(token)) if !endpoints.api.is_empty() => {
-                let answer = self.http.get(&endpoints.api).bearer_auth(token).send().await;
-                let info: Value =
-                    answer.and_then(reqwest::Response::error_for_status).map_err(transport)?.json().await.map_err(transport)?;
-                if info["sub"] != subject {
-                    warn!("The sign-in provider described another person than the one who signed in");
-                    return Err(Denied::Failed);
-                }
-                oidc_email(&info).ok_or(Denied::EmailMissing)?
+async fn discover(reach: &Reach, issuer: &str) -> Result<Endpoints, Denied> {
+    let issuer = issuer.trim_end_matches('/');
+    let found: Discovery = read_ok_json(reach.http.get(format!("{issuer}/.well-known/openid-configuration"))).await?;
+    if found.issuer.trim_end_matches('/') != issuer {
+        warn!(configured = issuer, found = %found.issuer, "The sign-in provider has another issuer than the configured one");
+        return Err(Denied::Failed);
+    }
+    let api = found.userinfo_endpoint.unwrap_or_default();
+    let used = [&found.authorization_endpoint, &found.token_endpoint, &api];
+    if used.into_iter().any(|address| !address.is_empty() && !(reach.allows)(address)) {
+        warn!(issuer, "The sign-in provider lists an address that is not https");
+        return Err(Denied::Failed);
+    }
+    Ok(Endpoints {
+        authorize: found.authorization_endpoint,
+        token: found.token_endpoint,
+        api,
+        issuer: found.issuer,
+        basic_auth: found
+            .token_endpoint_auth_methods_supported
+            .is_none_or(|methods| methods.iter().any(|m| m == "client_secret_basic")),
+    })
+}
+
+/// The TXT values in a DNS-over-HTTPS answer, or None when the lookup itself failed.
+fn txt_values(answer: &Value) -> Option<Vec<String>> {
+    const NO_ERROR: u64 = 0;
+    const NO_SUCH_NAME: u64 = 3;
+    const TXT: u64 = 16;
+    if !matches!(answer["Status"].as_u64()?, NO_ERROR | NO_SUCH_NAME) {
+        return None;
+    }
+    let records = answer["Answer"].as_array().into_iter().flatten().filter(|record| record["type"] == TXT);
+    // A long value comes as several quoted parts.
+    Some(records.filter_map(|record| Some(record["data"].as_str()?.replace("\" \"", "").trim_matches('"').to_string())).collect())
+}
+
+async fn oidc_identity(
+    http: &reqwest::Client,
+    endpoints: &Endpoints,
+    claims: &Value,
+    access_token: Option<&str>,
+    company: bool,
+) -> Result<(String, String, bool), Denied> {
+    let subject = claims["sub"].as_str().filter(|sub| !sub.is_empty()).ok_or(Denied::Failed)?;
+    let (email, denied) = match (oidc_email(claims), access_token) {
+        (Some(found), _) => (found, denies_email(claims)),
+        // Some providers give the address only here.
+        (None, Some(token)) if !endpoints.api.is_empty() => {
+            let info: Value = read_ok_json(http.get(&endpoints.api).bearer_auth(token)).await?;
+            if info["sub"] != subject {
+                warn!("The sign-in provider described another person than the one who signed in");
+                return Err(Denied::Failed);
             }
-            _ => return Err(Denied::EmailMissing),
-        };
-        // With the issuer, so a server moved to another provider can't take its people for someone else.
-        Ok((format!("{} {subject}", endpoints.issuer), email, false))
-    }
+            (oidc_email(&info).ok_or(Denied::EmailMissing)?, denies_email(&info))
+        }
+        _ => return Err(Denied::EmailMissing),
+    };
+    // With the issuer, so a server moved to another provider can't take its people for someone else.
+    Ok((format!("{} {subject}", endpoints.issuer), email, company && !denied))
+}
 
-    async fn github_identity(&self, api: &str, token: &str) -> Result<(String, String, bool), Denied> {
-        let read = |path: &str| self.http.get(format!("{api}{path}")).bearer_auth(token).send();
-        let (user, emails) = tokio::try_join!(read("/user"), read("/user/emails")).map_err(transport)?;
-        let user: Value = user.error_for_status().map_err(transport)?.json().await.map_err(transport)?;
-        let emails: Value = emails.error_for_status().map_err(transport)?.json().await.map_err(transport)?;
-        let id = user["id"].as_u64().ok_or(Denied::Failed)?;
-        let email = emails
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|e| e["primary"] == true && e["verified"] == true)
-            .and_then(|e| e["email"].as_str())
-            .ok_or(Denied::EmailUnverified)?;
-        Ok((id.to_string(), email.to_string(), false))
-    }
+async fn github_identity(http: &reqwest::Client, api: &str, token: &str) -> Result<(String, String, bool), Denied> {
+    let read = |path: &str| read_ok_json::<Value>(http.get(format!("{api}{path}")).bearer_auth(token));
+    let (user, emails) = tokio::try_join!(read("/user"), read("/user/emails"))?;
+    let id = user["id"].as_u64().ok_or(Denied::Failed)?;
+    let email = emails
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|e| e["primary"] == true && e["verified"] == true)
+        .and_then(|e| e["email"].as_str())
+        .ok_or(Denied::EmailUnverified)?;
+    Ok((id.to_string(), email.to_string(), false))
 }
 
 /// RFC 6749 2.3.1. `~` needs no encoding, and is the one sign in Entra's secrets that would get some.
@@ -496,6 +613,11 @@ fn form_encoded(value: &str) -> String {
 /// address people can edit. The address is proven by email instead, as for a password sign-up.
 fn oidc_email(claims: &Value) -> Option<String> {
     claims["email"].as_str().filter(|email| email.contains('@')).map(str::to_string)
+}
+
+/// A company runs the domain of its people's addresses, unless its provider says it never checked this one.
+fn denies_email(claims: &Value) -> bool {
+    claims["email_verified"] == false || claims["email_verified"] == "false"
 }
 
 /// The signature is not checked: the token came straight from the provider over TLS (OpenID Connect Core 3.1.3.7).
@@ -569,20 +691,25 @@ pub async fn read_ticket(pool: &PgPool, ticket: &str) -> Result<Identity, ApiErr
     .ok_or_else(expired)
 }
 
-/// Spends the ticket on this account. `RowNotFound` means it was already spent or has expired.
-pub async fn attach(conn: &mut PgConnection, ticket: &str, user_id: Uuid) -> Result<(), sqlx::Error> {
-    let identity: Identity = sqlx::query_as(
+/// `RowNotFound` means the ticket was already spent or has expired.
+async fn spend(conn: &mut PgConnection, ticket: &str) -> Result<Identity, sqlx::Error> {
+    sqlx::query_as(
         "UPDATE external_sign_ins SET consumed_at = now()
          WHERE ticket_hash = $1 AND consumed_at IS NULL AND expires_at > now()
          RETURNING provider, subject, email, owns_email",
     )
     .bind(digest(ticket))
-    .fetch_one(&mut *conn)
-    .await?;
-    // The operator moved to another provider: the identity from the old one can't sign in any more.
+    .fetch_one(conn)
+    .await
+}
+
+/// Spends the ticket on this account.
+pub async fn attach(conn: &mut PgConnection, ticket: &str, user_id: Uuid) -> Result<(), sqlx::Error> {
+    let identity = spend(conn, ticket).await?;
+    // The operator or the company moved to another provider: the identity from the old one can't sign in any more.
     sqlx::query(
         "DELETE FROM user_external_identities
-         WHERE user_id = $1 AND provider = $2 AND provider = 'oidc' AND split_part(subject, ' ', 1) <> split_part($3, ' ', 1)",
+         WHERE user_id = $1 AND provider = $2 AND (provider = 'oidc' OR provider LIKE 'team:%') AND split_part(subject, ' ', 1) <> split_part($3, ' ', 1)",
     )
     .bind(user_id)
     .bind(&identity.provider)
@@ -594,14 +721,13 @@ pub async fn attach(conn: &mut PgConnection, ticket: &str, user_id: Uuid) -> Res
         .bind(&identity.provider)
         .bind(&identity.subject)
         .bind(&identity.email)
-        .execute(conn)
+        .execute(&mut *conn)
         .await?;
-    Ok(())
+    team_sso::record(conn, &identity, user_id).await
 }
 
-/// `attach` for an account that already exists; the caller has checked the password and the second factor.
-pub async fn link(pool: &PgPool, ticket: &str, user_id: Uuid) -> Result<(), ApiError> {
-    let failed = |err: sqlx::Error| match err {
+fn refused_ticket(err: sqlx::Error) -> ApiError {
+    match err {
         sqlx::Error::RowNotFound => expired(),
         sqlx::Error::Database(e) if e.is_unique_violation() => {
             let already_linked = e.constraint() == Some("user_external_identities_user_id_provider_key");
@@ -611,12 +737,39 @@ pub async fn link(pool: &PgPool, ticket: &str, user_id: Uuid) -> Result<(), ApiE
             )
         }
         other => db_failure(other),
-    };
+    }
+}
+
+/// `attach` for an account that already exists; the caller has checked the password and the second factor.
+pub async fn link(pool: &PgPool, ticket: &str, user_id: Uuid) -> Result<(), ApiError> {
     let mut tx = pool.begin().await.map_err(db_failure)?;
-    attach(&mut tx, ticket, user_id).await.map_err(failed)?;
+    attach(&mut tx, ticket, user_id).await.map_err(refused_ticket)?;
     tx.commit().await.map_err(db_failure)?;
     info!(user_id = %user_id, "Linked a sign-in provider");
     Ok(())
+}
+
+/// Notes a company sign-in for an account that already has a session. It can't open the account later, unlike `link`.
+pub async fn confirm_company(pool: &PgPool, ticket: &str, team_id: Uuid, user_id: Uuid) -> Result<(), ApiError> {
+    let mut tx = pool.begin().await.map_err(db_failure)?;
+    let identity = spend(&mut tx, ticket).await.map_err(refused_ticket)?;
+    if identity.provider != team_sso::provider_name(team_id) {
+        return Err(StatusCode::BAD_REQUEST.into());
+    }
+    let someone_else: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM user_external_identities WHERE provider = $1 AND subject = $2 AND user_id <> $3)",
+    )
+    .bind(&identity.provider)
+    .bind(&identity.subject)
+    .bind(user_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db_failure)?;
+    if someone_else {
+        return Err(ApiError::coded(StatusCode::CONFLICT, "EXTERNAL_ACCOUNT_IN_USE"));
+    }
+    team_sso::record(&mut tx, &identity, user_id).await.map_err(refused_ticket)?;
+    tx.commit().await.map_err(db_failure)
 }
 
 #[cfg(test)]
@@ -633,9 +786,11 @@ impl ExternalAuth {
             Setting::OidcClientId | Setting::GoogleClientId | Setting::GithubClientId => Some("client".into()),
             Setting::OidcClientSecret | Setting::GoogleClientSecret | Setting::GithubClientSecret => Some("secret".into()),
             _ => None,
-        })
+        }, SeedCipher::for_tests())
         .unwrap();
         let mut inner = Arc::into_inner(real.0.unwrap()).unwrap();
+        inner.companies = inner.http.clone();
+        inner.dns = format!("{base}/dns-query");
         for provider in &mut inner.providers {
             match &mut provider.source {
                 Source::Issuer(issuer) => *issuer = format!("{base}/oidc"),
@@ -674,7 +829,7 @@ mod tests {
     use serde_json::json;
 
     fn parse(set: &[(Setting, &str)]) -> Result<ExternalAuth, String> {
-        ExternalAuth::parse(&|setting| set.iter().find(|(s, _)| *s == setting).map(|(_, v)| v.to_string()))
+        ExternalAuth::parse(&|setting| set.iter().find(|(s, _)| *s == setting).map(|(_, v)| v.to_string()), SeedCipher::for_tests())
     }
 
     #[test]
@@ -722,6 +877,18 @@ mod tests {
         assert!(!read(|c| { c["aud"] = json!(["client", "other"]); c["azp"] = json!("other") }));
         assert!(read(|c| { c["aud"] = json!(["client", "other"]); c["azp"] = json!("client") }));
         assert!(!read(|c| c["aud"] = json!(["other"])));
+    }
+
+    #[test]
+    fn a_txt_answer_gives_whole_values_and_a_failed_lookup_none() {
+        let found = json!({ "Status": 0, "Answer": [
+            { "type": 5, "data": "alias.acme.test." },
+            { "type": 16, "data": "\"voltius-\" \"verify=abc\"" },
+        ] });
+        assert_eq!(txt_values(&found), Some(vec!["voltius-verify=abc".to_string()]));
+        assert_eq!(txt_values(&json!({ "Status": 3 })), Some(vec![]));
+        assert_eq!(txt_values(&json!({ "Status": 2 })), None);
+        assert_eq!(txt_values(&Value::Null), None);
     }
 
     #[test]

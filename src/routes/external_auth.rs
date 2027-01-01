@@ -18,6 +18,7 @@ use crate::routes::auth::require_auth_key;
 use crate::routes::two_factor::StepUpRequest;
 use crate::routes::ApiError;
 use crate::sync_notifier::SyncNotifier;
+use crate::team_sso;
 use crate::two_factor::{self, Refusal, SeedCipher};
 
 #[derive(Deserialize)]
@@ -87,30 +88,45 @@ pub enum Finished {
     RecentlyDeleted,
 }
 
+#[derive(sqlx::FromRow)]
+struct Account {
+    email: String,
+    account_id: Uuid,
+    is_banned: bool,
+    deleted: bool,
+    verified: bool,
+    /// Set when the provider account is linked to this account.
+    linked: Option<Uuid>,
+    uses_recovery_key: bool,
+}
+
 pub async fn finish(State(pool): State<PgPool>, Json(body): Json<FinishRequest>) -> Result<Json<Finished>, ApiError> {
     let mut tx = pool.begin().await.map_err(db_failure)?;
     let (identity, ticket) = external_auth::redeem(&mut tx, &body.code, &body.app_secret).await?;
-    let found: Option<(String, Uuid, bool, bool, bool, bool, bool)> = sqlx::query_as(
-        "SELECT u.email, u.account_id, u.is_banned, u.deleted_at IS NOT NULL,
-                u.email_verified OR u.email_proven_at IS NOT NULL, i.id IS NOT NULL, u.uses_recovery_key
+    // Someone whose company vouched for them in an open session has an account, maybe under another address.
+    let found: Option<Account> = sqlx::query_as(
+        "SELECT u.email, u.account_id, u.is_banned, u.deleted_at IS NOT NULL AS deleted,
+                u.email_verified OR u.email_proven_at IS NOT NULL AS verified, i.user_id AS linked, u.uses_recovery_key
          FROM users u
          LEFT JOIN user_external_identities i ON i.user_id = u.id AND i.provider = $1 AND i.subject = $2
-         WHERE i.id IS NOT NULL OR u.email = $3
-         ORDER BY i.id IS NULL
+         LEFT JOIN team_sso_members m ON m.user_id = u.id AND m.team_id = $4 AND m.subject = $2
+         WHERE i.id IS NOT NULL OR m.user_id IS NOT NULL OR u.email = $3
+         ORDER BY i.id IS NULL, m.user_id IS NULL
          LIMIT 1",
     )
     .bind(&identity.provider)
     .bind(&identity.subject)
     .bind(&identity.email)
+    .bind(team_sso::team_of(&identity.provider))
     .fetch_optional(&mut *tx)
     .await
     .map_err(db_failure)?;
 
     let finished = match found {
         None => Finished::New { email: identity.email, ticket },
-        Some((_, _, true, _, _, _, _)) => return Err(StatusCode::FORBIDDEN.into()),
-        Some((_, _, _, true, _, _, _)) => Finished::RecentlyDeleted,
-        Some((email, account_id, _, _, _, true, uses_recovery_key)) => {
+        Some(Account { is_banned: true, .. }) => return Err(StatusCode::FORBIDDEN.into()),
+        Some(Account { deleted: true, .. }) => Finished::RecentlyDeleted,
+        Some(Account { email, account_id, linked: Some(user_id), uses_recovery_key, .. }) => {
             sqlx::query(
                 "UPDATE user_external_identities SET last_used_at = now() WHERE provider = $1 AND subject = $2",
             )
@@ -119,10 +135,12 @@ pub async fn finish(State(pool): State<PgPool>, Json(body): Json<FinishRequest>)
             .execute(&mut *tx)
             .await
             .map_err(db_failure)?;
+            team_sso::record(&mut tx, &identity, user_id).await.map_err(db_failure)?;
             Finished::Known { email, account_id, uses_recovery_key, ticket }
         }
-        Some((email, account_id, _, _, verified, false, _)) => {
-            Finished::EmailTaken { email, account_id, can_release: identity.owns_email && !verified, ticket }
+        Some(Account { email, account_id, verified, .. }) => {
+            let can_release = identity.owns_email && !verified && email == identity.email;
+            Finished::EmailTaken { email, account_id, can_release, ticket }
         }
     };
     tx.commit().await.map_err(db_failure)?;
@@ -132,6 +150,8 @@ pub async fn finish(State(pool): State<PgPool>, Json(body): Json<FinishRequest>)
 #[derive(Debug, Serialize, sqlx::FromRow)]
 pub struct Linked {
     pub provider: String,
+    /// What a company calls its own provider; null for the others.
+    pub name: Option<String>,
     pub email: String,
     pub created_at: DateTime<Utc>,
     pub last_used_at: Option<DateTime<Utc>>,
@@ -144,9 +164,10 @@ pub async fn list(
 ) -> Result<Json<Vec<Linked>>, ApiError> {
     // An identity from the provider the operator moved away from counts as not connected.
     sqlx::query_as(
-        "SELECT provider, email, created_at, last_used_at FROM user_external_identities
-         WHERE user_id = $1 AND (provider <> 'oidc' OR rtrim(split_part(subject, ' ', 1), '/') = COALESCE($2, ''))
-         ORDER BY created_at",
+        "SELECT i.provider, s.name, i.email, i.created_at, i.last_used_at FROM user_external_identities i
+         LEFT JOIN team_sso s ON i.provider = 'team:' || s.team_id
+         WHERE i.user_id = $1 AND (i.provider <> 'oidc' OR rtrim(split_part(i.subject, ' ', 1), '/') = COALESCE($2, ''))
+         ORDER BY i.created_at",
     )
     .bind(auth.0)
     .bind(external.oidc_issuer())
@@ -186,10 +207,12 @@ pub(crate) async fn remove(pool: &PgPool, user_id: Uuid, provider: &str) -> Resu
         .bind(user_id)
         .bind(provider)
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected();
+    let forgotten = team_sso::forget_member(&mut tx, provider, user_id).await?;
     device_approvals::withdraw(&mut tx, user_id).await?;
     tx.commit().await?;
-    Ok(removed.rows_affected() == 1)
+    Ok(removed + forgotten > 0)
 }
 
 pub async fn unlink(
@@ -210,7 +233,7 @@ pub async fn unlink(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::auth::password::hash_auth_key;
     use crate::passkeys::digest;
@@ -224,12 +247,16 @@ mod tests {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine};
     use serde_json::{json, Value};
     use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
     use url::Url;
 
     const APP_SECRET: &str = "kept by the app";
 
+    /// What the fake DNS answers, by record name.
+    pub(crate) static TXT_RECORDS: LazyLock<Mutex<HashMap<String, Vec<String>>>> = LazyLock::new(Mutex::default);
+
     /// Stands in for the providers. The browser's code is the answer: GitHub's is "id email verified".
-    async fn fake_provider() -> ExternalAuth {
+    pub(crate) async fn fake_provider() -> ExternalAuth {
         fake_provider_listing(|_| {}).await
     }
 
@@ -263,6 +290,14 @@ mod tests {
             .route("/oidc/token", post(oidc_token))
             .route("/oidc/form", post(token))
             .route("/oidc/userinfo", get(|| async { Json(json!({ "sub": "7", "email": "From.Info@Acme.test" })) }))
+            .route(
+                "/dns-query",
+                get(|Query(asked): Query<HashMap<String, String>>| async move {
+                    let found = TXT_RECORDS.lock().unwrap().get(&asked["name"]).cloned().unwrap_or_default();
+                    let answer: Vec<Value> = found.iter().map(|v| json!({ "type": 16, "data": format!("\"{v}\"") })).collect();
+                    Json(json!({ "Status": if answer.is_empty() { 3 } else { 0 }, "Answer": answer }))
+                }),
+            )
             .route("/google/token", post(token))
             .route("/github/token", post(token))
             .route("/user", get(|h: HeaderMap| async move { Json(json!({ "id": granted(&h)[0].parse::<u64>().unwrap() })) }))
@@ -316,7 +351,7 @@ mod tests {
         format!("h.{}.s", B64URL.encode(claims.to_string()))
     }
 
-    async fn finish_code(pool: &PgPool, code: &str) -> Finished {
+    pub(crate) async fn finish_code(pool: &PgPool, code: &str) -> Finished {
         finish(State(pool.clone()), Json(FinishRequest { code: code.into(), app_secret: APP_SECRET.into() })).await.expect("finish").0
     }
 
@@ -324,14 +359,14 @@ mod tests {
         finish_code(pool, &github_code(pool, external, who, true).await["c"]).await
     }
 
-    fn ticket(finished: Finished) -> String {
+    pub(crate) fn ticket(finished: Finished) -> String {
         match finished {
             Finished::Known { ticket, .. } | Finished::New { ticket, .. } | Finished::EmailTaken { ticket, .. } => ticket,
             other => panic!("no ticket in {other:?}"),
         }
     }
 
-    async fn link_to(pool: &PgPool, user_id: Uuid, auth_key: &str, ticket: String) -> StatusCode {
+    pub(crate) async fn link_to(pool: &PgPool, user_id: Uuid, auth_key: &str, ticket: String) -> StatusCode {
         link_with(pool, user_id, step_up_request(auth_key, SecondFactorProof::default()), ticket).await
     }
 
@@ -375,25 +410,25 @@ mod tests {
 
     /// Signs in with the operator's provider; `change` edits the claims of its token.
     async fn company_sign_in(pool: &PgPool, external: &ExternalAuth, change: impl FnOnce(&mut Value)) -> HashMap<String, String> {
-        let opened = open(pool, external, "oidc").await;
+        sign_in_at(pool, external, "oidc", change).await
+    }
+
+    pub(crate) async fn sign_in_at(
+        pool: &PgPool,
+        external: &ExternalAuth,
+        provider: &str,
+        change: impl FnOnce(&mut Value),
+    ) -> HashMap<String, String> {
+        let opened = open(pool, external, provider).await;
         assert_eq!(opened["tenant"], "acme");
         assert!(!opened.contains_key("prompt"));
-        let issuer = opened_issuer(pool, external).await;
         let mut claims = json!({
-            "iss": issuer, "aud": "client", "sub": "7", "nonce": opened["nonce"],
+            "iss": external.oidc_issuer(), "aud": "client", "sub": "7", "nonce": opened["nonce"],
             "email": "Ada@Acme.test", "exp": Utc::now().timestamp() + 60,
         });
         change(&mut claims);
         let token = format!("h.{}.s", B64URL.encode(claims.to_string()));
         answer(pool, external, &opened["state"], Some(token), None).await.expect("callback")
-    }
-
-    async fn opened_issuer(pool: &PgPool, external: &ExternalAuth) -> String {
-        let url = external
-            .start(pool, "oidc", &digest(APP_SECRET), ReturnTo::Loopback { port: 49152, state: "mine".into() })
-            .await
-            .expect("start");
-        url.split_once("/authorize").unwrap().0.to_string()
     }
 
     #[tokio::test]

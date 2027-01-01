@@ -274,7 +274,12 @@ fn is_email_taken(err: &sqlx::Error) -> bool {
     match err {
         sqlx::Error::Database(db_err) => matches!(
             db_err.constraint(),
-            Some("users_email_key" | "users_email_lower_key" | "user_external_identities_provider_subject_key")
+            Some(
+                "users_email_key"
+                    | "users_email_lower_key"
+                    | "user_external_identities_provider_subject_key"
+                    | "team_sso_members_team_id_subject_key"
+            )
         ),
         _ => false,
     }

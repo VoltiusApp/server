@@ -2,7 +2,7 @@ use axum::http::StatusCode;
 use base64::Engine;
 use serde::ser::{Serialize, SerializeStruct, Serializer};
 use serde_json::json;
-use sqlx::{PgConnection, PgPool};
+use sqlx::{pool::PoolConnection, PgConnection, PgPool, Postgres};
 use tracing::{error, warn};
 use uuid::Uuid;
 
@@ -66,10 +66,11 @@ pub fn domain_allowed(guard: &Guard, email: &str) -> bool {
     if guard.allowed_domains.is_empty() {
         return true;
     }
-    email
-        .rsplit_once('@')
-        .map(|(_, d)| d.to_lowercase())
-        .is_some_and(|d| guard.allowed_domains.contains(&d))
+    email_domain(email).is_some_and(|d| guard.allowed_domains.contains(&d))
+}
+
+pub fn email_domain(email: &str) -> Option<String> {
+    email.rsplit_once('@').map(|(_, domain)| domain.to_lowercase())
 }
 
 pub fn admission(guard: &Guard, email: &str, email_proven: bool, seat_available: bool) -> Admission {
@@ -198,6 +199,24 @@ fn proof_available(guard: &Guard, proven: bool) -> bool {
     proven || (guard.require_approval && !crate::email::delivery_configured())
 }
 
+/// Who decided that a request may be admitted.
+#[derive(Clone, Copy)]
+pub(crate) enum Basis {
+    Token,
+    Admin(Uuid),
+    Company,
+}
+
+struct Ask<'a> {
+    team_id: Uuid,
+    user_id: Uuid,
+    token_id: Option<Uuid>,
+    public_key: Option<&'a str>,
+    /// Set when someone has to act before the request can be admitted.
+    waiting: Option<PendingReason>,
+    basis: Basis,
+}
+
 pub(crate) async fn redeem_for(
     pool: &PgPool,
     notifier: &SyncNotifier,
@@ -212,44 +231,92 @@ pub(crate) async fn redeem_for(
     let (email, proven) = user_identity(&mut conn, user_id).await?;
     let guard = token.guard();
     let first = admission(&guard, &email, proof_available(&guard, proven), true);
-    let reason = match first {
+    let waiting = match first {
         Admission::DomainMismatch => return Err(EnrollError::DomainMismatch),
-        Admission::Pending(reason) => reason,
-        Admission::Admit => PendingReason::Approval,
+        Admission::Pending(reason) => Some(reason),
+        Admission::Admit => None,
     };
+    let ask = Ask { team_id: token.team_id, user_id, token_id: Some(token.id), public_key, waiting, basis: Basis::Token };
+    ask_to_join(pool, notifier, conn, ask).await
+}
+
+/// Lets in someone their company just vouched for, as long as a seat is free. An admin decides about someone who
+/// left, was removed or was turned down before, unless they deleted that account since: nothing of it is kept.
+pub(crate) async fn join_by_company(
+    pool: &PgPool,
+    notifier: &SyncNotifier,
+    team_id: Uuid,
+    user_id: Uuid,
+    public_key: Option<&str>,
+) -> Result<RedeemOutcome, EnrollError> {
+    let plan_lapsed = team_locked(pool, team_id).await?;
+    let mut conn = pool.acquire().await?;
+    if is_member(&mut conn, team_id, user_id).await? {
+        return Ok(RedeemOutcome::Member);
+    }
+    let (auto_join, needs_approval) = sqlx::query_as::<_, (bool, bool)>(
+        "SELECT s.auto_join, \
+                EXISTS (SELECT 1 FROM team_former_members f WHERE f.team_id = $1 AND f.user_id = $2) \
+                OR EXISTS (SELECT 1 FROM team_join_requests r WHERE r.team_id = $1 AND r.user_id = $2 AND r.status = 'denied') \
+         FROM team_sso s JOIN team_sso_members m ON m.team_id = s.team_id \
+         WHERE s.team_id = $1 AND m.user_id = $2 AND m.signed_in_at > now() - interval '1 hour'",
+    )
+    .bind(team_id)
+    .bind(user_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or(EnrollError::NotFound)?;
+    if !auto_join {
+        return Err(EnrollError::CompanyJoinOff);
+    }
+    if plan_lapsed {
+        return Err(EnrollError::Unavailable);
+    }
+    let waiting = needs_approval.then_some(PendingReason::Approval);
+    ask_to_join(pool, notifier, conn, Ask { team_id, user_id, token_id: None, public_key, waiting, basis: Basis::Company }).await
+}
+
+async fn ask_to_join(
+    pool: &PgPool,
+    notifier: &SyncNotifier,
+    mut conn: PoolConnection<Postgres>,
+    ask: Ask<'_>,
+) -> Result<RedeemOutcome, EnrollError> {
+    let Ask { team_id, user_id, token_id, public_key, waiting, basis } = ask;
+    let reason = waiting.unwrap_or(PendingReason::Approval);
     ensure_public_key(&mut conn, user_id, public_key).await?;
     let (request_id, inserted, prior) = sqlx::query_as::<_, (Uuid, bool, Option<String>)>(
         "WITH prior AS (SELECT reason FROM team_join_requests WHERE team_id = $1 AND user_id = $2 AND status = 'pending') \
          INSERT INTO team_join_requests (team_id, user_id, token_id, status, reason) VALUES ($1, $2, $3, 'pending', $4) \
          ON CONFLICT (team_id, user_id) WHERE status = 'pending' \
-         DO UPDATE SET reason = EXCLUDED.reason, token_id = EXCLUDED.token_id \
+         DO UPDATE SET reason = EXCLUDED.reason, token_id = COALESCE(EXCLUDED.token_id, team_join_requests.token_id) \
          RETURNING id, (xmax = 0), (SELECT reason FROM prior)",
     )
-    .bind(token.team_id)
+    .bind(team_id)
     .bind(user_id)
-    .bind(token.id)
+    .bind(token_id)
     .bind(reason.as_str())
     .fetch_one(&mut *conn)
     .await?;
     sqlx::query("UPDATE team_enrollment_tokens SET last_used_at = now() WHERE id = $1")
-        .bind(token.id)
+        .bind(token_id)
         .execute(&mut *conn)
         .await?;
     drop(conn);
 
-    let outcome = match first {
-        Admission::Pending(reason) => RedeemOutcome::Pending(reason),
-        _ => match try_admit(pool, notifier, request_id, None).await {
-            Err(EnrollError::NotFound) => settled_state(pool, token.team_id, user_id).await?,
+    let outcome = match waiting {
+        Some(reason) => RedeemOutcome::Pending(reason),
+        None => match try_admit(pool, notifier, request_id, basis).await {
+            Err(EnrollError::NotFound) => settled_state(pool, team_id, user_id).await?,
             other => other?,
         },
     };
     if let RedeemOutcome::Pending(reason) = outcome {
         if inserted {
-            audit_request(pool, token.team_id, user_id, "join_request.created", request_id, user_id).await;
+            audit_request(pool, team_id, user_id, "join_request.created", request_id, user_id).await;
         }
         if prior.as_deref() != Some(reason.as_str()) {
-            notify_join_requests_changed(pool, notifier, token.team_id).await;
+            notify_join_requests_changed(pool, notifier, team_id).await;
         }
     }
     Ok(outcome)
@@ -279,8 +346,12 @@ pub(crate) async fn try_admit(
     pool: &PgPool,
     notifier: &SyncNotifier,
     request_id: Uuid,
-    approved_by: Option<Uuid>,
+    basis: Basis,
 ) -> Result<RedeemOutcome, EnrollError> {
+    let approved_by = match basis {
+        Basis::Admin(admin) => Some(admin),
+        Basis::Token | Basis::Company => None,
+    };
     let mut tx = pool.begin().await?;
     let team_id = sqlx::query_scalar::<_, Uuid>("SELECT team_id FROM team_join_requests WHERE id = $1 AND status = 'pending'")
         .bind(request_id)
@@ -318,22 +389,24 @@ pub(crate) async fn try_admit(
                 (revoked_at IS NULL AND COALESCE(expires_at > now(), true)) AS live \
          FROM team_enrollment_tokens WHERE id = $1",
     )
-    .bind(token_id)
+    // The company's word gives the default role; a token this person also holds keeps its own rules.
+    .bind(token_id.filter(|_| !matches!(basis, Basis::Company)))
     .fetch_optional(&mut *tx)
     .await?;
     let (email, proven) = user_identity(&mut tx, user_id).await?;
-    let (guard, proven) = match (&token, approved_by) {
-        (token, Some(_)) => {
+    let (guard, proven) = match (&token, basis) {
+        (token, Basis::Admin(_)) => {
             let allowed_domains = token.as_ref().map(|t| t.allowed_domains.clone()).unwrap_or_default();
             let needs_proof = !allowed_domains.is_empty() && crate::email::delivery_configured();
             (Guard { allowed_domains, require_approval: false }, proven || !needs_proof)
         }
-        (Some(token), None) if token.live => {
+        (_, Basis::Company) => (Guard { allowed_domains: Vec::new(), require_approval: false }, true),
+        (Some(token), Basis::Token) if token.live => {
             let guard = Guard { allowed_domains: token.allowed_domains.clone(), require_approval: token.require_approval };
             let proven = proof_available(&guard, proven);
             (guard, proven)
         }
-        (_, None) => (Guard { allowed_domains: Vec::new(), require_approval: true }, proven),
+        (_, Basis::Token) => (Guard { allowed_domains: Vec::new(), require_approval: true }, proven),
     };
 
     match admission(&guard, &email, proven, seat_available(pool, owner_id, user_id).await?) {
@@ -373,7 +446,7 @@ pub(crate) async fn try_admit(
                 Some("user"),
                 Some(user_id.to_string()),
                 None,
-                Some(json!({ "via": "enrollment" })),
+                Some(json!({ "via": if matches!(basis, Basis::Company) { "company_sign_in" } else { "enrollment" } })),
             )
             .await;
             notify_member_added(pool, notifier, team_id, user_id).await;
@@ -396,7 +469,7 @@ pub(crate) async fn admit_verified_requests(pool: &PgPool, notifier: &SyncNotifi
         Vec::new()
     });
     for request_id in requests {
-        match try_admit(pool, notifier, request_id, None).await {
+        match try_admit(pool, notifier, request_id, Basis::Token).await {
             Ok(_) => notifier.notify_my_join_requests_changed(user_id),
             Err(err @ (EnrollError::DomainMismatch | EnrollError::NotFound | EnrollError::Unavailable)) => {
                 warn!(?err, request_id = %request_id, "Join request not admitted after email verification");

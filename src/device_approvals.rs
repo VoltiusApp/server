@@ -264,5 +264,5 @@ pub async fn sweep(pool: &PgPool) -> Result<(), sqlx::Error> {
     for table in ["device_approvals", "external_sign_ins"] {
         sqlx::query(&format!("DELETE FROM {table} WHERE expires_at < now()")).execute(pool).await?;
     }
-    Ok(())
+    crate::team_sso::sweep(pool).await
 }
