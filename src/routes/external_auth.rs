@@ -88,13 +88,25 @@ pub enum Finished {
     RecentlyDeleted,
 }
 
+#[derive(sqlx::FromRow)]
+struct Account {
+    email: String,
+    account_id: Uuid,
+    is_banned: bool,
+    deleted: bool,
+    verified: bool,
+    /// Set when the provider account is linked to this account.
+    linked: Option<Uuid>,
+    uses_recovery_key: bool,
+}
+
 pub async fn finish(State(pool): State<PgPool>, Json(body): Json<FinishRequest>) -> Result<Json<Finished>, ApiError> {
     let mut tx = pool.begin().await.map_err(db_failure)?;
     let (identity, ticket) = external_auth::redeem(&mut tx, &body.code, &body.app_secret).await?;
     // Someone whose company vouched for them in an open session has an account, maybe under another address.
-    let found: Option<(String, Uuid, bool, bool, bool, Option<Uuid>, bool)> = sqlx::query_as(
-        "SELECT u.email, u.account_id, u.is_banned, u.deleted_at IS NOT NULL,
-                u.email_verified OR u.email_proven_at IS NOT NULL, i.user_id, u.uses_recovery_key
+    let found: Option<Account> = sqlx::query_as(
+        "SELECT u.email, u.account_id, u.is_banned, u.deleted_at IS NOT NULL AS deleted,
+                u.email_verified OR u.email_proven_at IS NOT NULL AS verified, i.user_id AS linked, u.uses_recovery_key
          FROM users u
          LEFT JOIN user_external_identities i ON i.user_id = u.id AND i.provider = $1 AND i.subject = $2
          LEFT JOIN team_sso_members m ON m.user_id = u.id AND m.team_id = $4 AND m.subject = $2
@@ -112,9 +124,9 @@ pub async fn finish(State(pool): State<PgPool>, Json(body): Json<FinishRequest>)
 
     let finished = match found {
         None => Finished::New { email: identity.email, ticket },
-        Some((_, _, true, _, _, _, _)) => return Err(StatusCode::FORBIDDEN.into()),
-        Some((_, _, _, true, _, _, _)) => Finished::RecentlyDeleted,
-        Some((email, account_id, _, _, _, Some(user_id), uses_recovery_key)) => {
+        Some(Account { is_banned: true, .. }) => return Err(StatusCode::FORBIDDEN.into()),
+        Some(Account { deleted: true, .. }) => Finished::RecentlyDeleted,
+        Some(Account { email, account_id, linked: Some(user_id), uses_recovery_key, .. }) => {
             sqlx::query(
                 "UPDATE user_external_identities SET last_used_at = now() WHERE provider = $1 AND subject = $2",
             )
@@ -126,7 +138,7 @@ pub async fn finish(State(pool): State<PgPool>, Json(body): Json<FinishRequest>)
             team_sso::record(&mut tx, &identity, user_id).await.map_err(db_failure)?;
             Finished::Known { email, account_id, uses_recovery_key, ticket }
         }
-        Some((email, account_id, _, _, verified, None, _)) => {
+        Some(Account { email, account_id, verified, .. }) => {
             let can_release = identity.owns_email && !verified && email == identity.email;
             Finished::EmailTaken { email, account_id, can_release, ticket }
         }
