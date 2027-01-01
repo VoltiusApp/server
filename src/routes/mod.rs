@@ -31,6 +31,7 @@ pub mod team_object_prefs;
 pub mod team_permission_preview;
 pub mod team_ownership;
 pub mod team_rule_sets;
+pub mod team_sso;
 pub mod teams;
 pub mod terminal;
 pub mod passkeys;

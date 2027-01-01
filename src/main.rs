@@ -31,6 +31,7 @@ mod team_join_grants;
 mod team_plan;
 mod vault_history;
 mod team_policy;
+mod team_sso;
 mod trials;
 mod vault_key_exposure;
 mod sync_notifier;
@@ -38,6 +39,7 @@ mod terminal_manager;
 mod terminal_relay;
 mod terminal_sessions_sweep;
 mod passkeys;
+mod outside_http;
 mod peers;
 mod presence;
 mod two_factor;
@@ -102,6 +104,7 @@ fn enrollment_routes() -> Router<sqlx::PgPool> {
                 .delete(routes::team_enrollment::revoke_token),
         )
         .route("/v1/enrollment/redeem", post(routes::team_enrollment::redeem))
+        .route("/v1/teams/{team_id}/sso/enter", post(routes::team_sso::enter))
         .route("/v1/teams/{team_id}/join-requests", get(routes::team_enrollment::list_requests))
         .route("/v1/teams/{team_id}/join-requests/{request_id}/approve", post(routes::team_enrollment::approve))
         .route("/v1/teams/{team_id}/join-requests/{request_id}/deny", post(routes::team_enrollment::deny))
@@ -432,7 +435,7 @@ async fn main() {
     );
     let seed_cipher = two_factor::SeedCipher::from_env();
     let passkeys = passkeys::Passkeys::from_env();
-    let external_auth = external_auth::ExternalAuth::from_env();
+    let external_auth = external_auth::ExternalAuth::from_env(seed_cipher.clone());
     tracing::info!(providers = ?external_auth.offered(), "Configured sign-in providers");
     tracing::info!(
         totp = seed_cipher.available(),
@@ -481,6 +484,7 @@ async fn main() {
         .layer(Extension(beside_sign_in("auth_passkey")));
     let device_approval_limiter = DeviceApprovalRateLimiter(hourly(10.into(), "device_approval"));
     let external_sign_in = Router::new()
+        .route("/v1/auth/external/company", post(routes::team_sso::find))
         .route("/v1/auth/external/start", post(routes::external_auth::start))
         .route("/v1/auth/external/callback", get(routes::external_auth::callback))
         .route("/v1/auth/external/finish", post(routes::external_auth::finish))
@@ -621,6 +625,16 @@ async fn main() {
             "/v1/teams/{team_id}/lock-policy",
             put(routes::team_lock_policy::set_lock_policy).delete(routes::team_lock_policy::clear_lock_policy),
         )
+        .route(
+            "/v1/teams/{team_id}/sso",
+            get(routes::team_sso::get)
+                .put(routes::team_sso::set)
+                .patch(routes::team_sso::change)
+                .delete(routes::team_sso::remove),
+        )
+        .route("/v1/teams/{team_id}/sso/domains", post(routes::team_sso::add_domain))
+        .route("/v1/teams/{team_id}/sso/domains/{domain}", delete(routes::team_sso::remove_domain))
+        .route("/v1/teams/{team_id}/sso/domains/{domain}/check", post(routes::team_sso::check_domain))
         .route(
             "/v1/teams/{team_id}/policy",
             get(routes::team_policy::get_policy)

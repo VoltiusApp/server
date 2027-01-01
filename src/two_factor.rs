@@ -60,7 +60,7 @@ impl SeedCipher {
         seal_bytes(self.0.as_ref()?, seed, b"").map(|sealed| B64.encode(sealed))
     }
 
-    fn open(&self, sealed: &str) -> Option<Vec<u8>> {
+    pub(crate) fn open(&self, sealed: &str) -> Option<Vec<u8>> {
         open_bytes(self.0.as_ref()?, &B64.decode(sealed).ok()?, b"")
     }
 

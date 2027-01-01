@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::auth::AuthUser;
 use crate::enrollment::{
-    audit_request, decide_pending, mint_secret, normalize_domains, notify_join_requests_changed, redeem_for, try_admit,
+    audit_request, decide_pending, mint_secret, Basis, normalize_domains, notify_join_requests_changed, redeem_for, try_admit,
     Guard, RedeemOutcome, RedeemResponse, role_or_default,
 };
 use crate::rate_limit::{
@@ -246,6 +246,7 @@ pub(crate) enum EnrollError {
     Revoked,
     Unavailable,
     DomainMismatch,
+    CompanyJoinOff,
     NoSeat,
     Status(StatusCode),
 }
@@ -272,6 +273,7 @@ impl From<EnrollError> for ApiError {
             EnrollError::Revoked => ApiError::coded(StatusCode::GONE, "ENROLLMENT_REVOKED"),
             EnrollError::Unavailable => ApiError::coded(StatusCode::PAYMENT_REQUIRED, "ENROLLMENT_UNAVAILABLE"),
             EnrollError::DomainMismatch => ApiError::coded(StatusCode::FORBIDDEN, "ENROLLMENT_DOMAIN_MISMATCH"),
+            EnrollError::CompanyJoinOff => ApiError::coded(StatusCode::FORBIDDEN, "COMPANY_JOIN_OFF"),
             EnrollError::NoSeat => StatusCode::PAYMENT_REQUIRED.into(),
             EnrollError::Status(status) => status.into(),
         }
@@ -478,7 +480,7 @@ pub async fn approve(
     .map_err(internal("Failed to read join request"))?
     .ok_or(StatusCode::NOT_FOUND)?;
     require_may_confer_builtin(&pool, team_id, auth.0, role_or_default(role.as_deref())).await?;
-    Ok(Json(try_admit(&pool, &notifier, request_id, Some(auth.0)).await?))
+    Ok(Json(try_admit(&pool, &notifier, request_id, Basis::Admin(auth.0)).await?))
 }
 
 pub async fn deny(
@@ -505,7 +507,7 @@ mod tests {
     use super::*;
     use crate::features::Features;
     use crate::permissions::{PERM_CONNECT, PERM_INVITE_MEMBERS};
-    use crate::enrollment::{try_admit, PendingReason};
+    use crate::enrollment::PendingReason;
     use crate::rate_limit::{EnrollmentPolicyLimiter, EnrollmentRegisterLimiter, RateLimiter, RegisterRateLimiter};
     use crate::sync_notifier::SyncEvent;
     use crate::test_pool_or_skip;
@@ -1984,7 +1986,7 @@ mod tests {
 
         let err = approve_as(&pool, &notifier, manager, team, request).await.unwrap_err();
         assert_eq!(error_code(err), (StatusCode::NOT_FOUND, None));
-        let raced = ApiError::from(try_admit(&pool, &notifier, request, Some(manager)).await.unwrap_err());
+        let raced = ApiError::from(try_admit(&pool, &notifier, request, Basis::Admin(manager)).await.unwrap_err());
         assert_eq!(error_code(raced), (StatusCode::NOT_FOUND, None));
     }
 
@@ -2271,7 +2273,7 @@ mod tests {
 
         let mut gate = pool.begin().await.unwrap();
         sqlx::query("SELECT 1 FROM team_join_requests WHERE id = $1 FOR UPDATE").bind(request).fetch_one(&mut *gate).await.unwrap();
-        let racers = [Some(manager), None].map(|by| {
+        let racers = [Basis::Admin(manager), Basis::Token].map(|by| {
             let (pool, notifier) = (pool.clone(), notifier.clone());
             tokio::spawn(async move { try_admit(&pool, &notifier, request, by).await })
         });
@@ -2304,7 +2306,7 @@ mod tests {
         sqlx::query("UPDATE team_enrollment_tokens SET revoked_at = now() WHERE id = $1").bind(id).execute(&pool).await.unwrap();
         sqlx::query("UPDATE users SET email_proven_at = now() WHERE id = $1").bind(user).execute(&pool).await.unwrap();
 
-        let outcome = try_admit(&pool, &notifier, request, None).await.unwrap();
+        let outcome = try_admit(&pool, &notifier, request, Basis::Token).await.unwrap();
         assert_eq!(outcome, RedeemOutcome::Pending(PendingReason::Approval));
         assert_eq!(membership_count(&pool, team, user).await, 0);
     }
@@ -2415,7 +2417,7 @@ mod tests {
         add_member(&pool, team, user).await;
         let mut rx = notifier.subscribe();
 
-        assert_eq!(try_admit(&pool, &notifier, request, Some(manager)).await.unwrap(), RedeemOutcome::Member);
+        assert_eq!(try_admit(&pool, &notifier, request, Basis::Admin(manager)).await.unwrap(), RedeemOutcome::Member);
 
         assert!(told(&mut rx, &format!("join_requests:{team}")).contains(&manager));
     }

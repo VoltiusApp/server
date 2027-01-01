@@ -34,6 +34,8 @@ pub struct MetaResponse {
     pub external_sign_in: Vec<&'static str>,
     /// What the operator calls the `oidc` provider; null when they left it unnamed.
     pub oidc_name: Option<String>,
+    /// Whether teams can bring their own provider here; absent on servers that predate it.
+    pub company_sign_in: bool,
 }
 
 pub async fn get_meta(
@@ -69,6 +71,7 @@ fn meta_response(
         email_delivery,
         external_sign_in: external.offered(),
         oidc_name: external.oidc_name().map(str::to_string),
+        company_sign_in: external.offers_companies(),
     }
 }
 
