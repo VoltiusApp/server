@@ -1,0 +1,6 @@
+ALTER TABLE team_sso ADD COLUMN required BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE team_sso ADD COLUMN max_age_days INTEGER NOT NULL DEFAULT 1;
+
+-- Down:
+-- ALTER TABLE team_sso DROP COLUMN max_age_days;
+-- ALTER TABLE team_sso DROP COLUMN required;

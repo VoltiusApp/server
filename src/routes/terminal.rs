@@ -566,7 +566,8 @@ pub async fn create_session(
         if body.vault_ids.is_empty() {
             return Err(StatusCode::BAD_REQUEST);
         }
-        if !may_host_in_vaults(&pool, &body.vault_ids, auth.0).await? {
+        let waits_for_company = !crate::team_sso::closed_teams(&pool, auth.0, &body.vault_ids).await?.is_empty();
+        if waits_for_company || !may_host_in_vaults(&pool, &body.vault_ids, auth.0).await? {
             warn!(user_id = %auth.0, "Not allowed to start a terminal session in these vaults");
             return Err(StatusCode::FORBIDDEN);
         }
@@ -903,7 +904,9 @@ async fn listed_sessions(
 async fn visible_sessions(pool: &PgPool, user_id: Uuid) -> Result<Vec<VisibleSessionRow>, StatusCode> {
     let rows = listed_sessions(pool, user_id).await?;
     let mut authz = AuthzCache::new();
-    let mut may_view: std::collections::HashMap<Uuid, bool> = Default::default();
+    let candidates: Vec<Uuid> = rows.iter().flat_map(|row| row.vault_candidate_ids.iter().copied()).collect();
+    let closed = crate::team_sso::closed_teams(pool, user_id, &candidates).await?;
+    let mut may_view: std::collections::HashMap<Uuid, bool> = closed.into_iter().map(|team_id| (team_id, false)).collect();
     let mut kept = Vec::with_capacity(rows.len());
     for row in rows {
         if row.host_user_id != user_id && row.invited_by.is_none() {
@@ -961,6 +964,19 @@ async fn host_hidden_from(
         return Ok(false);
     }
     object_hidden_from(pool, user_id, session_id, connection_object_id, authz).await
+}
+
+/// Every vault the session is shared into waits for this member's company sign-in.
+async fn vaults_closed_to(pool: &PgPool, session_id: Uuid, user_id: Uuid) -> Result<bool, StatusCode> {
+    let vaults: Vec<Uuid> = sqlx::query_scalar("SELECT team_id FROM terminal_session_vaults WHERE session_id = $1")
+        .bind(session_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| {
+            error!(error = %e, "Failed to list a session's vaults");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    Ok(!vaults.is_empty() && crate::team_sso::closed_teams(pool, user_id, &vaults).await?.len() == vaults.len())
 }
 
 /// Without `View` on the shared host in any of the session's vaults.
@@ -1096,7 +1112,10 @@ pub async fn get_my_session_key(
 
     if let Some((wrapped_key, host_public_key, host_user_id, connection_object_id, invited)) = wrapped {
         let object_id = connection_object_id.as_deref();
-        if host_hidden_from(&pool, auth.0, session_id, host_user_id, invited, object_id, &mut AuthzCache::new()).await? {
+        let as_member = host_user_id != auth.0 && !invited;
+        if as_member && vaults_closed_to(&pool, session_id, auth.0).await?
+            || host_hidden_from(&pool, auth.0, session_id, host_user_id, invited, object_id, &mut AuthzCache::new()).await?
+        {
             return Err(StatusCode::NOT_FOUND);
         }
         return Ok(MyKey::Ready(SessionKeyResponse {
@@ -1585,15 +1604,17 @@ struct Admission {
     vault_owner_id: Option<Uuid>,
 }
 
-/// `None` when the session is no longer live.
+/// `None` when the session is no longer live. Only `joining` asks for a fresh company sign-in: running out of it
+/// must not throw anyone out mid-work, and a host passed that check when the session started.
 async fn check_admission(
     pool: &PgPool,
     manager: &TerminalManager,
     session_id: Uuid,
     user_id: Uuid,
     invite_token: Option<&str>,
+    joining: bool,
 ) -> Option<Admission> {
-    let (vault_ids, visibility, allowed_roles, host_user_id, vault_owner_id, cached_removal) = {
+    let (mut vault_ids, visibility, allowed_roles, host_user_id, vault_owner_id, cached_removal) = {
         let sessions = manager.sessions.lock().await;
         let s = sessions.get(&session_id)?;
         (
@@ -1607,6 +1628,12 @@ async fn check_admission(
     };
     let stored_removal = holds_row(pool, "terminal_session_removed", session_id, user_id).await;
     let removed = cached_removal || matches!(stored_removal, Ok(true));
+    if joining && user_id != host_user_id {
+        match crate::team_sso::closed_teams(pool, user_id, &vault_ids).await {
+            Ok(closed) => vault_ids.retain(|id| !closed.contains(id)),
+            Err(_) => vault_ids.clear(),
+        }
+    }
     let authorized = !removed && stored_removal.is_ok() && is_authorized_participant(
         pool,
         session_id,
@@ -1910,7 +1937,7 @@ async fn handle_socket(mut socket: WebSocket, who: SocketIdentity, owner: Sessio
     let access_rx = manager.sessions.lock().await.get(&session_id).map(|s| s.access_changed.subscribe());
     let (Some(mut access_rx), Some(Admission { authorized, host_user_id, vault_owner_id, .. })) = (
         access_rx,
-        check_admission(&pool, &manager, session_id, user_id, invite_token.as_deref()).await,
+        check_admission(&pool, &manager, session_id, user_id, invite_token.as_deref(), true).await,
     ) else {
         warn!(session_id = %session_id, user_id = %user_id, "WS: session not found");
         end_socket(&mut socket, None, Some(CLOSE_GONE)).await;
@@ -2026,7 +2053,7 @@ async fn handle_socket(mut socket: WebSocket, who: SocketIdentity, owner: Sessio
                     }
                     Ok(()) = access_rx.changed() => {
                         let admission =
-                            check_admission(&pool, &manager, session_id, user_id, invite_token.as_deref()).await;
+                            check_admission(&pool, &manager, session_id, user_id, invite_token.as_deref(), false).await;
                         if let Some(Admission { authorized: false, removed, .. }) = admission {
                             info!(session_id = %session_id, user_id = %user_id, removed, "WS participant lost access");
                             end_socket(&mut ws_sender, Some(if removed { REMOVED_FRAME } else { ACCESS_REVOKED_FRAME }), None).await;
@@ -4996,6 +5023,24 @@ mod live_revoke_tests {
         leave_team(&pool, &s.manager, s.team, s.mate).await;
 
         assert_evicted(&mut s.mate_ws).await;
+    }
+
+    #[tokio::test]
+    async fn a_company_sign_in_that_runs_out_keeps_an_open_guest_and_refuses_a_new_one() {
+        let pool = test_pool_or_skip!();
+        let mut s = vault_session_with_joined_mate(&pool).await;
+        sqlx::query("INSERT INTO terminal_session_vaults (session_id, team_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+            .bind(s.session_id).bind(s.team).execute(&pool).await.unwrap();
+
+        crate::test_support::require_company_sign_in(&pool, s.team).await;
+        s.manager.recheck_sessions(Some(s.team)).await;
+
+        assert_still_relayed(&mut s.host_ws, &mut s.mate_ws).await;
+        assert!(try_connect(s.addr, s.session_id, s.mate).await.is_none());
+        assert!(!may_see_session(&pool, s.mate, s.session_id).await);
+        assert!(vaults_closed_to(&pool, s.session_id, s.mate).await.unwrap());
+        assert!(!vaults_closed_to(&pool, s.session_id, s.host).await.unwrap());
+        assert!(try_connect(s.addr, s.session_id, s.host).await.is_some());
     }
 
     async fn assert_session_ended_for_everyone(pool: &PgPool, s: &mut VaultSession) {

@@ -104,7 +104,6 @@ fn enrollment_routes() -> Router<sqlx::PgPool> {
                 .delete(routes::team_enrollment::revoke_token),
         )
         .route("/v1/enrollment/redeem", post(routes::team_enrollment::redeem))
-        .route("/v1/teams/{team_id}/sso/enter", post(routes::team_sso::enter))
         .route("/v1/teams/{team_id}/join-requests", get(routes::team_enrollment::list_requests))
         .route("/v1/teams/{team_id}/join-requests/{request_id}/approve", post(routes::team_enrollment::approve))
         .route("/v1/teams/{team_id}/join-requests/{request_id}/deny", post(routes::team_enrollment::deny))
@@ -533,6 +532,7 @@ async fn main() {
         .layer(middleware::from_fn(rate_limit::invite_rate_limit))
         .layer(Extension(invite_limiter))
         .layer(middleware::from_fn(features::require_team_invites))
+        .layer(middleware::from_fn_with_state(pool.clone(), team_sso::require_company_sign_in))
         .layer(middleware::from_fn_with_state(pool.clone(), auth::auth_middleware))
         .layer(Extension(notifier.clone()));
 
@@ -643,6 +643,7 @@ async fn main() {
                 .patch(routes::team_sso::change)
                 .delete(routes::team_sso::remove),
         )
+        .route("/v1/teams/{team_id}/sso/enter", post(routes::team_sso::enter))
         .route("/v1/teams/{team_id}/sso/domains", post(routes::team_sso::add_domain))
         .route("/v1/teams/{team_id}/sso/domains/{domain}", delete(routes::team_sso::remove_domain))
         .route("/v1/teams/{team_id}/sso/domains/{domain}/check", post(routes::team_sso::check_domain))
@@ -969,6 +970,7 @@ async fn main() {
         .layer(Extension(grant_redeem_limiter))
         .layer(Extension(enrollment_redeem_limiter))
         .layer(Extension(resend_verification_limiter))
+        .layer(middleware::from_fn_with_state(pool.clone(), team_sso::require_company_sign_in))
         .layer(middleware::from_fn_with_state(pool.clone(), auth::auth_middleware))
         .layer(Extension(notifier.clone()))
         .layer(Extension(terminal_manager.clone()))

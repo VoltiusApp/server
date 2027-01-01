@@ -226,6 +226,8 @@ pub struct TeamWithRole {
     pub data_version: i64,
     pub joined_at: chrono::DateTime<chrono::Utc>,
     pub owner_seats: OwnerSeats,
+    /// Null when the team has no provider of its own.
+    pub company_sign_in: Option<crate::team_sso::Standing>,
 }
 
 /// Seats across every team of the owner; `total: None` means unlimited.
@@ -329,6 +331,7 @@ async fn teams_for_user(
                     data_version: row.data_version,
                     joined_at: row.joined_at,
                     owner_seats: OwnerSeats { used: 0, total: None },
+                    company_sign_in: None,
                 });
             }
         }
@@ -342,6 +345,12 @@ async fn teams_for_user(
         for team in &mut teams {
             if let Some(s) = seats.get(&team.owner_id) {
                 team.owner_seats = *s;
+            }
+        }
+        let ids: Vec<Uuid> = teams.iter().map(|t| t.id).collect();
+        for standing in crate::team_sso::standings(pool, user_id, &ids).await? {
+            if let Some(team) = teams.iter_mut().find(|t| t.id == standing.team_id) {
+                team.company_sign_in = Some(standing);
             }
         }
     }
