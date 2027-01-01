@@ -28,7 +28,8 @@ The apps encrypt vault contents before uploading them. The server stores the enc
 - On the hosted service a Business team can bring its own OpenID Connect provider (`src/team_sso.rs`). It may only
   speak for email domains the team proved with a DNS record, and its addresses are reached through
   `src/outside_http.rs`, which refuses private networks. When the team requires it, `require_company_sign_in` refuses the
-  team's routes to members whose last company sign-in is too old; Owners always keep access.
+  team's routes to members whose last company sign-in is too old; Owners always keep access. Shared terminals that are
+  already open keep running.
 - App routes need a valid token. `auth_middleware` checks it, and the handler then checks the team permission. The WebSocket of a shared terminal checks the token itself.
 - `/v1/admin` and `/metrics` need the `ADMIN_SECRET` in the `X-Admin-Key` header. Without `ADMIN_SECRET` on the server, they are switched off.
 

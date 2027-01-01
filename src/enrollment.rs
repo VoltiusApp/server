@@ -172,7 +172,7 @@ pub(crate) async fn decide_pending(
     .await
 }
 
-async fn is_member(conn: &mut PgConnection, team_id: Uuid, user_id: Uuid) -> Result<bool, sqlx::Error> {
+pub(crate) async fn is_member(conn: &mut PgConnection, team_id: Uuid, user_id: Uuid) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM team_members WHERE team_id = $1 AND user_id = $2)")
         .bind(team_id)
         .bind(user_id)

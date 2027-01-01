@@ -187,13 +187,19 @@ pub async fn count_members(pool: &PgPool, team_id: Uuid) -> Result<(i64, i64), s
     .await
 }
 
+pub const SIGN_IN_NEEDED: &str = "COMPANY_SIGN_IN_NEEDED";
+
 const TEAM_ROUTES: &str = "/v1/teams/{team_id}";
 
-/// What the app needs to show the team and to let its member sign in or leave.
+/// What the app needs to show the team and to let its member sign in or leave. The provider's settings check for an
+/// Owner themselves, who is never kept out.
 fn stays_open(method: &Method, route: &str, about_self: bool) -> bool {
-    let read = method.is_safe() && ["/policy", "/members", "/roles"].iter().any(|open| route.starts_with(open));
-    let leave = method == Method::DELETE && route == "/members/{user_id}" && about_self;
-    route.starts_with("/sso") || read || leave
+    match route {
+        "/sso/enter" => true,
+        "/policy" | "/members" | "/members/{user_id}/roles" | "/roles" => method.is_safe(),
+        "/members/{user_id}" => method == Method::DELETE && about_self,
+        _ => false,
+    }
 }
 
 /// Refuses a team's routes to a member who has to sign in with the company first. Every new team route behind
@@ -216,7 +222,7 @@ pub async fn require_company_sign_in(
     }
     let refusal = match closed_teams(&pool, auth.0, &[team_id]).await {
         Ok(closed) if closed.is_empty() => return next.run(req).await,
-        Ok(_) => coded_error(StatusCode::FORBIDDEN, "COMPANY_SIGN_IN_NEEDED"),
+        Ok(_) => coded_error(StatusCode::FORBIDDEN, SIGN_IN_NEEDED),
         Err(status) => status.into_response(),
     };
     drain_body(req).await;

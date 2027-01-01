@@ -5,7 +5,7 @@ use axum::{
     extract::{Request, State},
     http::StatusCode,
     middleware::Next,
-    response::Response,
+    response::{IntoResponse, Response},
     Extension,
 };
 
@@ -39,6 +39,13 @@ impl Features {
             return Ok(());
         }
         Err(crate::routes::ApiError::coded(StatusCode::FORBIDDEN, "REGISTRATION_DISABLED"))
+    }
+
+    pub(crate) fn team_invites_open(&self) -> Result<(), crate::routes::ApiError> {
+        if self.team_invites {
+            return Ok(());
+        }
+        Err(crate::routes::ApiError::coded(StatusCode::FORBIDDEN, "TEAM_INVITES_DISABLED"))
     }
 
     #[cfg(test)]
@@ -80,7 +87,10 @@ pub async fn require_team_invites(
     req: Request,
     next: Next,
 ) -> Response {
-    deny_unless(features.team_invites, "TEAM_INVITES_DISABLED", req, next).await
+    match features.team_invites_open() {
+        Ok(()) => next.run(req).await,
+        Err(refusal) => refusal.into_response(),
+    }
 }
 
 pub async fn require_handle_self_service(

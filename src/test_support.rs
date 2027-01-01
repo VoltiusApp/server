@@ -474,6 +474,15 @@ pub async fn team_audit_count(pool: &PgPool, team: Uuid, action: &str) -> i64 {
         .expect("count team audit events")
 }
 
+/// A provider nobody has signed in with yet, so only the team's owners get in.
+pub async fn require_company_sign_in(pool: &PgPool, team: Uuid) {
+    sqlx::query("INSERT INTO team_sso (team_id, issuer, client_id, client_secret, name, required) VALUES ($1, 'https://id.acme.test', 'client', '', 'Acme', TRUE)")
+        .bind(team)
+        .execute(pool)
+        .await
+        .expect("require the company sign-in");
+}
+
 pub async fn listed_team(pool: &PgPool, team: Uuid, user: Uuid) -> crate::routes::teams::TeamWithRole {
     let axum::Json(teams) = crate::routes::teams::list_teams(
         axum::extract::State(pool.clone()),

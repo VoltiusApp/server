@@ -10,8 +10,9 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::auth::AuthUser;
-use crate::enrollment::{email_domain, join_by_company, mint_secret, normalize_domains, RedeemOutcome, RedeemResponse};
+use crate::enrollment::{email_domain, is_member, join_by_company, mint_secret, normalize_domains, RedeemOutcome, RedeemResponse};
 use crate::external_auth::{self, db_failure, ExternalAuth};
+use crate::features::Features;
 use crate::rate_limit::{check_budget, EnrollmentRedeemRateLimiter};
 use crate::routes::team_grants::validate_public_key;
 use crate::routes::team_policy::announce;
@@ -174,7 +175,8 @@ pub async fn set(
 }
 
 /// What is left out stays as it is.
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChangeSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_join: Option<bool>,
@@ -218,7 +220,7 @@ pub async fn change(
     require_owner(&pool, team_id, auth.0).await?;
     let only_turns_off = body.auto_join != Some(true) && body.required != Some(true) && body.max_age_days.is_none();
     require_granular(&pool, team_id, only_turns_off).await?;
-    if body.max_age_days.is_some_and(|days| !MAX_AGE_DAYS.contains(&days)) {
+    if body == ChangeSettings::default() || body.max_age_days.is_some_and(|days| !MAX_AGE_DAYS.contains(&days)) {
         return Err(StatusCode::BAD_REQUEST.into());
     }
     let mut tx = pool.begin().await.map_err(db_failure)?;
@@ -395,6 +397,7 @@ pub async fn enter(
     Extension(auth): Extension<AuthUser>,
     Extension(notifier): Extension<SyncNotifier>,
     Extension(EnrollmentRedeemRateLimiter(limiter)): Extension<EnrollmentRedeemRateLimiter>,
+    Extension(features): Extension<Features>,
     Path(team_id): Path<Uuid>,
     Json(body): Json<EnterRequest>,
 ) -> Result<Json<RedeemResponse>, ApiError> {
@@ -403,8 +406,17 @@ pub async fn enter(
     if let Some(ticket) = &body.ticket {
         external_auth::confirm_company(&pool, ticket, team_id, auth.0).await?;
     }
+    // The switch stops new people; a member only renews their sign-in here.
+    let mut conn = pool.acquire().await.map_err(db_failure)?;
+    if !is_member(&mut conn, team_id, auth.0).await.map_err(db_failure)? {
+        features.team_invites_open()?;
+    }
+    drop(conn);
     let outcome = join_by_company(&pool, &notifier, team_id, auth.0, body.public_key.as_deref()).await?;
     if outcome == RedeemOutcome::Member {
+        if !team_sso::closed_teams(&pool, auth.0, &[team_id]).await?.is_empty() {
+            return Err(ApiError::coded(StatusCode::FORBIDDEN, team_sso::SIGN_IN_NEEDED));
+        }
         notifier.notify_vault_key_changed(auth.0);
     }
     Ok(Json(RedeemResponse { outcome, team_id }))
@@ -492,10 +504,15 @@ mod tests {
         }
 
         async fn enter(&self, user: Uuid, ticket: Option<String>) -> Result<RedeemOutcome, ApiError> {
+            self.enter_with(Features::open(), user, ticket).await
+        }
+
+        async fn enter_with(&self, features: Features, user: Uuid, ticket: Option<String>) -> Result<RedeemOutcome, ApiError> {
             let limiter = EnrollmentRedeemRateLimiter(crate::rate_limit::RateLimiter::new(100, std::time::Duration::from_secs(60)));
             let body = EnterRequest { ticket, public_key: None };
             let pool = State(self.pool.clone());
-            enter(pool, Extension(AuthUser(user)), Extension(SyncNotifier::new()), Extension(limiter), Path(self.team), Json(body))
+            let (who, notifier) = (Extension(AuthUser(user)), Extension(SyncNotifier::new()));
+            enter(pool, who, notifier, Extension(limiter), Extension(features), Path(self.team), Json(body))
                 .await
                 .map(|entered| entered.0.outcome)
         }
@@ -866,9 +883,46 @@ mod tests {
         assert!(!closed(member).await);
         age_sign_in(&pool, member, 8).await;
         assert!(closed(member).await);
+        assert_eq!(refusal(case.enter(member, None).await).1, Some("COMPANY_SIGN_IN_NEEDED"));
         case.enter(member, Some(ticket(case.sign_in("ada").await))).await.unwrap();
         assert!(!closed(member).await);
         assert_eq!(refusal(case.change(ChangeSettings { max_age_days: Some(30), ..Default::default() }).await).0, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn every_owner_keeps_access_not_only_the_one_who_pays() {
+        let _env = BillingMode::hosted();
+        let pool = test_pool_or_skip!();
+        let case = ready(&pool).await;
+        let second = seed_user(&pool).await;
+        add_member(&pool, case.team, second).await;
+        case.require(true).await.unwrap();
+        assert_eq!(team_sso::closed_teams(&pool, second, &[case.team]).await.unwrap(), [case.team]);
+        grant_builtin_role(&pool, case.team, second, "owner").await;
+        assert!(team_sso::closed_teams(&pool, second, &[case.team]).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn with_team_invites_off_members_still_renew_and_nobody_new_gets_in() {
+        let _env = BillingMode::hosted();
+        let pool = test_pool_or_skip!();
+        let case = ready(&pool).await;
+        let no_invites = Features { team_invites: false, ..Features::open() };
+        let newcomer = case.employee("bob").await;
+        assert_eq!(refusal(case.enter_with(no_invites, newcomer, None).await).1, Some("TEAM_INVITES_DISABLED"));
+        let member = seed_user(&pool).await;
+        add_member(&pool, case.team, member).await;
+        let proof = ticket(case.sign_in("ada").await);
+        assert_eq!(case.enter_with(no_invites, member, Some(proof)).await.unwrap(), RedeemOutcome::Member);
+    }
+
+    #[tokio::test]
+    async fn a_change_that_changes_nothing_is_refused() {
+        let _env = BillingMode::hosted();
+        let pool = test_pool_or_skip!();
+        let case = ready(&pool).await;
+        assert_eq!(refusal(case.change(ChangeSettings::default()).await).0, StatusCode::BAD_REQUEST);
+        assert!(serde_json::from_value::<ChangeSettings>(json!({ "require": true })).is_err());
     }
 
     #[tokio::test]
@@ -932,6 +986,8 @@ mod tests {
             ("DELETE", "/v1/teams/{team_id}/members/{user_id}", format!("/v1/teams/{team}/members/{member}"), StatusCode::OK),
             ("GET", "/v1/teams/{team_id}/members", format!("/v1/teams/{team}/members"), StatusCode::OK),
             ("POST", "/v1/teams/{team_id}/sso/enter", format!("/v1/teams/{team}/sso/enter"), StatusCode::OK),
+            ("GET", "/v1/teams/{team_id}/sso", format!("/v1/teams/{team}/sso"), StatusCode::FORBIDDEN),
+            ("GET", "/v1/teams/{team_id}/members/{user_id}/later", format!("/v1/teams/{team}/members/{member}/later"), StatusCode::FORBIDDEN),
             ("GET", "/v1/teams", "/v1/teams".to_string(), StatusCode::OK),
         ] {
             assert_eq!(answer(method, route, uri).await, expected, "{method} {route}");
