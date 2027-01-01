@@ -266,8 +266,9 @@ pub struct AddDomain {
     pub domain: String,
 }
 
-fn one_domain(domain: String) -> Result<String, StatusCode> {
-    normalize_domains(&[domain]).ok().and_then(|mut domains| domains.pop()).ok_or(StatusCode::BAD_REQUEST)
+fn one_domain(domain: String) -> Result<String, ApiError> {
+    let normalized = normalize_domains(&[domain]).ok().and_then(|mut domains| domains.pop());
+    normalized.ok_or(ApiError::coded(StatusCode::BAD_REQUEST, "COMPANY_DOMAIN_INVALID"))
 }
 
 pub async fn add_domain(
@@ -608,6 +609,12 @@ mod tests {
         assert_eq!(rival.find().await.unwrap().provider, provider_name(rival.team));
         assert_eq!(team_audit_count(&pool, case.team, "team.company_domain_lost").await, 1);
         assert_eq!(team_audit_count(&pool, rival.team, "team.company_domain_lost").await, 0);
+    }
+
+    #[test]
+    fn a_name_that_is_no_domain_is_refused_with_a_reason() {
+        assert_eq!(refusal(one_domain("acme".into())), (StatusCode::BAD_REQUEST, Some("COMPANY_DOMAIN_INVALID")));
+        assert_eq!(one_domain("Acme.example".into()).unwrap(), "acme.example");
     }
 
     #[tokio::test]
