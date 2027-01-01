@@ -241,7 +241,7 @@ pub(crate) async fn redeem_for(
 }
 
 /// Lets in someone their company just vouched for, as long as a seat is free. An admin decides about someone who
-/// left, was removed or was turned down before.
+/// left, was removed or was turned down before, unless they deleted that account since: nothing of it is kept.
 pub(crate) async fn join_by_company(
     pool: &PgPool,
     notifier: &SyncNotifier,

@@ -207,10 +207,12 @@ pub(crate) async fn remove(pool: &PgPool, user_id: Uuid, provider: &str) -> Resu
         .bind(user_id)
         .bind(provider)
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected();
+    let forgotten = team_sso::forget_member(&mut tx, provider, user_id).await?;
     device_approvals::withdraw(&mut tx, user_id).await?;
     tx.commit().await?;
-    Ok(removed.rows_affected() == 1)
+    Ok(removed + forgotten > 0)
 }
 
 pub async fn unlink(
