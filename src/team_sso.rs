@@ -85,6 +85,17 @@ pub async fn record(conn: &mut PgConnection, identity: &Identity, user_id: Uuid)
     Ok(())
 }
 
+/// Takes back what the company said about this account, so its identity can go to another one.
+pub async fn forget_member(conn: &mut PgConnection, provider: &str, user_id: Uuid) -> Result<u64, sqlx::Error> {
+    let Some(team_id) = team_of(provider) else { return Ok(0) };
+    let forgotten = sqlx::query("DELETE FROM team_sso_members WHERE team_id = $1 AND user_id = $2")
+        .bind(team_id)
+        .bind(user_id)
+        .execute(conn)
+        .await?;
+    Ok(forgotten.rows_affected())
+}
+
 /// Ends the sign-ins still under way, which carry what the provider could say when they started.
 pub async fn end_pending(conn: &mut PgConnection, team_id: Uuid) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM external_sign_ins WHERE provider = $1").bind(provider_name(team_id)).execute(conn).await?;
@@ -231,6 +242,21 @@ impl Domain {
     }
 }
 
+/// Tells the owners in their audit log: nobody in the team did this.
+async fn domain_lost(conn: &mut PgConnection, team_id: Uuid, domain: &str) -> Result<(), sqlx::Error> {
+    end_pending(&mut *conn, team_id).await?;
+    sqlx::query(
+        "INSERT INTO audit_logs (team_id, action, source, target_type, target_id, metadata)
+         VALUES ($1, 'team.company_domain_lost', 'system', 'team', $2, jsonb_build_object('domain', $3::text))",
+    )
+    .bind(team_id)
+    .bind(team_id.to_string())
+    .bind(domain)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Marks the domain verified. A team that verified it before loses it once its own record is gone from `records`;
 /// while that record is still there this is a unique violation.
 pub async fn verify(pool: &PgPool, team_id: Uuid, domain: &str, records: &[String]) -> Result<DateTime<Utc>, sqlx::Error> {
@@ -246,7 +272,7 @@ pub async fn verify(pool: &PgPool, team_id: Uuid, domain: &str, records: &[Strin
     .fetch_optional(&mut *tx)
     .await?;
     if let Some(former) = former {
-        end_pending(&mut tx, former).await?;
+        domain_lost(&mut tx, former, domain).await?;
     }
     let verified_at = sqlx::query_scalar(
         "UPDATE team_sso_domains SET verified_at = now(), missing_since = NULL WHERE team_id = $1 AND domain = $2 RETURNING verified_at",
@@ -293,7 +319,7 @@ pub async fn recheck_domains(pool: &PgPool, external: &ExternalAuth) -> Result<(
         .await?;
         if lost == Some(true) {
             info!(team_id = %team_id, domain = %domain.domain, "A company's domain no longer counts: its record is gone");
-            end_pending(&mut tx, team_id).await?;
+            domain_lost(&mut tx, team_id, &domain.domain).await?;
         }
         tx.commit().await?;
     }

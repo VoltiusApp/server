@@ -64,7 +64,7 @@ pub(crate) const AUDIT_ACTOR_JOINS: &str = "LEFT JOIN users u ON u.id = al.actor
      LEFT JOIN team_member_names mn ON mn.team_id = al.team_id AND mn.user_id = al.actor_id";
 
 const AUDIT_ROW_COLUMNS: &str = "al.id, al.team_id, al.vault_id, al.actor_id, \
-     COALESCE(u.handle, '[deleted user]') AS actor_name, mn.name AS actor_member_name, \
+     COALESCE(u.handle, CASE al.source WHEN 'system' THEN 'Voltius' ELSE '[deleted user]' END) AS actor_name, mn.name AS actor_member_name, \
      al.action, al.source, al.target_type, al.target_id, al.target_name, \
      al.metadata, al.ip_address::text AS ip_address, al.created_at";
 

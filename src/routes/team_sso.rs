@@ -589,6 +589,8 @@ mod tests {
         TXT_RECORDS.lock().unwrap().get_mut(&added.record_name).unwrap().retain(|value| *value != added.record_value);
         assert!(rival.check().await.unwrap().verified_at.is_some());
         assert_eq!(rival.find().await.unwrap().provider, provider_name(rival.team));
+        assert_eq!(team_audit_count(&pool, case.team, "team.company_domain_lost").await, 1);
+        assert_eq!(team_audit_count(&pool, rival.team, "team.company_domain_lost").await, 0);
     }
 
     #[tokio::test]
@@ -716,7 +718,9 @@ mod tests {
         recheck().await;
         sqlx::query("UPDATE team_sso_domains SET missing_since = now() - interval '8 days' WHERE team_id = $1").bind(case.team).execute(&pool).await.unwrap();
         let under_way = ticket(case.sign_in("bob").await);
+        assert_eq!(team_audit_count(&pool, case.team, "team.company_domain_lost").await, 0);
         assert_eq!(recheck().await, (false, true));
+        assert_eq!(team_audit_count(&pool, case.team, "team.company_domain_lost").await, 1);
         assert_eq!(refusal(case.find().await).1, Some("COMPANY_NOT_FOUND"));
         let user = seed_user_with_credentials(&pool, Uuid::new_v4(), "key").await;
         assert_eq!(link_to(&pool, user, "key", under_way).await, StatusCode::GONE);
@@ -758,6 +762,23 @@ mod tests {
         drop(conn);
         let second = seed_user_with_credentials(&pool, Uuid::new_v4(), "key").await;
         assert_eq!(link_to(&pool, second, "key", ticket(case.sign_in("ada").await)).await, StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn disconnecting_the_company_frees_its_identity_for_another_account() {
+        let _env = BillingMode::hosted();
+        let pool = test_pool_or_skip!();
+        let case = ready(&pool).await;
+        let company = provider_name(case.team);
+        let linked = case.employee("ada").await;
+        assert!(crate::routes::external_auth::remove(&pool, linked, &company).await.unwrap());
+        assert!(!crate::routes::external_auth::remove(&pool, linked, &company).await.unwrap());
+
+        let confirmed = seed_user(&pool).await;
+        add_member(&pool, case.team, confirmed).await;
+        case.enter(confirmed, Some(ticket(case.sign_in("ada").await))).await.unwrap();
+        assert!(crate::routes::external_auth::remove(&pool, confirmed, &company).await.unwrap());
+        case.employee("ada").await;
     }
 
     #[tokio::test]
