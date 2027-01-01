@@ -401,7 +401,8 @@ mod tests {
     async fn the_operators_provider_is_held_to_its_own_sign_in() {
         let pool = test_pool_or_skip!();
         let external = fake_provider().await;
-        let refused: [(&str, fn(&mut Value)); 6] = [
+        type Change = fn(&mut Value);
+        let refused: [(&str, Change); 6] = [
             ("failed", |c| c["iss"] = json!("https://evil.test")),
             ("failed", |c| c["aud"] = json!("other")),
             ("failed", |c| c["nonce"] = json!("other")),
