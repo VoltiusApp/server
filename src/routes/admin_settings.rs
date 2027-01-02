@@ -461,10 +461,12 @@ mod tests {
         let _env = EnvLockGuard(env_lock());
         clean(&pool).await;
         let admin = admin();
-        let closed = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port().to_string();
+        // Both bound at once, so they cannot be the same port.
+        let [port, other] = [(); 2]
+            .map(|()| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .map(|listener| listener.local_addr().unwrap().port().to_string());
         let cipher = Cipher::for_tests();
         let mut conn = pool.acquire().await.unwrap();
-        let port = closed();
         for (setting, value) in [
             (Setting::EmailProvider, "smtp"),
             (Setting::SmtpHost, "127.0.0.1"),
@@ -478,7 +480,6 @@ mod tests {
         }
         drop(conn);
 
-        let other = closed();
         for moved in [("SMTP_HOST", Some("smtp.attacker.example")), ("SMTP_PORT", Some(other.as_str())), ("SMTP_SECURITY", Some("tls")), ("SMTP_USERNAME", Some("other"))] {
             let refused = save(&pool, cipher.clone(), &admin, &[moved]).await.unwrap_err();
             assert_eq!((refused.code, refused.key), ("SMTP_PASSWORD_REQUIRED", Some("SMTP_PASSWORD")), "{moved:?}");
