@@ -749,6 +749,30 @@ pub async fn link(pool: &PgPool, ticket: &str, user_id: Uuid) -> Result<(), ApiE
     Ok(())
 }
 
+/// Spends the ticket and names the account it may open billing for.
+/// A company's provider can't: the plan is the person's, and the company decides who its provider says they are.
+pub async fn billing_account(pool: &PgPool, ticket: &str) -> Result<Uuid, ApiError> {
+    let mut conn = pool.acquire().await.map_err(db_failure)?;
+    let identity = spend(&mut conn, ticket).await.map_err(refused_ticket)?;
+    if team_sso::team_of(&identity.provider).is_some() {
+        return Err(unavailable());
+    }
+    let found: Option<(Uuid, bool)> = sqlx::query_as(
+        "SELECT u.id, u.is_banned FROM user_external_identities i JOIN users u ON u.id = i.user_id
+         WHERE i.provider = $1 AND i.subject = $2 AND u.deleted_at IS NULL",
+    )
+    .bind(&identity.provider)
+    .bind(&identity.subject)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_failure)?;
+    match found {
+        Some((_, true)) => Err(StatusCode::FORBIDDEN.into()),
+        Some((user_id, false)) => Ok(user_id),
+        None => Err(ApiError::coded(StatusCode::CONFLICT, "EXTERNAL_ACCOUNT_NOT_LINKED")),
+    }
+}
+
 /// Notes a company sign-in for an account that already has a session. It can't open the account later, unlike `link`.
 pub async fn confirm_company(pool: &PgPool, ticket: &str, team_id: Uuid, user_id: Uuid) -> Result<(), ApiError> {
     let mut tx = pool.begin().await.map_err(db_failure)?;

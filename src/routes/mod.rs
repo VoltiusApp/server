@@ -7,6 +7,7 @@ pub mod audit;
 pub mod auth;
 pub mod billing;
 pub mod billing_downgrade;
+pub mod billing_sign_in;
 pub mod billing_upgrade;
 pub mod client_version;
 pub mod device_approvals;

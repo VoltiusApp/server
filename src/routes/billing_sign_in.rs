@@ -1,0 +1,201 @@
+//! Signing in to the web portal with a provider. It proves who someone is without their password or recovery key,
+//! so it opens the billing routes and nothing else.
+
+use axum::{
+    extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Extension, Json,
+};
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+use tracing::{error, info};
+use uuid::Uuid;
+
+use crate::auth::jwt::{create_billing_token, BILLING_LIFETIME, PENDING_BILLING};
+use crate::external_auth;
+use crate::login_sessions::{self, Device};
+use crate::passkeys::Passkeys;
+use crate::routes::auth::{
+    fetch_tier, pending_sign_in, session_db_failure, LoginOutcome, SecondFactorChallenge, TierInfo,
+};
+use crate::two_factor::{self, Refusal, SecondFactorProof, SeedCipher};
+
+#[derive(Deserialize)]
+pub struct SignInRequest {
+    pub ticket: String,
+    #[serde(default)]
+    pub device: Device,
+}
+
+#[derive(Deserialize)]
+pub struct SecondFactorRequest {
+    pub pending_token: String,
+    #[serde(default)]
+    pub device: Device,
+    #[serde(flatten)]
+    pub proof: SecondFactorProof,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BillingSession {
+    pub billing_token: String,
+    pub email: String,
+    pub email_verified: bool,
+    pub tier: String,
+    pub trial_ends_at: Option<i64>,
+}
+
+async fn open_session(pool: &PgPool, user_id: Uuid, tier: TierInfo, device: &Device) -> Result<BillingSession, StatusCode> {
+    let email: String = sqlx::query_scalar("SELECT email FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+        .map_err(session_db_failure(user_id))?;
+    let sid = login_sessions::open_for(pool, user_id, device, BILLING_LIFETIME).await.map_err(session_db_failure(user_id))?;
+    let billing_token = create_billing_token(user_id, tier.token_version, sid).map_err(|err| {
+        error!(error = %err, user_id = %user_id, "Failed to create billing token");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    info!(user_id = %user_id, "Signed in to billing with a provider");
+    Ok(BillingSession {
+        billing_token,
+        email,
+        email_verified: tier.email_verified,
+        tier: tier.tier,
+        trial_ends_at: tier.trial_ends_at,
+    })
+}
+
+pub async fn sign_in(
+    State(pool): State<PgPool>,
+    Extension(cipher): Extension<SeedCipher>,
+    Extension(passkeys): Extension<Passkeys>,
+    Json(body): Json<SignInRequest>,
+) -> Result<LoginOutcome<BillingSession>, Response> {
+    let user_id = external_auth::billing_account(&pool, &body.ticket).await.map_err(IntoResponse::into_response)?;
+    let tier = fetch_tier(&pool, user_id).await.map_err(IntoResponse::into_response)?;
+    let outcome = if two_factor::is_enabled(&pool, user_id).await.map_err(IntoResponse::into_response)? {
+        SecondFactorChallenge::issue(&pool, &cipher, &passkeys, user_id, PENDING_BILLING, tier.token_version)
+            .await
+            .map(LoginOutcome::SecondFactorRequired)
+    } else {
+        open_session(&pool, user_id, tier, &body.device).await.map(LoginOutcome::Session)
+    };
+    outcome.map_err(IntoResponse::into_response)
+}
+
+pub async fn second_factor(
+    State(pool): State<PgPool>,
+    Extension(cipher): Extension<SeedCipher>,
+    Json(body): Json<SecondFactorRequest>,
+) -> Result<Json<BillingSession>, Refusal> {
+    let pending = pending_sign_in(&pool, &body.pending_token, &[PENDING_BILLING]).await?;
+    let context = two_factor::Context::SignIn { pending_token: &body.pending_token };
+    two_factor::verify_in(&pool, &cipher, pending.user_id, &body.proof, context).await?;
+    Ok(Json(open_session(&pool, pending.user_id, pending.tier, &body.device).await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::auth_middleware;
+    use crate::routes::external_auth::tests::{fake_provider, finish_code, link_to, sign_in_at, ticket};
+    use crate::routes::two_factor::tests::{code, enrol, finish, jwt_env, unused_code, AUTH_KEY};
+    use crate::test_pool_or_skip;
+    use crate::test_support::seed_user_with_credentials;
+    use axum::{body::Body, http::Request, middleware::from_fn_with_state, Router};
+    use serde_json::json;
+    use tower::ServiceExt;
+
+    /// A ticket for the person `subject` at the operator's provider.
+    async fn ticket_of(pool: &PgPool, external: &external_auth::ExternalAuth, subject: &str) -> String {
+        let back = sign_in_at(pool, external, "oidc", |claims| claims["sub"] = json!(subject)).await;
+        ticket(finish_code(pool, &back["c"]).await)
+    }
+
+    async fn open(pool: &PgPool, ticket: String) -> Result<LoginOutcome<BillingSession>, Response> {
+        let request = SignInRequest { ticket, device: Device::default() };
+        sign_in(State(pool.clone()), Extension(SeedCipher::for_tests()), Extension(Passkeys::for_tests()), Json(request)).await
+    }
+
+    async fn status(pool: &PgPool, path: &str, token: &str) -> StatusCode {
+        let app = Router::new()
+            .fallback(|| async { "in" })
+            .layer(from_fn_with_state(pool.clone(), auth_middleware));
+        let request = Request::builder().uri(path).header("authorization", format!("Bearer {token}")).body(Body::empty()).unwrap();
+        app.oneshot(request).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn a_linked_provider_opens_billing_and_nothing_else() {
+        let _env = jwt_env();
+        let pool = test_pool_or_skip!();
+        let external = fake_provider().await;
+        let subject = Uuid::new_v4().to_string();
+        let user_id = seed_user_with_credentials(&pool, Uuid::new_v4(), AUTH_KEY).await;
+        let linking = ticket_of(&pool, &external, &subject).await;
+        assert_eq!(link_to(&pool, user_id, AUTH_KEY, linking).await, StatusCode::NO_CONTENT);
+
+        let unused = ticket_of(&pool, &external, &subject).await;
+        let ticket = ticket_of(&pool, &external, &subject).await;
+        let Ok(LoginOutcome::Session(session)) = open(&pool, ticket.clone()).await else { panic!("no session") };
+        assert_eq!(open(&pool, ticket).await.err().unwrap().status(), StatusCode::GONE);
+
+        for path in ["/v1/billing/subscription", "/v1/billing/checkout", "/v1/promos", "/v1/promos/events"] {
+            assert_eq!(status(&pool, path, &session.billing_token).await, StatusCode::OK, "{path}");
+        }
+        for path in ["/v1/auth/me", "/v1/auth/account", "/v1/sync/devices", "/v1/teams", "/v1/billing", "/v1/promosx"] {
+            assert_eq!(status(&pool, path, &session.billing_token).await, StatusCode::UNAUTHORIZED, "{path}");
+        }
+        assert!(crate::auth::authenticate(&pool, &session.billing_token).await.is_err());
+
+        sqlx::query("UPDATE users SET is_banned = TRUE WHERE id = $1").bind(user_id).execute(&pool).await.unwrap();
+        assert_eq!(status(&pool, "/v1/billing/subscription", &session.billing_token).await, StatusCode::FORBIDDEN);
+        assert_eq!(open(&pool, unused).await.err().unwrap().status(), StatusCode::FORBIDDEN);
+
+        sqlx::query("UPDATE users SET is_banned = FALSE, token_version = token_version + 1 WHERE id = $1").bind(user_id).execute(&pool).await.unwrap();
+        assert_eq!(status(&pool, "/v1/billing/subscription", &session.billing_token).await, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn an_account_that_is_not_linked_stays_closed() {
+        let _env = jwt_env();
+        let pool = test_pool_or_skip!();
+        let external = fake_provider().await;
+        let ticket = ticket_of(&pool, &external, &Uuid::new_v4().to_string()).await;
+        assert_eq!(open(&pool, ticket).await.err().unwrap().status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn the_second_factor_is_asked_and_its_pending_token_never_opens_a_full_session() {
+        let _env = jwt_env();
+        let pool = test_pool_or_skip!();
+        let external = fake_provider().await;
+        let subject = Uuid::new_v4().to_string();
+        let user = enrol(&pool).await;
+        sqlx::query("INSERT INTO user_external_identities (user_id, provider, subject, email) VALUES ($1, 'oidc', $2, 'a@ext.test')")
+            .bind(user.uid)
+            .bind(format!("{} {subject}", external.oidc_issuer().unwrap()))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let ticket = ticket_of(&pool, &external, &subject).await;
+        let Ok(LoginOutcome::SecondFactorRequired(challenge)) = open(&pool, ticket).await else {
+            panic!("billing was opened without the second factor")
+        };
+        let pending = &challenge.pending_token;
+        assert_eq!(status(&pool, "/v1/billing/subscription", pending).await, StatusCode::UNAUTHORIZED);
+        assert!(finish(&pool, pending, code(&unused_code(&pool, &user).await)).await.is_err());
+
+        let confirm = |proof| {
+            let request = SecondFactorRequest { pending_token: pending.clone(), device: Device::default(), proof };
+            second_factor(State(pool.clone()), Extension(SeedCipher::for_tests()), Json(request))
+        };
+        assert!(matches!(confirm(SecondFactorProof::default()).await, Err(Refusal::Required)));
+        assert!(matches!(confirm(code("000000")).await, Err(Refusal::Invalid)));
+        let Json(session) = confirm(code(&unused_code(&pool, &user).await)).await.expect("signed in");
+        assert_eq!(status(&pool, "/v1/billing/subscription", &session.billing_token).await, StatusCode::OK);
+    }
+}

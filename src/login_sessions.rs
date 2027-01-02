@@ -48,6 +48,10 @@ pub struct SessionInfo {
 
 /// Opens a session at the user's current token version, dropping the user's dead rows on the way.
 pub async fn open(pool: &PgPool, user_id: Uuid, device: &Device) -> Result<Uuid, sqlx::Error> {
+    open_for(pool, user_id, device, LIFETIME).await
+}
+
+pub async fn open_for(pool: &PgPool, user_id: Uuid, device: &Device, lifetime: Duration) -> Result<Uuid, sqlx::Error> {
     sqlx::query(&format!(
         "DELETE FROM login_sessions s WHERE s.user_id = $1 AND NOT ({LIVE})"
     ))
@@ -56,14 +60,14 @@ pub async fn open(pool: &PgPool, user_id: Uuid, device: &Device) -> Result<Uuid,
     .await?;
     sqlx::query_scalar(
         "INSERT INTO login_sessions (user_id, token_version, device_name, platform, client, expires_at)
-         SELECT id, token_version, $2, $3, $4, now() + make_interval(days => $5) FROM users WHERE id = $1
+         SELECT id, token_version, $2, $3, $4, now() + make_interval(secs => $5) FROM users WHERE id = $1
          RETURNING id",
     )
     .bind(user_id)
     .bind(label(&device.name, 64))
     .bind(label(&device.platform, 32))
     .bind(label(&device.client, 16))
-    .bind(LIFETIME.num_days() as i32)
+    .bind(lifetime.num_seconds() as f64)
     .fetch_one(pool)
     .await
 }

@@ -91,7 +91,7 @@ pub fn create_access_token(
         sub: user_id,
         iat: now.timestamp(),
         exp: (now + Duration::hours(1)).timestamp(),
-        kind: "access".to_string(),
+        kind: ACCESS.to_string(),
         tier: plan.tier,
         trial_ends_at,
         trial_used,
@@ -107,7 +107,12 @@ pub fn create_access_token(
     sign(&claims)
 }
 
+pub const ACCESS: &str = "access";
 pub const PENDING_SECOND_FACTOR: &str = "2fa_pending";
+/// Opens the billing routes only: what a provider sign-in without the password or recovery key is worth.
+pub const BILLING: &str = "billing";
+pub const PENDING_BILLING: &str = "billing_2fa_pending";
+pub const BILLING_LIFETIME: Duration = Duration::hours(1);
 
 // Refresh and pending tokens carry no tier: it is re-read from the database when they are used.
 fn bare_token(
@@ -147,23 +152,33 @@ pub fn create_refresh_token(
     bare_token(user_id, "refresh", crate::login_sessions::LIFETIME, token_version, None, sid)
 }
 
+/// `kind` is `PENDING_SECOND_FACTOR` or `PENDING_BILLING`: what the second factor will open.
 pub fn create_pending_token(
     user_id: Uuid,
+    kind: &str,
     token_version: i32,
 ) -> Result<String, jsonwebtoken::errors::Error> {
-    bare_token(user_id, PENDING_SECOND_FACTOR, Duration::minutes(5), token_version, Some(Uuid::new_v4()), None)
+    bare_token(user_id, kind, Duration::minutes(5), token_version, Some(Uuid::new_v4()), None)
+}
+
+pub fn create_billing_token(user_id: Uuid, token_version: i32, sid: Uuid) -> Result<String, jsonwebtoken::errors::Error> {
+    bare_token(user_id, BILLING, BILLING_LIFETIME, token_version, None, Some(sid))
 }
 
 pub fn validate_token(
     token: &str,
     expected_kind: &str,
 ) -> Result<Claims, jsonwebtoken::errors::Error> {
+    validate_token_of(token, &[expected_kind])
+}
+
+pub fn validate_token_of(token: &str, expected_kinds: &[&str]) -> Result<Claims, jsonwebtoken::errors::Error> {
     let data = decode::<Claims>(
         token,
         &DecodingKey::from_secret(&secret())?,
         &Validation::default(),
     )?;
-    if data.claims.kind != expected_kind {
+    if !expected_kinds.contains(&data.claims.kind.as_str()) {
         return Err(jsonwebtoken::errors::Error::from(
             jsonwebtoken::errors::ErrorKind::InvalidToken,
         ));
@@ -253,7 +268,7 @@ pub(crate) mod tests {
         let _guard = crate::test_support::env_lock();
         crate::test_support::set_jwt_secret();
 
-        let token = create_pending_token(Uuid::new_v4(), 3).unwrap();
+        let token = create_pending_token(Uuid::new_v4(), PENDING_SECOND_FACTOR, 3).unwrap();
 
         assert_eq!(validate_token(&token, PENDING_SECOND_FACTOR).unwrap().ver, 3);
         assert!(validate_token(&token, "access").is_err());
@@ -266,7 +281,8 @@ pub(crate) mod tests {
         crate::test_support::set_jwt_secret();
         let user = Uuid::new_v4();
 
-        assert_ne!(create_pending_token(user, 3).unwrap(), create_pending_token(user, 3).unwrap());
+        let pending = || create_pending_token(user, PENDING_SECOND_FACTOR, 3).unwrap();
+        assert_ne!(pending(), pending());
     }
 
     #[test]

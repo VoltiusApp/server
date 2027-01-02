@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::auth::{
     jwt::{
         create_access_token, create_pending_token, create_refresh_token, unverified_subject,
-        validate_token, PlanClaims, SeatTeamClaim, PENDING_SECOND_FACTOR,
+        validate_token, validate_token_of, PlanClaims, SeatTeamClaim, PENDING_SECOND_FACTOR,
     },
     password::{hash_auth_key, verify_auth_key},
     AuthUser, CurrentSession,
@@ -49,15 +49,15 @@ impl SeatTeam {
     }
 }
 
-struct TierInfo {
-    tier: String,
+pub(crate) struct TierInfo {
+    pub(crate) tier: String,
     billing_tier: String,
     seat_team: Option<SeatTeam>,
-    trial_ends_at: Option<i64>,
+    pub(crate) trial_ends_at: Option<i64>,
     trial_used: bool,
     is_banned: bool,
-    email_verified: bool,
-    token_version: i32,
+    pub(crate) email_verified: bool,
+    pub(crate) token_version: i32,
 }
 
 fn access_token_for(user_id: Uuid, tier: &TierInfo, sid: Option<Uuid>) -> Result<String, StatusCode> {
@@ -95,7 +95,7 @@ fn issue_session(user_id: Uuid, tier: &TierInfo, sid: Uuid) -> Result<(String, S
     Ok((access_token_for(user_id, tier, Some(sid))?, refresh_token_for(user_id, tier, sid)?))
 }
 
-fn session_db_failure(user_id: Uuid) -> impl FnOnce(sqlx::Error) -> StatusCode {
+pub(crate) fn session_db_failure(user_id: Uuid) -> impl FnOnce(sqlx::Error) -> StatusCode {
     move |e| {
         error!(error = %e, user_id = %user_id, "Login session query failed");
         StatusCode::INTERNAL_SERVER_ERROR
@@ -217,7 +217,7 @@ pub(crate) async fn require_auth_key(pool: &PgPool, user_id: Uuid, auth_key: &st
     }
 }
 
-async fn fetch_tier(pool: &PgPool, user_id: Uuid) -> Result<TierInfo, StatusCode> {
+pub(crate) async fn fetch_tier(pool: &PgPool, user_id: Uuid) -> Result<TierInfo, StatusCode> {
     let row = sqlx::query_as::<_, (String, Option<DateTime<Utc>>, bool, bool, bool, bool, Option<String>, Option<DateTime<Utc>>, i32)>(
         "SELECT subscription_tier, trial_ends_at, trial_used, is_banned, email_verified, admin_override, billing_subscription_id, deleted_at, token_version FROM users WHERE id = $1",
     )
@@ -766,12 +766,12 @@ pub struct SecondFactorChallenge {
     pub methods: Vec<&'static str>,
 }
 
-pub enum LoginOutcome {
-    Session(AuthResponse),
+pub enum LoginOutcome<S = AuthResponse> {
+    Session(S),
     SecondFactorRequired(SecondFactorChallenge),
 }
 
-impl IntoResponse for LoginOutcome {
+impl<S: Serialize> IntoResponse for LoginOutcome<S> {
     fn into_response(self) -> Response {
         match self {
             LoginOutcome::Session(session) => Json(session).into_response(),
@@ -780,6 +780,28 @@ impl IntoResponse for LoginOutcome {
                 (StatusCode::PRECONDITION_REQUIRED, Json(challenge)).into_response()
             }
         }
+    }
+}
+
+impl SecondFactorChallenge {
+    /// `kind` is the pending token's: what the second factor will open.
+    pub(crate) async fn issue(
+        pool: &PgPool,
+        cipher: &SeedCipher,
+        passkeys: &Passkeys,
+        user_id: Uuid,
+        kind: &str,
+        token_version: i32,
+    ) -> Result<Self, StatusCode> {
+        let pending_token = create_pending_token(user_id, kind, token_version).map_err(|err| {
+            error!(error = %err, user_id = %user_id, "Failed to create pending token");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+        info!(user_id = %user_id, kind, "Login awaiting second factor");
+        let methods = two_factor::methods(pool, cipher, passkeys, user_id)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        Ok(Self { error: "TWO_FACTOR_REQUIRED", pending_token, methods })
     }
 }
 
@@ -824,18 +846,9 @@ pub async fn login(
     let tier = fetch_tier(&pool, user_id).await?;
 
     if two_factor_enabled {
-        let pending_token = create_pending_token(user_id, tier.token_version).map_err(|err| {
-            error!(error = %err, user_id = %user_id, "Failed to create pending token");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-        info!(user_id = %user_id, "Login awaiting second factor");
-        return Ok(LoginOutcome::SecondFactorRequired(SecondFactorChallenge {
-            error: "TWO_FACTOR_REQUIRED",
-            pending_token,
-            methods: two_factor::methods(&pool, &cipher, &passkeys, user_id)
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        }));
+        return SecondFactorChallenge::issue(&pool, &cipher, &passkeys, user_id, PENDING_SECOND_FACTOR, tier.token_version)
+            .await
+            .map(LoginOutcome::SecondFactorRequired);
     }
 
     info!(user_id = %user_id, tier = %tier.tier, "User logged in");
@@ -857,13 +870,13 @@ pub struct SecondFactorLoginRequest {
 
 pub struct PendingSignIn {
     pub user_id: Uuid,
-    tier: TierInfo,
+    pub(crate) tier: TierInfo,
     wrapped_user_secrets: Option<String>,
 }
 
-/// The account a pending token still stands for: password accepted, second factor owed.
-pub async fn pending_sign_in(pool: &PgPool, pending_token: &str) -> Result<PendingSignIn, Refusal> {
-    let claims = validate_token(pending_token, PENDING_SECOND_FACTOR).map_err(|_| {
+/// The account a pending token of one of `kinds` still stands for: first step accepted, second factor owed.
+pub async fn pending_sign_in(pool: &PgPool, pending_token: &str, kinds: &[&str]) -> Result<PendingSignIn, Refusal> {
+    let claims = validate_token_of(pending_token, kinds).map_err(|_| {
         warn!("Second factor login failed: invalid pending token");
         StatusCode::UNAUTHORIZED
     })?;
@@ -894,7 +907,8 @@ pub async fn login_second_factor(
     axum::Extension(cipher): axum::Extension<SeedCipher>,
     Json(body): Json<SecondFactorLoginRequest>,
 ) -> Result<Json<AuthResponse>, Refusal> {
-    let PendingSignIn { user_id, tier, wrapped_user_secrets } = pending_sign_in(&pool, &body.pending_token).await?;
+    let PendingSignIn { user_id, tier, wrapped_user_secrets } =
+        pending_sign_in(&pool, &body.pending_token, &[PENDING_SECOND_FACTOR]).await?;
     let context = two_factor::Context::SignIn { pending_token: &body.pending_token };
     two_factor::verify_in(&pool, &cipher, user_id, &body.proof, context).await?;
 

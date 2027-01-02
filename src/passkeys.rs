@@ -55,6 +55,11 @@ pub enum ReturnTo {
         #[serde(default)]
         state: String,
     },
+    /// The web portal's sign-in page. Only for a provider sign-in: a passkey there stays `Inline`.
+    Portal {
+        #[serde(default)]
+        state: String,
+    },
 }
 
 pub enum Ceremony {
@@ -172,7 +177,7 @@ impl ReturnTo {
     pub(crate) fn acceptable(&self) -> bool {
         let (port, state) = match self {
             ReturnTo::Inline => return true,
-            ReturnTo::App { state } => (None, state),
+            ReturnTo::App { state } | ReturnTo::Portal { state } => (None, state),
             ReturnTo::Loopback { port, state } => (Some(*port), state),
         };
         port.is_none_or(|port| port >= LOWEST_LOOPBACK_PORT)
@@ -186,6 +191,7 @@ impl ReturnTo {
             ReturnTo::Inline => return None,
             ReturnTo::App { state } => (format!("voltius://{path}"), state),
             ReturnTo::Loopback { port, state } => (format!("http://127.0.0.1:{port}/{path}"), state),
+            ReturnTo::Portal { state } => (format!("{}/signin", crate::email::app_url().trim_end_matches('/')), state),
         };
         let state = if state.is_empty() { String::new() } else { format!("&s={state}") };
         Some(format!("{target}?{query}{state}"))
@@ -234,7 +240,7 @@ impl Passkeys {
         return_to: ReturnTo,
     ) -> Result<Handle, Refusal> {
         let party = self.party()?;
-        if !return_to.acceptable() {
+        if matches!(return_to, ReturnTo::Portal { .. }) || !return_to.acceptable() {
             return Err(StatusCode::BAD_REQUEST.into());
         }
         let mut conn = pool.acquire().await.map_err(db_failure)?;
@@ -502,6 +508,8 @@ mod tests {
         assert_eq!(loopback, ReturnTo::Loopback { port: 49152, state: String::new() });
         let loopback = loopback.deliver("c0de".into());
         assert_eq!((loopback.code, loopback.redirect.as_deref()), (None, Some("http://127.0.0.1:49152/passkey?c=c0de")));
+        let portal = ReturnTo::Portal { state: "n0nce".into() }.redirect("external", "c=c0de").unwrap();
+        assert!(portal.ends_with("/signin?c=c0de&s=n0nce") && portal.starts_with("http"));
     }
 
     #[test]
@@ -512,6 +520,7 @@ mod tests {
         assert!(!loopback(49152, "a&c=other").acceptable());
         assert!(!ReturnTo::App { state: "x".repeat(MAX_STATE_CHARS + 1) }.acceptable());
         assert!(ReturnTo::Inline.acceptable());
+        assert!(!ReturnTo::Portal { state: "a&c=other".into() }.acceptable());
     }
 
     #[test]

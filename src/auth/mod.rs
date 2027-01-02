@@ -36,7 +36,20 @@ pub struct CurrentSession(pub Option<Uuid>);
 /// Decodes an access token and refuses one whose login session has ended or whose account is deleted.
 /// `is_banned` is replaced by the live value: the claim is only as fresh as the token.
 pub async fn authenticate(pool: &PgPool, token: &str) -> Result<Claims, StatusCode> {
-    let mut claims = jwt::validate_token(token, "access").map_err(|_| StatusCode::UNAUTHORIZED)?;
+    authenticate_as(pool, token, &[jwt::ACCESS]).await
+}
+
+/// The token kinds a route takes. A billing token opens nothing outside these paths.
+fn accepted_kinds(path: &str) -> &'static [&'static str] {
+    if path.starts_with("/v1/billing/") || path == "/v1/promos" || path == "/v1/promos/events" {
+        &[jwt::ACCESS, jwt::BILLING]
+    } else {
+        &[jwt::ACCESS]
+    }
+}
+
+async fn authenticate_as(pool: &PgPool, token: &str, kinds: &[&str]) -> Result<Claims, StatusCode> {
+    let mut claims = jwt::validate_token_of(token, kinds).map_err(|_| StatusCode::UNAUTHORIZED)?;
     let standing = crate::login_sessions::standing(pool, claims.sub, claims.sid).await.map_err(|e| {
         error!(error = %e, user_id = %claims.sub, "Failed to check login session");
         StatusCode::SERVICE_UNAVAILABLE
@@ -68,7 +81,7 @@ pub async fn auth_middleware(State(pool): State<PgPool>, mut req: Request, next:
         return Err(refuse(req, StatusCode::UNAUTHORIZED).await);
     };
 
-    let claims = match authenticate(&pool, token).await {
+    let claims = match authenticate_as(&pool, token, accepted_kinds(&path)).await {
         Ok(claims) => claims,
         Err(status) => {
             warn!(path = %path, %status, "Unauthorized request with invalid or ended access token");
