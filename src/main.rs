@@ -444,6 +444,9 @@ async fn main() {
                 if let Err(e) = team_sso::recheck_domains(&pool, &external).await {
                     tracing::error!(error = %e, "Company domain check failed");
                 }
+                if let Err(e) = team_sso::send_owed_warnings(&pool).await {
+                    tracing::error!(error = %e, "Company domain warnings failed");
+                }
             }
         });
     }
