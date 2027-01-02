@@ -338,7 +338,7 @@ pub async fn check_domain(
             (asked.verified_at, asked.missing_since) = (Some(verified), None);
             if taken_over {
                 let pool = pool.clone();
-                // Under the job's lock, so the two never send the same warning. If the job runs now, it sends this one.
+                // Under the job's lock, so the two never send the same warning. If the job runs now, this one may wait for its next run.
                 tokio::spawn(async move {
                     jobs::exclusive(&pool, jobs::Job::CompanyDomains, || async {
                         if let Err(e) = team_sso::send_owed_warnings(&pool).await {
