@@ -187,6 +187,8 @@ impl SecondFactorProof {
 #[derive(Clone, Copy)]
 pub enum Context<'a> {
     SignIn { pending_token: &'a str },
+    /// A provider alone got here, so wrong codes count apart and never lock the owner's own sign-in.
+    Billing { pending_token: &'a str },
     StepUp,
     Enrolment,
 }
@@ -310,11 +312,15 @@ pub async fn verify_at(
     if proof.is_empty() {
         return Err(Refusal::Required);
     }
+    let (failed_attempts, locked_until) = match context {
+        Context::Billing { .. } => ("billing_failed_attempts", "billing_locked_until"),
+        Context::SignIn { .. } | Context::StepUp | Context::Enrolment => ("totp_failed_attempts", "totp_locked_until"),
+    };
     let mut tx = pool.begin().await.map_err(db_failure)?;
-    let (sealed, last_step, locked, totp_enabled): (Option<String>, Option<i64>, bool, bool) = sqlx::query_as(
-        "SELECT totp_secret, totp_last_step, COALESCE(totp_locked_until > now(), FALSE), totp_enabled_at IS NOT NULL
+    let (sealed, last_step, locked, totp_enabled): (Option<String>, Option<i64>, bool, bool) = sqlx::query_as(&format!(
+        "SELECT totp_secret, totp_last_step, COALESCE({locked_until} > now(), FALSE), totp_enabled_at IS NOT NULL
          FROM users WHERE id = $1 FOR UPDATE",
-    )
+    ))
     .bind(user_id)
     .fetch_one(&mut *tx)
     .await
@@ -347,7 +353,7 @@ pub async fn verify_at(
         }
     } else if let Some(passkey_code) = &proof.passkey_code {
         let pending_token = match context {
-            Context::SignIn { pending_token } => Some(pending_token),
+            Context::SignIn { pending_token } | Context::Billing { pending_token } => Some(pending_token),
             Context::StepUp | Context::Enrolment => None,
         };
         passkeys::spend_code(&mut tx, user_id, passkey_code, pending_token)
@@ -360,7 +366,7 @@ pub async fn verify_at(
 
     let outcome = match accepted_step {
         Some(step) => {
-            sqlx::query("UPDATE users SET totp_failed_attempts = 0, totp_last_step = $2 WHERE id = $1")
+            sqlx::query(&format!("UPDATE users SET {failed_attempts} = 0, totp_last_step = $2 WHERE id = $1"))
                 .bind(user_id)
                 .bind(step)
                 .execute(&mut *tx)
@@ -369,14 +375,14 @@ pub async fn verify_at(
             Ok(())
         }
         None => {
-            sqlx::query(
+            sqlx::query(&format!(
                 "UPDATE users SET
-                   totp_locked_until = CASE WHEN totp_failed_attempts + 1 >= $2
-                     THEN now() + make_interval(mins => $3) ELSE totp_locked_until END,
-                   totp_failed_attempts = CASE WHEN totp_failed_attempts + 1 >= $2
-                     THEN 0 ELSE totp_failed_attempts + 1 END
+                   {locked_until} = CASE WHEN {failed_attempts} + 1 >= $2
+                     THEN now() + make_interval(mins => $3) ELSE {locked_until} END,
+                   {failed_attempts} = CASE WHEN {failed_attempts} + 1 >= $2
+                     THEN 0 ELSE {failed_attempts} + 1 END
                  WHERE id = $1",
-            )
+            ))
             .bind(user_id)
             .bind(MAX_FAILED_ATTEMPTS)
             .bind(LOCK_MINUTES)

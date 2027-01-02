@@ -7,6 +7,7 @@ use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::auth::jwt::{PENDING_BILLING, PENDING_SECOND_FACTOR};
 use crate::auth::{AuthUser, CurrentSession};
 use crate::passkeys::{self, Begun, Ceremony, Finished, Handle, PasskeyInfo, Passkeys, ReturnTo};
 use crate::routes::auth::{pending_sign_in, require_auth_key};
@@ -25,7 +26,7 @@ pub async fn sign_in(
     Extension(passkeys): Extension<Passkeys>,
     Json(body): Json<SignInRequest>,
 ) -> Result<Json<Handle>, Refusal> {
-    let user_id = pending_sign_in(&pool, &body.pending_token).await?.user_id;
+    let user_id = pending_sign_in(&pool, &body.pending_token, &[PENDING_SECOND_FACTOR, PENDING_BILLING]).await?.user_id;
     let ceremony = Ceremony::SignIn { pending_token: body.pending_token };
     passkeys.open(&pool, user_id, ceremony, body.return_to).await.map(Json)
 }

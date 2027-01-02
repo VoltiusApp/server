@@ -49,8 +49,8 @@ pub async fn callback(
     Query(answer): Query<Callback>,
 ) -> Response {
     let page = match external.callback(&pool, answer).await {
-        Ok(target) if target.starts_with("http://127.0.0.1:") => Redirect::to(&target).into_response(),
-        Ok(target) => Html(open_app_page(&target)).into_response(),
+        Ok(target) if target.starts_with("voltius://") => Html(open_app_page(&target)).into_response(),
+        Ok(target) => Redirect::to(&target).into_response(),
         Err(ApiError(status, _)) => {
             (status, Html(page("This sign-in has expired. Go back to Voltius and try again."))).into_response()
         }

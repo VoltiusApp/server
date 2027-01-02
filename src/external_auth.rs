@@ -391,7 +391,8 @@ impl ExternalAuth {
     ) -> Result<String, ApiError> {
         let (inner, provider) = self.provider(pool, provider).await.map_err(db_failure)?.ok_or_else(unavailable)?;
         let hashed = app_secret_hash.len() == 64 && app_secret_hash.bytes().all(|b| b.is_ascii_hexdigit());
-        if !hashed || return_to == ReturnTo::Inline || !return_to.acceptable() {
+        let no_portal = matches!(return_to, ReturnTo::Portal { .. }) && self_host::is_self_hosted();
+        if !hashed || no_portal || return_to == ReturnTo::Inline || !return_to.acceptable() {
             return Err(StatusCode::BAD_REQUEST.into());
         }
         let endpoints = inner.endpoints(&provider).await.map_err(unreachable_provider)?;
@@ -747,6 +748,30 @@ pub async fn link(pool: &PgPool, ticket: &str, user_id: Uuid) -> Result<(), ApiE
     tx.commit().await.map_err(db_failure)?;
     info!(user_id = %user_id, "Linked a sign-in provider");
     Ok(())
+}
+
+/// Spends the ticket and names the account it may open billing for, with the linked identity that proves it.
+/// A company's provider can't: the plan is the person's, and the company decides who its provider says they are.
+pub async fn billing_account(pool: &PgPool, ticket: &str) -> Result<(Uuid, Uuid), ApiError> {
+    let mut conn = pool.acquire().await.map_err(db_failure)?;
+    let identity = spend(&mut conn, ticket).await.map_err(refused_ticket)?;
+    if team_sso::team_of(&identity.provider).is_some() {
+        return Err(unavailable());
+    }
+    let found: Option<(Uuid, Uuid, bool)> = sqlx::query_as(
+        "SELECT u.id, i.id, u.is_banned FROM user_external_identities i JOIN users u ON u.id = i.user_id
+         WHERE i.provider = $1 AND i.subject = $2 AND u.deleted_at IS NULL",
+    )
+    .bind(&identity.provider)
+    .bind(&identity.subject)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_failure)?;
+    match found {
+        Some((_, _, true)) => Err(StatusCode::FORBIDDEN.into()),
+        Some((user_id, identity, false)) => Ok((user_id, identity)),
+        None => Err(ApiError::coded(StatusCode::CONFLICT, "EXTERNAL_ACCOUNT_NOT_LINKED")),
+    }
 }
 
 /// Notes a company sign-in for an account that already has a session. It can't open the account later, unlike `link`.

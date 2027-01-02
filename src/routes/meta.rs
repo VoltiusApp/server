@@ -32,6 +32,8 @@ pub struct MetaResponse {
     pub email_delivery: bool,
     /// Providers people can sign in with here, in display order; absent on servers that predate it.
     pub external_sign_in: Vec<&'static str>,
+    /// Whether those providers also open the web portal, for billing only; absent on servers that predate it.
+    pub portal_sign_in: bool,
     /// What the operator calls the `oidc` provider; null when they left it unnamed.
     pub oidc_name: Option<String>,
     /// Whether teams can bring their own provider here; absent on servers that predate it.
@@ -70,6 +72,7 @@ fn meta_response(
         permission_preview: true,
         email_delivery,
         external_sign_in: external.offered(),
+        portal_sign_in: !self_hosted && !external.offered().is_empty(),
         oidc_name: external.oidc_name().map(str::to_string),
         company_sign_in: external.offers_companies(),
     }

@@ -501,6 +501,7 @@ async fn main() {
         .route("/v1/auth/external/start", post(routes::external_auth::start))
         .route("/v1/auth/external/callback", get(routes::external_auth::callback))
         .route("/v1/auth/external/finish", post(routes::external_auth::finish))
+        .merge(routes::billing_sign_in::routes())
         .route("/v1/auth/external/approvals", post(routes::device_approvals::open))
         .route("/v1/auth/external/approvals/{id}/wait", post(routes::device_approvals::wait))
         .route("/v1/auth/external/approvals/{id}/reveal", post(routes::device_approvals::reveal))
