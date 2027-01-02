@@ -421,6 +421,41 @@ pub async fn send_password_changed_email(
     send(to, "Your Voltius master password was changed", html, text).await
 }
 
+pub enum DomainWarning {
+    Missing { record_name: String, record_value: String, until: chrono::DateTime<chrono::Utc> },
+    Lost,
+}
+
+/// To an owner of a team whose company sign-in depends on `domain`.
+pub async fn send_company_domain_email(to: &str, team_name: &str, domain: &str, warning: &DomainWarning) -> SendResult {
+    let (subject, title, paragraphs) = match warning {
+        DomainWarning::Missing { record_name, record_value, until } => (
+            format!("The DNS record for {domain} is missing"),
+            "A DNS record is missing",
+            vec![
+                format!("Voltius can't find the DNS record that proves {team_name} runs {domain}. Add it back before {}, or company sign-in stops for addresses at {domain}.", until.format("%Y-%m-%d")),
+                format!("TXT record: {record_name}"),
+                format!("Value: {record_value}"),
+                "If the team requires company sign-in, members who can't sign in lose access to its vaults. Owners keep theirs.".into(),
+                "If you gave up this domain on purpose, remove it in the app, under Team members > Security.".into(),
+            ],
+        ),
+        DomainWarning::Lost => (
+            format!("Company sign-in stopped for {domain}"),
+            "Company sign-in stopped for a domain",
+            vec![
+                format!("{domain} no longer counts as a domain of {team_name}, because its DNS record is gone. Nobody can use company sign-in with an address at {domain}."),
+                "If the team requires company sign-in, members who can't sign in lose access to its vaults. Owners keep theirs.".into(),
+                "To turn it back on, add the DNS record again, then check the domain in the app, under Team members > Security.".into(),
+            ],
+        ),
+    };
+    let body: String = paragraphs.iter().map(|p| format!(r#"<p style="margin:0 0 14px;">{}</p>"#, escape_html(p))).collect();
+    let footer = format!("You get this email because you are an owner of {team_name}.");
+    let html = branded_email_html(&paragraphs[0], "Company sign-in", title, &body, "Open Voltius", &app_url(), &footer);
+    send(to, &subject, html, format!("{}\n\n{footer}", paragraphs.join("\n\n"))).await
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -677,7 +712,7 @@ pub(crate) mod tests {
         let vars = ["EMAIL_PROVIDER", "SMTP_HOST", "SMTP_PORT", "SMTP_SECURITY", "SMTP_FROM", "RESEND_API_KEY"];
         let saved: Vec<_> = vars.iter().map(|k| (*k, std::env::var(k).ok())).collect();
         let mut subjects = Vec::new();
-        for kind in 0..3 {
+        for kind in 0..5 {
             let (port, server) = mock_smtp(Mock::Accept).await;
             for (k, v) in [("EMAIL_PROVIDER", "smtp"), ("SMTP_HOST", "127.0.0.1"), ("SMTP_SECURITY", "none"), ("SMTP_FROM", "voltius@example.com")] {
                 std::env::set_var(k, v);
@@ -688,7 +723,12 @@ pub(crate) mod tests {
             match kind {
                 0 => send_verification_email("alice@example.org", "tok").await,
                 1 => send_team_invitation("alice@example.org", "Ops", "bob@example.org", "tok").await,
-                _ => send_password_changed_email("alice@example.org").await,
+                2 => send_password_changed_email("alice@example.org").await,
+                3 => {
+                    let missing = DomainWarning::Missing { record_name: "_voltius.acme.example".into(), record_value: "voltius-verify=t".into(), until: chrono::Utc::now() };
+                    send_company_domain_email("alice@example.org", "Ops", "acme.example", &missing).await
+                }
+                _ => send_company_domain_email("alice@example.org", "Ops", "acme.example", &DomainWarning::Lost).await,
             }
             .unwrap();
             let transcript = server.await.unwrap();
@@ -700,7 +740,7 @@ pub(crate) mod tests {
                 None => std::env::remove_var(k),
             }
         }
-        assert_eq!(subjects.len(), 3);
+        assert_eq!(subjects.len(), 5);
         assert!(subjects.iter().all(|s| !s.is_empty()), "{subjects:?}");
     }
 }

@@ -12,11 +12,12 @@ use axum::{
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::{PgConnection, PgPool};
-use tracing::info;
+use tracing::{error, info};
 use uuid::Uuid;
 
 use crate::auth::AuthUser;
 use crate::body_drain::drain_body;
+use crate::email::{send_company_domain_email, DomainWarning};
 use crate::external_auth::{db_failure, ExternalAuth, Identity};
 use crate::routes::coded_error;
 
@@ -263,9 +264,43 @@ async fn domain_lost(conn: &mut PgConnection, team_id: Uuid, domain: &str) -> Re
     Ok(())
 }
 
-/// Marks the domain verified. A team that verified it before loses it once its own record is gone from `records`;
+/// What the owners of a team have to hear about one of its domains.
+pub struct Notice {
+    pub team_id: Uuid,
+    pub domain: String,
+    pub warning: DomainWarning,
+}
+
+/// The owners whose address is confirmed and takes mail.
+pub async fn owner_addresses(pool: &PgPool, team_id: Uuid) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT u.email FROM users u JOIN team_members tm ON tm.user_id = u.id
+         WHERE tm.team_id = $1 AND u.email_verified AND u.email_undeliverable_at IS NULL
+           AND EXISTS (SELECT 1 FROM team_member_roles mr JOIN team_roles r ON r.id = mr.role_id
+                       WHERE mr.team_id = tm.team_id AND mr.user_id = tm.user_id AND r.is_builtin AND r.name = 'owner')
+         ORDER BY u.email",
+    )
+    .bind(team_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn warn_owners(pool: &PgPool, Notice { team_id, domain, warning }: &Notice) {
+    let team: Result<String, _> = sqlx::query_scalar("SELECT name FROM teams WHERE id = $1").bind(team_id).fetch_one(pool).await;
+    let (team, addresses) = match (team, owner_addresses(pool, *team_id).await) {
+        (Ok(team), Ok(addresses)) => (team, addresses),
+        (Err(e), _) | (_, Err(e)) => return error!(error = %e, team_id = %team_id, "Could not find whom to warn about a company domain"),
+    };
+    for address in addresses {
+        if let Err(e) = send_company_domain_email(&address, &team, domain, warning).await {
+            error!(error = %e, team_id = %team_id, "Failed to send a company domain warning");
+        }
+    }
+}
+
+/// Marks the domain verified, and names the team that lost it. A team that verified it before loses it once its own record is gone from `records`;
 /// while that record is still there this is a unique violation.
-pub async fn verify(pool: &PgPool, team_id: Uuid, domain: &str, records: &[String]) -> Result<DateTime<Utc>, sqlx::Error> {
+pub async fn verify(pool: &PgPool, team_id: Uuid, domain: &str, records: &[String]) -> Result<(DateTime<Utc>, Option<Uuid>), sqlx::Error> {
     let mut tx = pool.begin().await?;
     let former: Option<Uuid> = sqlx::query_scalar(
         "UPDATE team_sso_domains SET verified_at = NULL
@@ -288,7 +323,7 @@ pub async fn verify(pool: &PgPool, team_id: Uuid, domain: &str, records: &[Strin
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(verified_at)
+    Ok((verified_at, former))
 }
 
 pub const RECHECK_EVERY: Duration = Duration::from_secs(12 * 60 * 60);
@@ -301,21 +336,22 @@ struct Held {
 }
 
 /// A domain may be sold or given up, so its record has to stay. One that is gone for a week no longer counts; a
-/// lookup that fails says nothing.
-pub async fn recheck_domains(pool: &PgPool, external: &ExternalAuth) -> Result<(), sqlx::Error> {
+/// lookup that fails says nothing. Each domain is announced once when its record goes missing and once when it is lost.
+pub async fn recheck_domains(pool: &PgPool, external: &ExternalAuth) -> Result<Vec<Notice>, sqlx::Error> {
     let held: Vec<Held> =
         sqlx::query_as("SELECT team_id, domain, token, verified_at, missing_since FROM team_sso_domains WHERE verified_at IS NOT NULL")
             .fetch_all(pool)
             .await?;
+    let mut notices = Vec::new();
     for Held { team_id, domain } in held {
         let Ok(records) = external.txt_records(&domain.record_name()).await else { continue };
         let mut tx = pool.begin().await?;
-        let lost: Option<bool> = sqlx::query_scalar(
+        let now: Option<(Option<DateTime<Utc>>, bool, bool)> = sqlx::query_as(
             "UPDATE team_sso_domains SET
                  missing_since = CASE WHEN $4 THEN NULL ELSE COALESCE(missing_since, now()) END,
                  verified_at = CASE WHEN $4 OR missing_since IS NULL OR missing_since > now() - interval '7 days' THEN verified_at END
              WHERE team_id = $1 AND domain = $2 AND token = $3 AND verified_at IS NOT NULL
-             RETURNING verified_at IS NULL",
+             RETURNING missing_since, COALESCE(missing_since = now(), FALSE), verified_at IS NULL",
         )
         .bind(team_id)
         .bind(&domain.domain)
@@ -323,11 +359,21 @@ pub async fn recheck_domains(pool: &PgPool, external: &ExternalAuth) -> Result<(
         .bind(records.contains(&domain.record_value()))
         .fetch_optional(&mut *tx)
         .await?;
-        if lost == Some(true) {
-            info!(team_id = %team_id, domain = %domain.domain, "A company's domain no longer counts: its record is gone");
-            domain_lost(&mut tx, team_id, &domain.domain).await?;
-        }
+        let warning = match now {
+            Some((_, _, true)) => {
+                info!(team_id = %team_id, domain = %domain.domain, "A company's domain no longer counts: its record is gone");
+                domain_lost(&mut tx, team_id, &domain.domain).await?;
+                Some(DomainWarning::Lost)
+            }
+            Some((Some(since), true, false)) => Some(DomainWarning::Missing {
+                record_name: domain.record_name(),
+                record_value: domain.record_value(),
+                until: since + chrono::Duration::days(7),
+            }),
+            _ => None,
+        };
         tx.commit().await?;
+        notices.extend(warning.map(|warning| Notice { team_id, domain: domain.domain, warning }));
     }
-    Ok(())
+    Ok(notices)
 }
