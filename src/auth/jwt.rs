@@ -49,6 +49,9 @@ pub struct Claims {
     /// The login session this token belongs to; absent on tokens issued before sessions existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sid: Option<Uuid>,
+    /// The linked provider account behind a pending billing sign-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing_identity: Option<Uuid>,
 }
 
 impl Claims {
@@ -103,6 +106,7 @@ pub fn create_access_token(
         billing_tier: Some(plan.billing_tier),
         seat_team: plan.seat_team,
         sid,
+        billing_identity: None,
     };
     sign(&claims)
 }
@@ -112,7 +116,6 @@ pub const PENDING_SECOND_FACTOR: &str = "2fa_pending";
 /// Opens the billing routes only: what a provider sign-in without the password or recovery key is worth.
 pub const BILLING: &str = "billing";
 pub const PENDING_BILLING: &str = "billing_2fa_pending";
-pub const BILLING_LIFETIME: Duration = Duration::hours(1);
 
 // Refresh and pending tokens carry no tier: it is re-read from the database when they are used.
 fn bare_token(
@@ -122,6 +125,7 @@ fn bare_token(
     token_version: i32,
     jti: Option<Uuid>,
     sid: Option<Uuid>,
+    billing_identity: Option<Uuid>,
 ) -> Result<String, jsonwebtoken::errors::Error> {
     let now = Utc::now();
     let claims = Claims {
@@ -140,6 +144,7 @@ fn bare_token(
         billing_tier: None,
         seat_team: None,
         sid,
+        billing_identity,
     };
     sign(&claims)
 }
@@ -149,20 +154,21 @@ pub fn create_refresh_token(
     token_version: i32,
     sid: Option<Uuid>,
 ) -> Result<String, jsonwebtoken::errors::Error> {
-    bare_token(user_id, "refresh", crate::login_sessions::LIFETIME, token_version, None, sid)
+    bare_token(user_id, "refresh", crate::login_sessions::LIFETIME, token_version, None, sid, None)
 }
 
-/// `kind` is `PENDING_SECOND_FACTOR` or `PENDING_BILLING`: what the second factor will open.
+/// With `billing_identity`, the second factor will open billing only.
 pub fn create_pending_token(
     user_id: Uuid,
-    kind: &str,
     token_version: i32,
+    billing_identity: Option<Uuid>,
 ) -> Result<String, jsonwebtoken::errors::Error> {
-    bare_token(user_id, kind, Duration::minutes(5), token_version, Some(Uuid::new_v4()), None)
+    let kind = if billing_identity.is_some() { PENDING_BILLING } else { PENDING_SECOND_FACTOR };
+    bare_token(user_id, kind, Duration::minutes(5), token_version, Some(Uuid::new_v4()), None, billing_identity)
 }
 
 pub fn create_billing_token(user_id: Uuid, token_version: i32, sid: Uuid) -> Result<String, jsonwebtoken::errors::Error> {
-    bare_token(user_id, BILLING, BILLING_LIFETIME, token_version, None, Some(sid))
+    bare_token(user_id, BILLING, crate::login_sessions::BILLING_LIFETIME, token_version, None, Some(sid), None)
 }
 
 pub fn validate_token(
@@ -268,7 +274,7 @@ pub(crate) mod tests {
         let _guard = crate::test_support::env_lock();
         crate::test_support::set_jwt_secret();
 
-        let token = create_pending_token(Uuid::new_v4(), PENDING_SECOND_FACTOR, 3).unwrap();
+        let token = create_pending_token(Uuid::new_v4(), 3, None).unwrap();
 
         assert_eq!(validate_token(&token, PENDING_SECOND_FACTOR).unwrap().ver, 3);
         assert!(validate_token(&token, "access").is_err());
@@ -281,7 +287,7 @@ pub(crate) mod tests {
         crate::test_support::set_jwt_secret();
         let user = Uuid::new_v4();
 
-        let pending = || create_pending_token(user, PENDING_SECOND_FACTOR, 3).unwrap();
+        let pending = || create_pending_token(user, 3, None).unwrap();
         assert_ne!(pending(), pending());
     }
 

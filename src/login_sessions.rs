@@ -4,6 +4,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 pub const LIFETIME: Duration = Duration::days(90);
+pub const BILLING_LIFETIME: Duration = Duration::hours(1);
 
 const LIVE: &str =
     "s.expires_at > now() AND s.token_version = (SELECT u.token_version FROM users u WHERE u.id = s.user_id)";
@@ -44,14 +45,28 @@ pub struct SessionInfo {
     pub created_at: DateTime<Utc>,
     pub last_seen_at: DateTime<Utc>,
     pub current: bool,
+    /// Opened by a provider alone: it reaches billing and nothing else.
+    pub billing_only: bool,
 }
 
 /// Opens a session at the user's current token version, dropping the user's dead rows on the way.
 pub async fn open(pool: &PgPool, user_id: Uuid, device: &Device) -> Result<Uuid, sqlx::Error> {
-    open_for(pool, user_id, device, LIFETIME).await
+    insert(pool, user_id, device, LIFETIME, None).await
 }
 
-pub async fn open_for(pool: &PgPool, user_id: Uuid, device: &Device, lifetime: Duration) -> Result<Uuid, sqlx::Error> {
+/// A session for billing only, which ends with the linked provider account that opened it.
+/// A foreign key violation means that account was unlinked in the meantime.
+pub async fn open_billing(pool: &PgPool, user_id: Uuid, device: &Device, identity: Uuid) -> Result<Uuid, sqlx::Error> {
+    insert(pool, user_id, device, BILLING_LIFETIME, Some(identity)).await
+}
+
+async fn insert(
+    pool: &PgPool,
+    user_id: Uuid,
+    device: &Device,
+    lifetime: Duration,
+    billing_identity: Option<Uuid>,
+) -> Result<Uuid, sqlx::Error> {
     sqlx::query(&format!(
         "DELETE FROM login_sessions s WHERE s.user_id = $1 AND NOT ({LIVE})"
     ))
@@ -59,8 +74,8 @@ pub async fn open_for(pool: &PgPool, user_id: Uuid, device: &Device, lifetime: D
     .execute(pool)
     .await?;
     sqlx::query_scalar(
-        "INSERT INTO login_sessions (user_id, token_version, device_name, platform, client, expires_at)
-         SELECT id, token_version, $2, $3, $4, now() + make_interval(secs => $5) FROM users WHERE id = $1
+        "INSERT INTO login_sessions (user_id, token_version, device_name, platform, client, expires_at, billing_identity_id)
+         SELECT id, token_version, $2, $3, $4, now() + make_interval(secs => $5), $6 FROM users WHERE id = $1
          RETURNING id",
     )
     .bind(user_id)
@@ -68,6 +83,7 @@ pub async fn open_for(pool: &PgPool, user_id: Uuid, device: &Device, lifetime: D
     .bind(label(&device.platform, 32))
     .bind(label(&device.client, 16))
     .bind(lifetime.num_seconds() as f64)
+    .bind(billing_identity)
     .fetch_one(pool)
     .await
 }
@@ -128,7 +144,8 @@ pub async fn list(
     current: Option<Uuid>,
 ) -> Result<Vec<SessionInfo>, sqlx::Error> {
     sqlx::query_as(&format!(
-        "SELECT s.id, s.device_name, s.platform, s.client, s.created_at, s.last_seen_at, (s.id = $2) IS TRUE AS current
+        "SELECT s.id, s.device_name, s.platform, s.client, s.created_at, s.last_seen_at, (s.id = $2) IS TRUE AS current,
+                s.billing_identity_id IS NOT NULL AS billing_only
          FROM login_sessions s WHERE s.user_id = $1 AND {LIVE}
          ORDER BY current DESC, s.last_seen_at DESC"
     ))

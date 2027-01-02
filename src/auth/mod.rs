@@ -210,6 +210,7 @@ mod authz_tests {
             billing_tier: None,
             seat_team: None,
             sid: None,
+            billing_identity: None,
         }
     }
 

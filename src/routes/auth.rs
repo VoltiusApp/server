@@ -784,20 +784,20 @@ impl<S: Serialize> IntoResponse for LoginOutcome<S> {
 }
 
 impl SecondFactorChallenge {
-    /// `kind` is the pending token's: what the second factor will open.
+    /// With `billing_identity`, the second factor will open billing only.
     pub(crate) async fn issue(
         pool: &PgPool,
         cipher: &SeedCipher,
         passkeys: &Passkeys,
         user_id: Uuid,
-        kind: &str,
         token_version: i32,
+        billing_identity: Option<Uuid>,
     ) -> Result<Self, StatusCode> {
-        let pending_token = create_pending_token(user_id, kind, token_version).map_err(|err| {
+        let pending_token = create_pending_token(user_id, token_version, billing_identity).map_err(|err| {
             error!(error = %err, user_id = %user_id, "Failed to create pending token");
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
-        info!(user_id = %user_id, kind, "Login awaiting second factor");
+        info!(user_id = %user_id, billing = billing_identity.is_some(), "Login awaiting second factor");
         let methods = two_factor::methods(pool, cipher, passkeys, user_id)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -846,7 +846,7 @@ pub async fn login(
     let tier = fetch_tier(&pool, user_id).await?;
 
     if two_factor_enabled {
-        return SecondFactorChallenge::issue(&pool, &cipher, &passkeys, user_id, PENDING_SECOND_FACTOR, tier.token_version)
+        return SecondFactorChallenge::issue(&pool, &cipher, &passkeys, user_id, tier.token_version, None)
             .await
             .map(LoginOutcome::SecondFactorRequired);
     }
@@ -872,6 +872,7 @@ pub struct PendingSignIn {
     pub user_id: Uuid,
     pub(crate) tier: TierInfo,
     wrapped_user_secrets: Option<String>,
+    pub(crate) billing_identity: Option<Uuid>,
 }
 
 /// The account a pending token of one of `kinds` still stands for: first step accepted, second factor owed.
@@ -899,7 +900,7 @@ pub async fn pending_sign_in(pool: &PgPool, pending_token: &str, kinds: &[&str])
     if !two_factor_enabled || claims.ver != tier.token_version {
         return Err(StatusCode::UNAUTHORIZED.into());
     }
-    Ok(PendingSignIn { user_id, tier, wrapped_user_secrets })
+    Ok(PendingSignIn { user_id, tier, wrapped_user_secrets, billing_identity: claims.billing_identity })
 }
 
 pub async fn login_second_factor(
@@ -907,7 +908,7 @@ pub async fn login_second_factor(
     axum::Extension(cipher): axum::Extension<SeedCipher>,
     Json(body): Json<SecondFactorLoginRequest>,
 ) -> Result<Json<AuthResponse>, Refusal> {
-    let PendingSignIn { user_id, tier, wrapped_user_secrets } =
+    let PendingSignIn { user_id, tier, wrapped_user_secrets, .. } =
         pending_sign_in(&pool, &body.pending_token, &[PENDING_SECOND_FACTOR]).await?;
     let context = two_factor::Context::SignIn { pending_token: &body.pending_token };
     two_factor::verify_in(&pool, &cipher, user_id, &body.proof, context).await?;

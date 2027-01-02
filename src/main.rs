@@ -501,15 +501,7 @@ async fn main() {
         .route("/v1/auth/external/start", post(routes::external_auth::start))
         .route("/v1/auth/external/callback", get(routes::external_auth::callback))
         .route("/v1/auth/external/finish", post(routes::external_auth::finish))
-        .route(
-            "/v1/auth/external/billing",
-            post(routes::billing_sign_in::sign_in).route_layer(middleware::from_fn(self_host::block_when_self_hosted)),
-        )
-        .route(
-            "/v1/auth/external/billing/2fa",
-            post(routes::billing_sign_in::second_factor)
-                .route_layer(middleware::from_fn(self_host::block_when_self_hosted)),
-        )
+        .merge(routes::billing_sign_in::routes())
         .route("/v1/auth/external/approvals", post(routes::device_approvals::open))
         .route("/v1/auth/external/approvals/{id}/wait", post(routes::device_approvals::wait))
         .route("/v1/auth/external/approvals/{id}/reveal", post(routes::device_approvals::reveal))
