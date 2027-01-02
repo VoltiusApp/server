@@ -7,13 +7,14 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgPool;
+use tracing::error;
 use uuid::Uuid;
 
 use crate::auth::AuthUser;
-use crate::email::DomainWarning;
 use crate::enrollment::{email_domain, is_member, join_by_company, mint_secret, normalize_domains, RedeemOutcome, RedeemResponse};
 use crate::external_auth::{self, db_failure, ExternalAuth};
 use crate::features::Features;
+use crate::jobs;
 use crate::rate_limit::{check_budget, EnrollmentRedeemRateLimiter};
 use crate::routes::team_grants::validate_public_key;
 use crate::routes::team_policy::announce;
@@ -21,7 +22,7 @@ use crate::routes::ApiError;
 use crate::sync_notifier::SyncNotifier;
 use crate::team_authority::holds_owner_role;
 use crate::team_plan::require_granular;
-use crate::team_sso::{self, Company, Domain, Notice};
+use crate::team_sso::{self, Company, Domain};
 
 const MAX_DOMAINS: i64 = 20;
 const MAX_NAME_CHARS: usize = 40;
@@ -330,15 +331,21 @@ pub async fn check_domain(
     if asked.verified_at.is_none() || asked.missing_since.is_some() {
         let records = external.txt_records(&asked.record_name()).await?;
         if records.contains(&asked.record_value()) {
-            let (verified, former) = team_sso::verify(&pool, team_id, &domain, &records).await.map_err(|err| match err {
+            let (verified, taken_over) = team_sso::verify(&pool, team_id, &domain, &records).await.map_err(|err| match err {
                 sqlx::Error::Database(e) if e.is_unique_violation() => ApiError::coded(StatusCode::CONFLICT, "COMPANY_DOMAIN_IN_USE"),
                 other => db_failure(other),
             })?;
             (asked.verified_at, asked.missing_since) = (Some(verified), None);
-            if let Some(former) = former {
-                let (pool, domain) = (pool.clone(), domain.clone());
+            if taken_over {
+                let pool = pool.clone();
+                // Under the job's lock, so the two never send the same warning. If the job runs now, it sends this one.
                 tokio::spawn(async move {
-                    team_sso::warn_owners(&pool, &Notice { team_id: former, domain, warning: DomainWarning::Lost }).await;
+                    jobs::exclusive(&pool, jobs::Job::CompanyDomains, || async {
+                        if let Err(e) = team_sso::send_owed_warnings(&pool).await {
+                            error!(error = %e, "Company domain warnings failed");
+                        }
+                    })
+                    .await
                 });
             }
             announce(&pool, &notifier, team_id, auth.0, "team.company_domain_verified", Some(json!({ "domain": domain }))).await;
@@ -433,6 +440,7 @@ pub async fn enter(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::email::tests::{mock_smtp, MailTo, Mock};
     use crate::enrollment::PendingReason;
     use crate::routes::external_auth::tests::{fake_provider, finish_code, link_to, sign_in_at, ticket, TXT_RECORDS};
     use crate::routes::external_auth::Finished;
@@ -494,6 +502,15 @@ mod tests {
         async fn publish(&self) {
             let added = self.add_domain().await;
             TXT_RECORDS.lock().unwrap().entry(added.record_name).or_default().push(added.record_value);
+        }
+
+        async fn owed(&self) -> Option<String> {
+            sqlx::query_scalar("SELECT owed_warning FROM team_sso_domains WHERE team_id = $1 AND domain = $2")
+                .bind(self.team)
+                .bind(&self.domain)
+                .fetch_one(&self.pool)
+                .await
+                .unwrap()
         }
 
         async fn find(&self) -> Result<Company, ApiError> {
@@ -612,7 +629,12 @@ mod tests {
         rival.publish().await;
         assert_eq!(refusal(rival.check().await).1, Some("COMPANY_DOMAIN_IN_USE"));
         TXT_RECORDS.lock().unwrap().get_mut(&added.record_name).unwrap().retain(|value| *value != added.record_value);
+        let (port, server) = mock_smtp(Mock::Accept).await;
+        let _mail = MailTo::port(port);
+        sqlx::query("UPDATE users SET email_verified = TRUE WHERE id = $1").bind(case.owner).execute(&pool).await.unwrap();
         assert!(rival.check().await.unwrap().verified_at.is_some());
+        let transcript = tokio::time::timeout(std::time::Duration::from_secs(20), server).await.expect("the former team is told").unwrap();
+        assert!(transcript.contains(&case.owner.to_string()) && transcript.contains("Another Voltius team"), "{transcript}");
         assert_eq!(rival.find().await.unwrap().provider, provider_name(rival.team));
         assert_eq!(team_audit_count(&pool, case.team, "team.company_domain_lost").await, 1);
         assert_eq!(team_audit_count(&pool, rival.team, "team.company_domain_lost").await, 0);
@@ -735,28 +757,26 @@ mod tests {
         let case = ready(&pool).await;
         let record = case.add_domain().await.record_name;
         let recheck = || async {
-            let notices = team_sso::recheck_domains(&pool, &case.external).await.unwrap();
-            let told = notices.into_iter().filter(|n| n.team_id == case.team).map(|n| match n.warning {
-                DomainWarning::Missing { record_name, .. } => record_name,
-                DomainWarning::Lost => "lost".to_string(),
-            });
+            team_sso::recheck_domains(&pool, &case.external).await.unwrap();
             let held = case.add_domain().await;
-            (held.verified_at.is_some(), held.missing_since.is_some(), told.collect::<Vec<_>>())
+            (held.verified_at.is_some(), held.missing_since.is_some(), case.owed().await)
         };
-        let nothing: Vec<String> = Vec::new();
-        assert_eq!(recheck().await, (true, false, nothing.clone()));
+        let missing = || Some("missing".to_string());
+        assert_eq!(recheck().await, (true, false, None));
         let values = TXT_RECORDS.lock().unwrap().remove(&record).unwrap();
-        assert_eq!(recheck().await, (true, true, vec![record.clone()]));
-        assert_eq!(recheck().await, (true, true, nothing.clone()), "owners hear about it once");
+        assert_eq!(recheck().await, (true, true, missing()));
+        assert_eq!(recheck().await, (true, true, missing()), "kept until the owners are told");
+        team_sso::send_owed_warnings(&pool).await.unwrap();
+        assert_eq!(recheck().await, (true, true, None), "told once");
         TXT_RECORDS.lock().unwrap().insert(record.clone(), values);
-        assert_eq!(recheck().await, (true, false, nothing));
+        assert_eq!(recheck().await, (true, false, None));
 
         TXT_RECORDS.lock().unwrap().remove(&record);
         recheck().await;
         sqlx::query("UPDATE team_sso_domains SET missing_since = now() - interval '8 days' WHERE team_id = $1").bind(case.team).execute(&pool).await.unwrap();
         let under_way = ticket(case.sign_in("bob").await);
         assert_eq!(team_audit_count(&pool, case.team, "team.company_domain_lost").await, 0);
-        assert_eq!(recheck().await, (false, true, vec!["lost".to_string()]));
+        assert_eq!(recheck().await, (false, true, Some("lost".to_string())));
         assert_eq!(team_audit_count(&pool, case.team, "team.company_domain_lost").await, 1);
         assert_eq!(refusal(case.find().await).1, Some("COMPANY_NOT_FOUND"));
         let user = seed_user_with_credentials(&pool, Uuid::new_v4(), "key").await;
@@ -764,20 +784,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_owners_with_a_working_address_are_warned_about_a_domain() {
+    async fn a_warning_waits_until_an_owner_gets_it() {
         let _env = BillingMode::hosted();
         let pool = test_pool_or_skip!();
         let case = ready(&pool).await;
         let member = case.employee("ada").await;
         assert_eq!(case.enter(member, None).await.unwrap(), RedeemOutcome::Admitted);
-        let confirm = |verified: bool| sqlx::query("UPDATE users SET email_verified = $2 WHERE id = ANY($1)").bind(vec![case.owner, member]).bind(verified).execute(&pool);
-        confirm(true).await.unwrap();
-        assert_eq!(team_sso::owner_addresses(&pool, case.team).await.unwrap(), [format!("{}@test.local", case.owner)]);
-        sqlx::query("UPDATE users SET email_undeliverable_at = now() WHERE id = $1").bind(case.owner).execute(&pool).await.unwrap();
-        assert!(team_sso::owner_addresses(&pool, case.team).await.unwrap().is_empty());
-        sqlx::query("UPDATE users SET email_undeliverable_at = NULL WHERE id = $1").bind(case.owner).execute(&pool).await.unwrap();
-        confirm(false).await.unwrap();
-        assert!(team_sso::owner_addresses(&pool, case.team).await.unwrap().is_empty());
+        sqlx::query("UPDATE team_sso_domains SET owed_warning = NULL").execute(&pool).await.unwrap();
+        let owe = || sqlx::query("UPDATE team_sso_domains SET owed_warning = 'lost' WHERE team_id = $1").bind(case.team).execute(&pool);
+        let users = |change: &'static str| sqlx::query(change).bind(vec![case.owner, member]).execute(&pool);
+        users("UPDATE users SET email_verified = TRUE WHERE id = ANY($1)").await.unwrap();
+
+        let (port, silent) = mock_smtp(Mock::Accept).await;
+        silent.abort();
+        let _ = silent.await;
+        owe().await.unwrap();
+        {
+            let _mail = MailTo::port(port);
+            team_sso::send_owed_warnings(&pool).await.unwrap();
+        }
+        assert_eq!(case.owed().await.as_deref(), Some("lost"), "nobody got it");
+
+        let (port, server) = mock_smtp(Mock::Accept).await;
+        {
+            let _mail = MailTo::port(port);
+            team_sso::send_owed_warnings(&pool).await.unwrap();
+        }
+        let transcript = server.await.unwrap();
+        assert!(transcript.contains(&format!("RCPT TO:<{}@test.local>", case.owner)), "{transcript}");
+        assert!(!transcript.contains(&member.to_string()), "only owners are told");
+        assert_eq!(case.owed().await, None);
+
+        for unreachable in [
+            "UPDATE users SET is_banned = TRUE WHERE id = ANY($1)",
+            "UPDATE users SET is_banned = FALSE, deleted_at = now() WHERE id = ANY($1)",
+            "UPDATE users SET deleted_at = NULL, email_undeliverable_at = now() WHERE id = ANY($1)",
+            "UPDATE users SET email_undeliverable_at = NULL, email_verified = FALSE WHERE id = ANY($1)",
+        ] {
+            users(unreachable).await.unwrap();
+            owe().await.unwrap();
+            let _mail = MailTo::port(port);
+            team_sso::send_owed_warnings(&pool).await.unwrap();
+            assert_eq!(case.owed().await, None, "with no one to tell it is dropped: {unreachable}");
+        }
     }
 
     #[tokio::test]

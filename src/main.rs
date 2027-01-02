@@ -441,13 +441,11 @@ async fn main() {
         jobs::spawn_every(pool.clone(), jobs::Job::CompanyDomains, team_sso::RECHECK_EVERY, move |pool| {
             let external = external.clone();
             async move {
-                match team_sso::recheck_domains(&pool, &external).await {
-                    Ok(notices) => {
-                        for notice in &notices {
-                            team_sso::warn_owners(&pool, notice).await;
-                        }
-                    }
-                    Err(e) => tracing::error!(error = %e, "Company domain check failed"),
+                if let Err(e) = team_sso::recheck_domains(&pool, &external).await {
+                    tracing::error!(error = %e, "Company domain check failed");
+                }
+                if let Err(e) = team_sso::send_owed_warnings(&pool).await {
+                    tracing::error!(error = %e, "Company domain warnings failed");
                 }
             }
         });

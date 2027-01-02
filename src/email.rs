@@ -424,29 +424,39 @@ pub async fn send_password_changed_email(
 pub enum DomainWarning {
     Missing { record_name: String, record_value: String, until: chrono::DateTime<chrono::Utc> },
     Lost,
+    /// Another team proved it.
+    Taken,
 }
 
 /// To an owner of a team whose company sign-in depends on `domain`.
 pub async fn send_company_domain_email(to: &str, team_name: &str, domain: &str, warning: &DomainWarning) -> SendResult {
-    let (subject, title, paragraphs) = match warning {
+    const ACCESS: &str = "If the team requires company sign-in, members who can't sign in lose access to its vaults. Owners keep theirs.";
+    let stopped = (format!("Company sign-in stopped for {domain}"), "Company sign-in stopped for a domain");
+    let ((subject, title), paragraphs) = match warning {
         DomainWarning::Missing { record_name, record_value, until } => (
-            format!("The DNS record for {domain} is missing"),
-            "A DNS record is missing",
+            (format!("The DNS record for {domain} is missing"), "A DNS record is missing"),
             vec![
                 format!("Voltius can't find the DNS record that proves {team_name} runs {domain}. Add it back before {}, or company sign-in stops for addresses at {domain}.", until.format("%Y-%m-%d")),
                 format!("TXT record: {record_name}"),
                 format!("Value: {record_value}"),
-                "If the team requires company sign-in, members who can't sign in lose access to its vaults. Owners keep theirs.".into(),
-                "If you gave up this domain on purpose, remove it in the app, under Team members > Security.".into(),
+                ACCESS.into(),
+                "If you gave up this domain on purpose, remove it in the app, under Members > Security. If it is the team's only domain, stop requiring company sign-in first.".into(),
             ],
         ),
         DomainWarning::Lost => (
-            format!("Company sign-in stopped for {domain}"),
-            "Company sign-in stopped for a domain",
+            stopped,
             vec![
                 format!("{domain} no longer counts as a domain of {team_name}, because its DNS record is gone. Nobody can use company sign-in with an address at {domain}."),
-                "If the team requires company sign-in, members who can't sign in lose access to its vaults. Owners keep theirs.".into(),
-                "To turn it back on, add the DNS record again, then check the domain in the app, under Team members > Security.".into(),
+                ACCESS.into(),
+                "To turn it back on, add the DNS record again, then check the domain in the app, under Members > Security.".into(),
+            ],
+        ),
+        DomainWarning::Taken => (
+            stopped,
+            vec![
+                format!("Another Voltius team proved that it runs {domain}, and the DNS record of {team_name} is gone. The domain now belongs to that team. Nobody can use the company sign-in of {team_name} with an address at {domain}."),
+                ACCESS.into(),
+                "If this is not right, check who can change the DNS records of the domain.".into(),
             ],
         ),
     };
@@ -706,41 +716,65 @@ pub(crate) mod tests {
         assert!(send_test_email(&Transport::Disabled, "alice@example.org", "test").await.is_err());
     }
 
+    /// Sends the server's email to a local port. The caller holds the environment lock.
+    pub(crate) struct MailTo(Vec<(&'static str, Option<String>)>);
+
+    impl MailTo {
+        pub(crate) fn port(port: u16) -> Self {
+            let port = port.to_string();
+            let wanted = [
+                ("EMAIL_PROVIDER", Some("smtp")), ("SMTP_HOST", Some("127.0.0.1")), ("SMTP_PORT", Some(port.as_str())),
+                ("SMTP_SECURITY", Some("none")), ("SMTP_FROM", Some("voltius@example.com")), ("RESEND_API_KEY", None),
+            ];
+            let saved = wanted.iter().map(|(key, _)| (*key, std::env::var(key).ok())).collect();
+            wanted.iter().for_each(|(key, value)| put(key, *value));
+            Self(saved)
+        }
+    }
+
+    impl Drop for MailTo {
+        fn drop(&mut self) {
+            self.0.iter().for_each(|(key, value)| put(key, value.as_deref()));
+        }
+    }
+
+    fn put(key: &str, value: Option<&str>) {
+        match value {
+            Some(value) => std::env::set_var(key, value),
+            None => std::env::remove_var(key),
+        }
+    }
+
     #[tokio::test]
     async fn every_email_kind_goes_through_the_configured_smtp_server() {
         let _env = crate::test_support::EnvLockGuard(crate::test_support::env_lock());
-        let vars = ["EMAIL_PROVIDER", "SMTP_HOST", "SMTP_PORT", "SMTP_SECURITY", "SMTP_FROM", "RESEND_API_KEY"];
-        let saved: Vec<_> = vars.iter().map(|k| (*k, std::env::var(k).ok())).collect();
-        let mut subjects = Vec::new();
-        for kind in 0..5 {
+        let missing = DomainWarning::Missing { record_name: "_voltius.acme.example".into(), record_value: "voltius-verify=t".into(), until: chrono::Utc::now() };
+        for (kind, subject) in [
+            "Verify your Voltius email",
+            "bob@example.org invited you to Ops on Voltius",
+            "Your Voltius master password was changed",
+            "The DNS record for acme.example is missing",
+            "Company sign-in stopped for acme.example",
+            "Company sign-in stopped for acme.example",
+        ].into_iter().enumerate() {
             let (port, server) = mock_smtp(Mock::Accept).await;
-            for (k, v) in [("EMAIL_PROVIDER", "smtp"), ("SMTP_HOST", "127.0.0.1"), ("SMTP_SECURITY", "none"), ("SMTP_FROM", "voltius@example.com")] {
-                std::env::set_var(k, v);
-            }
-            std::env::set_var("SMTP_PORT", port.to_string());
-            std::env::remove_var("RESEND_API_KEY");
+            let _mail = MailTo::port(port);
             assert!(delivery_configured());
+            let to = "alice@example.org";
             match kind {
-                0 => send_verification_email("alice@example.org", "tok").await,
-                1 => send_team_invitation("alice@example.org", "Ops", "bob@example.org", "tok").await,
-                2 => send_password_changed_email("alice@example.org").await,
-                3 => {
-                    let missing = DomainWarning::Missing { record_name: "_voltius.acme.example".into(), record_value: "voltius-verify=t".into(), until: chrono::Utc::now() };
-                    send_company_domain_email("alice@example.org", "Ops", "acme.example", &missing).await
-                }
-                _ => send_company_domain_email("alice@example.org", "Ops", "acme.example", &DomainWarning::Lost).await,
+                0 => send_verification_email(to, "tok").await,
+                1 => send_team_invitation(to, "Ops", "bob@example.org", "tok").await,
+                2 => send_password_changed_email(to).await,
+                3 => send_company_domain_email(to, "Ops", "acme.example", &missing).await,
+                4 => send_company_domain_email(to, "Ops", "acme.example", &DomainWarning::Lost).await,
+                _ => send_company_domain_email(to, "Ops", "acme.example", &DomainWarning::Taken).await,
             }
             .unwrap();
             let transcript = server.await.unwrap();
-            subjects.push(transcript.lines().find(|l| l.starts_with("Subject:")).unwrap_or_default().to_string());
-        }
-        for (k, v) in saved {
-            match v {
-                Some(v) => std::env::set_var(k, v),
-                None => std::env::remove_var(k),
+            assert!(transcript.contains(&format!("Subject: {subject}")), "{transcript}");
+            for (at, text) in [(3, "_voltius.acme.example"), (4, "no longer counts"), (5, "Another Voltius team")] {
+                assert_eq!(transcript.contains(text), kind == at, "{kind}: {text}");
             }
         }
-        assert_eq!(subjects.len(), 5);
-        assert!(subjects.iter().all(|s| !s.is_empty()), "{subjects:?}");
     }
 }

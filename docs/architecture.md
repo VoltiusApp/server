@@ -26,7 +26,7 @@ The apps encrypt vault contents before uploading them. The server stores the enc
 
 - Public routes such as sign-in and registration are rate-limited, most of them by IP address.
 - On the hosted service a Business team can bring its own OpenID Connect provider (`src/team_sso.rs`). It may only
-  speak for email domains the team proved with a DNS record, and its addresses are reached through
+  speak for email domains the team proved with a DNS record, whose owners get an email when it goes missing, and its addresses are reached through
   `src/outside_http.rs`, which refuses private networks. When the team requires it, `require_company_sign_in` refuses the
   team's routes to members whose last company sign-in is too old; Owners always keep access. Shared terminals that are
   already open keep running.
